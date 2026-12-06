@@ -838,7 +838,9 @@ async function settingsPage() {
       <label class="field"${p.type === "gigacode" ? "" : ' style="display:none"'}><span>Команда gigacode (пусто — найти в PATH)</span><input data-k="command" value="${esc(p.command || "")}" placeholder="gigacode"></label>
       <label class="field"><span>Модели вручную через запятую (дополнительно к списку провайдера)</span><input data-k="models" value="${esc((p.models || []).join(", "))}"></label></div>
       <div class="row small"><label class="row"><input type="checkbox" data-k="enabled" ${p.enabled !== false ? "checked" : ""}> Включён</label><span class="grow"></span><span class="dim mono">${esc(p.id)}</span><button class="btn ghost" data-pdel="${i}">${icon("delete")}Удалить</button></div></div>`).join("");
-    $$("[data-pdel]").forEach(b => b.onclick = () => { pull(); provs.splice(+b.dataset.pdel, 1); drawP(); });
+    $$("[data-pdel]").forEach(b => b.onclick = () => {
+      if (!b.dataset.sure) { b.dataset.sure = "1"; b.classList.add("danger"); b.innerHTML = `${icon("delete")}Точно удалить?`; setTimeout(() => { if (b.isConnected) { delete b.dataset.sure; b.classList.remove("danger"); b.innerHTML = `${icon("delete")}Удалить`; } }, 4000); return; }
+      pull(); provs.splice(+b.dataset.pdel, 1); drawP(); toast("Провайдер удалён. Нажмите «Сохранить»"); });
     $$("#provList [data-k=type]").forEach(sel => sel.onchange = () => { pull(); drawP(); }); };
   drawP();
   const drawPc = async () => {

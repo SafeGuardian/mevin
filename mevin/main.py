@@ -176,6 +176,22 @@ def device_delete(did: str, _: str = Depends(admin)):
 
 
 # ---- sync (phone <-> server), last-writer-wins by client updatedAt, cursor = server rev ----
+
+def _keep_server_settings(cur: dict, pushed: dict) -> dict:
+    """A device must not wipe connections it never received: an empty value never replaces
+    a filled one, and providers/bots are merged by id (the device's copy wins per id).
+    Deleting a provider or a bot is done in the panel."""
+    out = dict(pushed)
+    for k, v in pushed.items():
+        if v in ("", None, [], {}) and cur.get(k) not in ("", None, [], {}):
+            out.pop(k)
+    for k in ("providers", "agents"):
+        if isinstance(pushed.get(k), list) and cur.get(k):
+            mine = {x.get("id"): x for x in pushed[k] if isinstance(x, dict)}
+            out[k] = [{**x, **mine.pop(x.get("id"), {})} for x in cur[k] if isinstance(x, dict)] + list(mine.values())
+    return out
+
+
 @app.post("/api/sync")
 def sync(body: dict = Body(...), _: str = Depends(auth)):
     since = int(body.get("since", 0))
@@ -205,7 +221,7 @@ def sync(body: dict = Body(...), _: str = Depends(auth)):
                 store.put_skill(s["dir"], s.get("files", {}), s.get("enabled", True), s.get("updatedAt"))
             pushed.add(("skill", s["dir"]))
     if body.get("settings") and store.newer("settings", "settings", body["settings"].get("updatedAt", 0)):
-        store.save_settings(body["settings"]["value"], body["settings"]["updatedAt"]); pushed.add(("settings", "settings"))
+        store.save_settings(_keep_server_settings(store.settings(), body["settings"]["value"]), body["settings"]["updatedAt"]); pushed.add(("settings", "settings"))
     if body.get("mcp") and store.newer("mcp", "mcp", body["mcp"].get("updatedAt", 0)):
         store.save_mcp(body["mcp"]["value"], body["mcp"]["updatedAt"]); pushed.add(("mcp", "mcp"))
     out = {"chats": [], "deletedChats": [], "knowledge": [], "skills": [], "settings": None, "mcp": None}

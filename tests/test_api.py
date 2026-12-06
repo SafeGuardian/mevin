@@ -97,3 +97,14 @@ def test_sync_chats_first(client):
     assert [c["id"] for c in r["chats"]] == ["cf"] and not r["knowledge"]
     r2 = client.post("/api/sync", headers=h, json={"since": 0, "skipChatsUpTo": r["rev"], "maxBytes": 10**6}).json()
     assert not r2["chats"] and "big.md" in [k["name"] for k in r2["knowledge"]]
+
+
+def test_sync_never_wipes_providers(client):
+    h = pair(client)
+    main.store.save_settings({"apiKey": "k", "providers": [{"id": "strata", "baseUrl": "https://x/v2", "apiKey": "s"}]})
+    client.post("/api/sync", headers=h, json={"since": 0, "settings": {"value": {"model": "m", "apiKey": "", "providers": [{"id": "p2", "baseUrl": "https://y"}]}, "updatedAt": 10**13}})
+    s = main.store.settings()
+    assert s["model"] == "m" and s["apiKey"] == "k"
+    assert [p["id"] for p in s["providers"]] == ["strata", "p2"] and s["providers"][0]["apiKey"] == "s"
+    client.post("/api/sync", headers=h, json={"since": 0, "settings": {"value": {"providers": []}, "updatedAt": 10**13 + 1}})
+    assert [p["id"] for p in main.store.settings()["providers"]] == ["strata", "p2"]
