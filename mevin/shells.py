@@ -24,7 +24,7 @@ def shell_env(store) -> dict:
             (b / "python").symlink_to(shutil.which("python3"))
         env["PATH"] = f"{b}:{env.get('PATH', '')}"
     for k in list(env):
-        if k.startswith("MIRAGE_") and k != "MIRAGE_FILES":
+        if (k.startswith("MIRAGE_") and k != "MIRAGE_FILES") or k.startswith("MEVIN_"):
             env.pop(k)
     return env
 

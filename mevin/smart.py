@@ -66,6 +66,7 @@ def validate(tool, raw: str) -> tuple[dict | None, str]:
         return None, f"Аргументы — не корректный JSON ({e}). Повтори вызов {tool.name} с правильным JSON-объектом."
     if not isinstance(args, dict):
         return None, f"Аргументы {tool.name} должны быть JSON-объектом."
+    args = {k: v for k, v in args.items() if not str(k).startswith("_")}  # "_..." flags (approvals) are set by Mevin, never by the model
     props = tool.params or {}
     missing = [k for k in tool.required or [] if args.get(k) in (None, "")]
     if missing:

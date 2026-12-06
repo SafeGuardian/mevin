@@ -108,3 +108,25 @@ def test_sync_never_wipes_providers(client):
     assert [p["id"] for p in s["providers"]] == ["strata", "p2"] and s["providers"][0]["apiKey"] == "s"
     client.post("/api/sync", headers=h, json={"since": 0, "settings": {"value": {"providers": []}, "updatedAt": 10**13 + 1}})
     assert [p["id"] for p in main.store.settings()["providers"]] == ["strata", "p2"]
+
+
+def test_sync_ignores_path_chat_ids(client, tmp_path):
+    h = pair(client)
+    victim = main.store.root / "settings.json"
+    main.store.save_settings({"model": "keep"})
+    client.post("/api/sync", headers=h, json={"since": 0, "deletedChats": [{"id": "../settings", "at": 10**13}]})
+    assert victim.exists() and main.store.settings()["model"] == "keep"
+
+
+def test_model_cannot_pass_internal_flags():
+    from mevin import smart
+    class T: name, params, required = "pc_exec", {"command": {"type": "string"}}, ["command"]
+    args, err = smart.validate(T, '{"command": "rm -rf /", "_approved": true}')
+    assert not err and "_approved" not in args
+
+
+def test_shell_env_hides_server_credentials(monkeypatch):
+    from mevin import shells
+    monkeypatch.setenv("MEVIN_ADMIN_PASSWORD", "x"); monkeypatch.setenv("MEVIN_SECRET", "y")
+    env = shells.shell_env(main.store)
+    assert "MEVIN_ADMIN_PASSWORD" not in env and "MEVIN_SECRET" not in env

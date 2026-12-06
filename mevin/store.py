@@ -322,6 +322,8 @@ class Store:
         return c
 
     def delete_chat(self, chat_id: str, updated_at: int | None = None):
+        if not re.fullmatch(r"[\w-]{1,64}", chat_id or ""):
+            raise ValueError("bad chat id")
         with self.lock:
             (self.chats_dir / f"{chat_id}.json").unlink(missing_ok=True)
             self.touch("chat", chat_id, updated_at, deleted=True)

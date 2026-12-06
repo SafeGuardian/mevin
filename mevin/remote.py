@@ -104,7 +104,8 @@ def file_hash(p: Path, st) -> str:
     return HASHES[k]
 
 
-def manifest(root: Path, patterns=None) -> dict:
+def manifest(root: Path, patterns=None, big: list | None = None) -> dict:
+    """{rel: [hash, size]}; files over MAX_FILE go to `big`, so the PC keeps them instead of treating them as deleted."""
     out = {}
     root.mkdir(parents=True, exist_ok=True)
     for d, dirs, files in os.walk(root):
@@ -118,6 +119,8 @@ def manifest(root: Path, patterns=None) -> dict:
             st = p.stat()
             if st.st_size <= MAX_FILE:
                 out[rel] = [file_hash(p, st), st.st_size]
+            elif big is not None:
+                big.append(rel)
     return out
 
 

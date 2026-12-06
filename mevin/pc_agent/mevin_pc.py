@@ -96,7 +96,7 @@ class Sync:
     def __init__(self, server, token, root):
         self.server, self.token, self.root = server, token, Path(root).expanduser()
         self.state = self.root / ".mevin-sync.json"
-        self.cache = {}
+        self.cache, self.big = {}, set()
         self.lock = threading.Lock()
         self.batch = True
 
@@ -115,6 +115,7 @@ class Sync:
                     continue
                 st = p.stat()
                 if st.st_size > MAX_FILE:
+                    self.big.add(rel)
                     continue
                 k = (rel, st.st_size, st.st_mtime_ns)
                 if k not in self.cache:
@@ -195,16 +196,24 @@ class Sync:
             patterns = sorted(set(EXCLUDE + (m.get("exclude") or [])))
             remote = {k: v[0] for k, v in m["files"].items()}
             rsize = {k: v[1] for k, v in m["files"].items()}
+            self.big = set()
             local = self.local(patterns)
+            big = self.big | set(m.get("big") or [])
             try:
                 base = json.loads(self.state.read_text("utf-8"))
             except Exception:
+                base = {}
+            if base.pop("", None) != m.get("folder"):  # the PC was moved to another server folder: start a fresh baseline
                 base = {}
             base = {k: v for k, v in base.items() if not excluded(k, patterns)}
             st = {"up": 0, "down": 0, "deleted": 0, "conflicts": []}
             new, down, up = {}, [], []
             for rel in sorted(set(local) | set(remote) | set(base)):
                 L, R, B = local.get(rel), remote.get(rel), base.get(rel)
+                if rel in big:  # over 50 MiB on one side: not synced, and not a deletion either
+                    if B:
+                        new[rel] = B
+                    continue
                 if L == R:
                     if L:
                         new[rel] = L
@@ -229,7 +238,7 @@ class Sync:
             done = set()
 
             def checkpoint():  # a long first sync that gets interrupted resumes instead of starting over
-                self.state.write_text(json.dumps({**{k: v for k, v in base.items() if k in remote or k in local}, **{k: new[k] for k in done if k in new}}), "utf-8")
+                self.state.write_text(json.dumps({"": m.get("folder"), **{k: v for k, v in base.items() if k in remote or k in local}, **{k: new[k] for k in done if k in new}}), "utf-8")
             for group, one in batches(up, lambda r: (self.root / r).stat().st_size):
                 self.push(group) if group else self.upload(one)
                 done.update(group or [one])
@@ -242,7 +251,7 @@ class Sync:
                 st["down"] += len(got)
                 checkpoint()
             st["up"] -= len(st["conflicts"])
-            self.state.write_text(json.dumps(new), "utf-8")
+            self.state.write_text(json.dumps({"": m.get("folder"), **new}), "utf-8")
             call(self.server, self.token, "/api/pc/sync/done", st)
             return st
 

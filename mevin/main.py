@@ -5,6 +5,7 @@ import io
 import json
 import logging
 import os
+import re
 import secrets
 import tarfile
 import time
@@ -203,6 +204,8 @@ def sync(body: dict = Body(...), _: str = Depends(auth)):
             store.save_chat(c)
             pushed.add(("chat", c["id"]))
     for d in body.get("deletedChats", []):
+        if not re.fullmatch(r"[\w-]{1,64}", str(d.get("id", ""))):
+            continue
         if store.newer("chat", d["id"], d.get("at", now_ms())):
             store.delete_chat(d["id"], d.get("at"))
             pushed.add(("chat", d["id"]))
@@ -221,7 +224,11 @@ def sync(body: dict = Body(...), _: str = Depends(auth)):
                 store.put_skill(s["dir"], s.get("files", {}), s.get("enabled", True), s.get("updatedAt"))
             pushed.add(("skill", s["dir"]))
     if body.get("settings") and store.newer("settings", "settings", body["settings"].get("updatedAt", 0)):
-        store.save_settings(_keep_server_settings(store.settings(), body["settings"]["value"]), body["settings"]["updatedAt"]); pushed.add(("settings", "settings"))
+        with store.lock:  # a panel save between the read and the write must not be undone
+            kept = _keep_server_settings(store.settings(), body["settings"]["value"])
+            store.save_settings(kept, body["settings"]["updatedAt"])
+        if kept == body["settings"]["value"]:  # otherwise the device gets the merged copy back
+            pushed.add(("settings", "settings"))
     if body.get("mcp") and store.newer("mcp", "mcp", body["mcp"].get("updatedAt", 0)):
         store.save_mcp(body["mcp"]["value"], body["mcp"]["updatedAt"]); pushed.add(("mcp", "mcp"))
     out = {"chats": [], "deletedChats": [], "knowledge": [], "skills": [], "settings": None, "mcp": None}
@@ -230,7 +237,11 @@ def sync(body: dict = Body(...), _: str = Depends(auth)):
     budget, size, page_rev = int(body.get("maxBytes") or 0), 0, None
     # A newly paired phone first takes only chats ("kinds"), then everything else without those chats again.
     kinds, skip_chats = set(body.get("kinds") or []), int(body.get("skipChatsUpTo") or 0)
-    for row in store.changed(since):
+    with store.lock:  # the cursor must not pass a revision that is not in this reply
+        top, rows = int(store.meta("rev") or 0), store.changed(since)
+    for row in rows:
+        if row["rev"] > top:
+            break
         key = (row["kind"], row["key"])
         if key in pushed or (kinds and row["kind"] not in kinds) or (row["kind"] == "chat" and row["rev"] <= skip_chats):
             continue
@@ -260,7 +271,7 @@ def sync(body: dict = Body(...), _: str = Depends(auth)):
         if budget:
             added = [x for k in ("chats", "deletedChats", "knowledge", "skills") for x in out[k]][n:]
             size += sum(len(json.dumps(x, ensure_ascii=False)) for x in added) + (len(json.dumps(out[row["kind"]])) if row["kind"] in ("settings", "mcp") else 0)
-    out["rev"] = page_rev if out.get("more") else int(store.meta("rev") or 0)
+    out["rev"] = page_rev if out.get("more") else top
     out["events"] = store.events(int(body.get("eventsAfter", 0)))
     out["running"] = runner.running()
     out["folders"] = store.folders()
@@ -489,14 +500,17 @@ def _sync_path(m: dict, path: str) -> Path:
         raise HTTPException(400, str(e))
     if not rel or remote_mod.excluded(rel):
         raise HTTPException(400, "Этот путь не синхронизируется")
-    return _sync_root(m) / rel
+    root = _sync_root(m)
+    if not (root / rel).resolve().is_relative_to(root.resolve()):
+        raise HTTPException(400, "Путь ведёт за пределы папки")
+    return root / rel
 
 
 @app.get("/api/pc/sync/manifest")
 def pc_sync_manifest(m: dict = Depends(pc_auth)):
     root = _sync_root(m)
     return {"folder": "workspace/" + m["folder"] if m["folder"] else "workspace", "exclude": remote_mod.EXCLUDE, "maxFile": remote_mod.MAX_FILE,
-            "files": remote_mod.manifest(root)}
+            "files": remote_mod.manifest(root, big=(big := [])), "big": big}
 
 
 @app.get("/api/pc/sync/file")
