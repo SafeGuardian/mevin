@@ -592,3 +592,87 @@ def test_reasoning_only_step_is_nudged(client, monkeypatch):  # noqa: F811
     c = asyncio.run(go())
     assert c["messages"][-1]["content"] == "итог" and not any(m["role"] == "error" for m in c["messages"])
     assert any(m.get("system") and "одними размышлениями" in m["content"] for m in c["messages"])
+
+
+def test_verify_status_values(client, monkeypatch):  # noqa: F811
+    import asyncio
+    from mevin import smart
+    for answer, status in [('{"done": true, "missing": []}', "PASSED"), ('{"done": false, "missing": ["тесты"]}', "FAILED"),
+                           ("не JSON", "UNVERIFIED"), ('{"missing": []}', "UNVERIFIED"), (RuntimeError("down"), "UNVERIFIED")]:
+        async def judge(*a, answer=answer):
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+        monkeypatch.setattr(smart, "judge", judge)
+        v = asyncio.run(smart.verify({}, [{"role": "user", "content": "x"}], None, "ok"))
+        assert v["status"] == status, (answer, v)
+
+
+def test_task_state_survives_in_note():
+    from mevin import smart
+    t = {"goal": "собери проект"}
+    t = smart.task_state(t, "shell_exec", '{"command": "go build"}', "ERROR", "exit 1: missing module")
+    assert t["failed"]
+    t = smart.task_state(t, "shell_exec", '{"command": "go build"}', "DONE", "ok")
+    assert not t["failed"] and len(t["facts"]) == 1
+    note = smart.state_note(None, "", 0, 100000, "", t)
+    assert "собери проект" in note and "go build" in note
+
+
+def test_used_tools_keep_schema():
+    from mevin import smart
+    from mevin.tools import make_tool
+    tools = [make_tool(f"mcp_x__t{i}", "Посчитать что-то", {}, [], None) for i in range(40)]
+    msgs = [{"role": "user", "content": "привет"}, {"role": "tool", "toolName": "mcp_x__t33", "content": "ok"}] + [{"role": "user", "content": "ещё"}] * 40
+    sel, _ = smart.select_tools(tools, msgs, None)
+    assert "mcp_x__t33" in {t.name for t in sel}
+    sel, _ = smart.select_tools(tools, [{"role": "user", "content": "x"}], None, earlier=["mcp_x__t7"])
+    assert "mcp_x__t7" in {t.name for t in sel}
+
+
+def test_cut_off_answer_continues_and_unverified_is_marked(client, monkeypatch):  # noqa: F811
+    _setup()
+    main.store.save_settings({**main.store.settings(), "critic": True})
+    state = {"crit": 0, "cut": 0}
+
+    async def fake(settings, messages, tools, on_delta=None, reasoning_effort=None, temperature=None):
+        if messages[0]["content"].startswith("Ты строгий проверяющий"):
+            state["crit"] += 1
+            return text("не знаю")
+        n = sum(m["role"] == "tool" for m in messages)
+        if n < 3:
+            return call("fs_list", path="")
+        if not state["cut"]:
+            state["cut"] += 1
+            return {**text("Сейчас напишу длинный"), "finish": "length"}
+        return text("готово")
+    monkeypatch.setattr(llm, "chat", fake)
+
+    async def go():
+        c = main.store.create_chat()
+        main.runner.send(c["id"], "сделай проект")
+        await main.runner.tasks[c["id"]]
+        return main.store.chat(c["id"])
+    c = asyncio.run(go())
+    assert any(m.get("system") and "лимите длины" in m["content"] for m in c["messages"])
+    final = [m for m in c["messages"] if m["role"] == "assistant"][-1]
+    assert final["content"] == "готово" and final["verification"] == "UNVERIFIED" and state["crit"] >= 2
+    assert c["task"]["goal"] == "сделай проект" and c["task"]["facts"]
+
+
+def test_run_time_limit_stops(client, monkeypatch):  # noqa: F811
+    _setup()
+    main.store.save_settings({**main.store.settings(), "maxRunMinutes": 0.0001})
+
+    async def fake(settings, messages, tools, on_delta=None, reasoning_effort=None, temperature=None):
+        time.sleep(0.02)
+        return {**text("…"), "finish": "length"}
+    monkeypatch.setattr(llm, "chat", fake)
+
+    async def go():
+        c = main.store.create_chat()
+        main.runner.send(c["id"], "пиши")
+        await main.runner.tasks[c["id"]]
+        return main.store.chat(c["id"])
+    c = asyncio.run(go())
+    assert any(m["role"] == "error" and "лимит времени" in m["content"] for m in c["messages"])

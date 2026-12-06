@@ -34,14 +34,19 @@ def recent_text(messages: list, n: int = 6) -> str:
     return "\n".join(out)[-6000:]
 
 
-def select_tools(tools: list, messages: list, plan: list | None, limit: int = 14) -> tuple[list, list]:
-    """Returns (tools sent with schemas, other tools listed by name only). Core tools, tools used recently and
+def used_tools(messages: list, earlier=()) -> set:
+    """Tools called anywhere in the chat, including those whose results were compressed away."""
+    return set(earlier or ()) | {m.get("toolName") for m in messages if m.get("role") == "tool" and m.get("toolName")}
+
+
+def select_tools(tools: list, messages: list, plan: list | None, limit: int = 14, earlier=()) -> tuple[list, list]:
+    """Returns (tools sent with schemas, other tools listed by name only). Core tools, tools used in this chat and
     tools matching the task words are kept; the model can still call any listed tool by name."""
     if len(tools) <= limit + len(CORE):
         return tools, []
     ctx = recent_text(messages) + "\n" + "\n".join(x.get("title", "") for x in plan or [])
     low, ws = ctx.lower(), words(ctx)
-    used = [m.get("toolName") for m in messages[-30:] if m["role"] == "tool"]
+    used = used_tools(messages, earlier)
     keep, scored = [], []
     for t in tools:
         if t.name in CORE or t.name in used:
@@ -180,17 +185,24 @@ def text_call(content: str, names: set) -> str:
     return m.group(1) if m and m.group(1) in names else ""
 
 
-def state_note(plan: list | None, tips: str, used: int, budget: int, extra: str = "") -> str:
+def state_note(plan: list | None, tips: str, used: int, budget: int, extra: str = "", task: dict | None = None) -> str:
     """Per-step state that changes often. It goes at the end of the last message, not into the system prompt,
     so the long prefix stays byte-identical between steps. Empty while there is nothing worth saying."""
-    if not plan and not extra and used < budget * 0.5:
+    task = task or {}
+    if not plan and not extra and not task.get("facts") and not task.get("failed") and used < budget * 0.5:
         return ""
     out = ["[Состояние — служебная заметка, не от пользователя]", f"Сейчас {datetime.now().strftime('%H:%M')}. Контекст занят на {min(99, used * 100 // max(1, budget))}%"
            + (" — скоро будет сжатие: держи важное в плане (plan_update)." if used > budget * 0.7 else ".")]
+    if task.get("goal") and (plan or task.get("facts")):
+        out.append(f"Цель: {task['goal']}")
     if plan:
         out += ["План:", "\n".join(f"- [{x.get('status')}] {x.get('title')}" for x in plan)]
         if tips:
             out.append(f"Советы планировщика: {tips}")
+    if task.get("facts"):
+        out += ["Уже сделано и подтверждено инструментами (не повторяй без причины):", "\n".join(f"- {f}" for f in task["facts"])]
+    if task.get("failed"):
+        out += ["Ещё не исправленные ошибки:", "\n".join(f"- {f}" for f in task["failed"])]
     if extra:
         out.append(extra)
     return "\n".join(out)
@@ -269,22 +281,48 @@ async def judge(s: dict, system: str, user: str, temperature: float) -> str:
     return r.get("content") or ""
 
 
-async def critic(s: dict, messages: list, plan: list | None, final: str, task: str = "") -> list:
-    """Returns what is still missing (empty when the work looks complete or the critic fails).
+PASSED, FAILED, UNVERIFIED = "PASSED", "FAILED", "UNVERIFIED"
+
+
+async def verify(s: dict, messages: list, plan: list | None, final: str, task: str = "") -> dict:
+    """Checks the final answer against the task: {"status": PASSED|FAILED|UNVERIFIED, "missing": [...]}.
+    A critic that fails or answers without a clear verdict is UNVERIFIED, never PASSED.
     messages should be the current run only: in a scheduled chat earlier runs made the same calls, and judging them as
     part of this run made the critic demand "exactly one ssh_exec" after dozens of past runs."""
     plan_s = "\n".join(f"- [{x.get('status')}] {x.get('title')}" for x in plan or []) or "(нет)"
     q = f"## Задача\n{task or task_of(messages)}\n\n## План\n{plan_s}\n\n## Журнал действий\n{journal(messages)}\n\n## Итоговый ответ агента\n{final[:3000]}"
     try:
-        r = {"content": await judge(s, CRITIC_SYSTEM, q, 0.1)}
-    except Exception:
+        content = await judge(s, CRITIC_SYSTEM, q, 0.1)
+    except Exception as e:
         log.warning("critic call failed", exc_info=True)
-        return []
-    log.info("critic: %s", (r.get("content") or "")[:300])
-    d = parse_json(r.get("content") or "")
-    if not d or d.get("done", True):
-        return []
-    return [str(x)[:300] for x in d.get("missing") or []][:6]
+        return {"status": UNVERIFIED, "missing": [], "reason": f"проверяющая модель не ответила ({type(e).__name__})"}
+    log.info("critic: %s", (content or "")[:300])
+    d = parse_json(content or "")
+    missing = [str(x)[:300] for x in (d or {}).get("missing") or [] if str(x).strip()][:6] if isinstance(d, dict) else []
+    if not isinstance(d, dict) or not isinstance(d.get("done"), bool):
+        return {"status": FAILED if missing else UNVERIFIED, "missing": missing, "reason": "" if missing else "проверяющая модель не дала вердикт"}
+    if d["done"] and not missing:
+        return {"status": PASSED, "missing": []}
+    return {"status": FAILED, "missing": missing or ["Проверяющий считает задачу невыполненной, но не уточнил, что именно: перепроверь результат."]}
+
+
+async def critic(s: dict, messages: list, plan: list | None, final: str, task: str = "") -> list:
+    """What is still missing; empty when PASSED or UNVERIFIED (use verify() to tell those apart)."""
+    return (await verify(s, messages, plan, final, task))["missing"]
+
+
+def task_state(task: dict | None, name: str, args: str, status: str, text: str) -> dict:
+    """Task state kept outside the history, so compression cannot lose it: the goal plus the latest confirmed tool
+    results and the failures not fixed yet. It is shown in the state note on every step."""
+    t = dict(task or {})
+    head = re.sub(r"\s+", " ", (text or "").strip())[:160]
+    a = re.sub(r"\s+", " ", args or "")[:100]
+    if status == "DONE" and name not in ("plan_update", "message_user", "wait", "ask_user"):
+        t["facts"] = ([f for f in t.get("facts") or [] if not f.startswith(f"{name}({a})")] + [f"{name}({a}) → {head}"])[-10:]
+        t["failed"] = [f for f in t.get("failed") or [] if not f.startswith(name + "(")]
+    elif status == "ERROR":
+        t["failed"] = ([f for f in t.get("failed") or [] if not f.startswith(f"{name}({a})")] + [f"{name}({a}) → {head}"])[-4:]
+    return t
 
 
 async def plan_with(s: dict, task: str) -> dict | None:

@@ -769,7 +769,8 @@ class Runner:
         text = (r["content"].strip() + (f"\n\n**Текущий запрос пользователя (дословно):** {last_user['content']}" if carry else "")
                 + f"\n\n_Полная история до сжатия сохранена: chat_read(chat_id=\"{chat_id}\")._")
         sm = msg("summary", text, notice=f"Сжато сообщений: {len(part)}")
-        self.update(chat_id, lambda c: c["messages"].insert(cut, sm))
+        gone = smart.used_tools(part)
+        self.update(chat_id, lambda c: (c["messages"].insert(cut, sm), c.update(usedTools=sorted(gone | set(c.get("usedTools") or [])))))
         return True
 
     async def subagent(self, task: str, title: str, parent: str | None = None, call_id: str | None = None, agent_name: str | None = None) -> str:
@@ -872,13 +873,24 @@ class Runner:
             by = {t.name: t for t in tools}
             specs = [t.spec() for t in tools]
             last, guard, critic_rounds, nudges, ctx_retry, empty_retries = "", smart.LoopGuard(), 0, 0, False, 0
+            # nudges/empty/cut-off retries count failures in a row and reset after a successful tool call;
+            # recoveries is the budget for the whole run, so a model that keeps stalling still stops.
+            recoveries, cut_retries, unverified = 0, 0, False
             focus = smart.task_of((self.store.chat(chat_id) or {}).get("messages", []))
             sp, sel, rest, stage = None, None, [], None
             run_start = len((self.store.chat(chat_id) or {}).get("messages", []))
+            goal = next((m.get("content") or "" for m in reversed((self.store.chat(chat_id) or {}).get("messages", []))
+                         if m["role"] == "user" and not m.get("system")), "")
+            if goal and goal[:1500] != ((self.store.chat(chat_id) or {}).get("task") or {}).get("goal"):
+                self.update(chat_id, lambda c: c.update(task={"goal": goal[:1500]}), touch=False)
             top = depth == 0 and not speaker
             if top and (s.get("plannerModel") or "").strip():
                 await self._plan_first(chat_id, s)
+            deadline = time.time() + 60 * float(s.get("maxRunMinutes") or 0) if s.get("maxRunMinutes") else None
             for _ in range(int(s.get("maxSteps", 30)) if not task_title else max(int(s.get("maxSteps", 30)), 60)):
+                if deadline and time.time() > deadline:
+                    self.update(chat_id, lambda c: c["messages"].append(msg("error", f"Достигнут лимит времени запуска ({s.get('maxRunMinutes')} мин). Напишите «продолжай».")))
+                    return last
                 if self.deliver(chat_id):
                     guard = smart.LoopGuard()  # a new user instruction may legitimately ask to undo an edit
                 c = self.store.chat(chat_id)
@@ -896,8 +908,10 @@ class Runner:
                     cur = next((x.get("title") for x in c.get("plan") or [] if x.get("status") == "in_progress"), None)
                     if sel is None or cur != stage:
                         stage = cur
-                        fresh, rest = smart.select_tools(tools, c["messages"], c.get("plan"))
+                        fresh, rest = smart.select_tools(tools, c["messages"], c.get("plan"), earlier=c.get("usedTools") or ())
                         sel = [t for t in sel or [] if t in fresh] + [t for t in fresh if t not in (sel or [])]
+                    used = smart.used_tools(c["messages"], c.get("usedTools"))
+                    sel += [t for t in tools if t.name in used and t not in sel]  # a tool the model already called keeps its schema
                     specs = [t.spec() for t in sel]
                     rest = [t for t in rest if t not in sel]
                 full = sp + ("\n\n## Другие инструменты\nЕсли нужно, вызывай их по имени (параметры — как в описании): " + ", ".join(t.name for t in rest) if rest else "")
@@ -910,7 +924,7 @@ class Runner:
                 if top and lastm and lastm["role"] == "user" and s.get("skillHints", True):
                     hint = smart.skill_hints(self.store.skills(), c["messages"])
                     extra = (extra + "\n" + hint).strip() if hint else extra
-                note = smart.state_note(c.get("plan"), c.get("planTips") or "", context_size(c["messages"]), s["contextChars"], extra)
+                note = smart.state_note(c.get("plan"), c.get("planTips") or "", context_size(c["messages"]), s["contextChars"], extra, c.get("task"))
                 if not note:
                     pass
                 elif hist and hist[-1]["role"] in ("user", "tool"):
@@ -953,18 +967,24 @@ class Runner:
                     last = r["content"]
                 if not r["tool_calls"] and any(m.get("queued") for m in self.store.chat(chat_id)["messages"]):
                     continue  # delivered at the next step, or by _run's restart if the step limit is reached
-                nm = "" if r["tool_calls"] or nudges >= 2 else smart.text_call(r["content"], set(by)) or ("…" if smart.stalled(r["content"]) else "")
+                if not r["tool_calls"] and r.get("finish") == "length" and cut_retries < 2 and recoveries < 8:
+                    # The answer hit the generation limit mid-way: not a normal end of the step.
+                    cut_retries += 1; recoveries += 1
+                    self.update(chat_id, lambda c: c["messages"].append(msg("user", "[Подсказка системы] Ответ оборвался на лимите длины генерации. "
+                                                                             "Продолжи с места обрыва короче: сразу сделай следующее действие вызовом инструмента или закончи итог.", system=True)))
+                    continue
+                nm = "" if r["tool_calls"] or nudges >= 2 or recoveries >= 8 else smart.text_call(r["content"], set(by)) or ("…" if smart.stalled(r["content"]) else "")
                 if nm:
-                    nudges += 1
+                    nudges += 1; recoveries += 1
                     hint = (f"Ты написал вызов {nm} текстом, и он не выполнился. Вызови инструмент настоящим вызовом инструмента (tool call), а не JSON в тексте ответа."
                             if nm != "…" else "Ты описал следующее действие, но не выполнил его, и ход закончился. Выполни его сейчас вызовом инструмента; "
                             "если задача уже готова, дай итог без обещаний.")
                     self.update(chat_id, lambda c: c["messages"].append(msg("user", "[Подсказка системы] " + hint, system=True)))
                     continue
-                if not r["tool_calls"] and not (r["content"] or "").strip() and empty_retries < 2:
+                if not r["tool_calls"] and not (r["content"] or "").strip() and empty_retries < 2 and recoveries < 8:
                     # Thinking models sometimes end a step with reasoning only (often when the reasoning budget runs out): ask once
                     # for the action; with no reasoning either, the prompt probably did not fit, so shrink the history and retry.
-                    empty_retries += 1
+                    empty_retries += 1; recoveries += 1
                     if (r["reasoning"] or "").strip() and empty_retries == 1:
                         self.update(chat_id, lambda c: c["messages"].append(msg("user", "[Подсказка системы] Ход закончился одними размышлениями, без ответа и без вызова инструмента. "
                                                                                  "Сделай следующее действие вызовом инструмента или дай итог.", system=True)))
@@ -983,9 +1003,14 @@ class Runner:
                         self.set_msg(chat_id, a["id"], notice="Проверяю результат…")
                         ms = self.store.chat(chat_id)["messages"]
                         start = run_start - 1 if run_start and ms[run_start - 1]["role"] == "user" else run_start
-                        missing = await smart.critic(s, ms[start:], self.store.chat(chat_id).get("plan"), r["content"],
-                                                     task=(ms[start].get("content") or "")[:6000] if start < run_start else "")
-                        self.set_msg(chat_id, a["id"], notice="")
+                        v = await smart.verify(s, ms[start:], self.store.chat(chat_id).get("plan"), r["content"],
+                                               task=(ms[start].get("content") or "")[:6000] if start < run_start else "")
+                        if v["status"] == smart.UNVERIFIED and not unverified:
+                            unverified = True  # one more try: a flaky judge call should not leave the result unchecked
+                            v = await smart.verify(s, ms[start:], self.store.chat(chat_id).get("plan"), r["content"],
+                                                   task=(ms[start].get("content") or "")[:6000] if start < run_start else "")
+                        missing = v["missing"] if v["status"] == smart.FAILED else []
+                        self.set_msg(chat_id, a["id"], notice="", verification=v["status"], **({"verifyNote": v["reason"]} if v.get("reason") else {}))
                         if missing:
                             critic_rounds += 1
                             note = "[Проверка перед завершением] Задача выполнена не полностью:\n" + "\n".join(f"- {x}" for x in missing) + "\nДоделай это и проверь (запусти/прочитай), потом дай итог."
@@ -1019,6 +1044,9 @@ class Runner:
                         sel.append(tool)  # called by name from "other tools": send its schema from now on (appended, prefix unchanged)
                     text += guard.note(call["name"], call["arguments"], status, text)
                     self.set_msg(chat_id, tm["id"], touch=True, toolStatus=status, content=text)
+                    self.update(chat_id, lambda c: c.update(task=smart.task_state(c.get("task"), call["name"], call["arguments"], status, text)), touch=False)
+                    oks.append(status == "DONE")
+                oks: list = []
                 # Sub-agent calls from one reply run in parallel; everything else stays sequential.
                 for call in r["tool_calls"]:
                     if call["name"] != DELEGATE:
@@ -1026,6 +1054,8 @@ class Runner:
                 subs = [c for c in r["tool_calls"] if c["name"] == DELEGATE]
                 if subs:
                     await asyncio.gather(*(run_call(c) for c in subs))
+                if any(oks):
+                    nudges = empty_retries = cut_retries = 0
                 if any(c["name"] == ASK for c in r["tool_calls"]) and not any(m.get("queued") for m in self.store.chat(chat_id)["messages"]):
                     self.asked.add(chat_id)
                     q = next((json.loads(c["arguments"] or "{}").get("question") for c in r["tool_calls"] if c["name"] == ASK), "") or "Нужен ответ"

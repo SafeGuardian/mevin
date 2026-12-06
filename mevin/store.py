@@ -15,7 +15,7 @@ from . import config
 
 DEFAULT_SETTINGS = {
     "baseUrl": "https://ai.kustovski.ru/v1", "apiKey": "", "model": "nemotron-coder:latest", "temperature": None,
-    "reasoningEffort": "auto", "maxSteps": 30, "contextChars": 60000, "autoCompress": True,
+    "reasoningEffort": "auto", "maxSteps": 30, "maxRunMinutes": 120, "contextChars": 60000, "autoCompress": True,
     "agentName": "Мой агент", "agentDescription": "Мой персональный AI-агент: проекты, знания, файлы и автоматизация.",
     "webTools": True, "shellTool": True,
     "llmConcurrency": 2, "autoMemory": True, "agents": [], "groupTurns": 6, "browserTool": True, "sshTool": True,
