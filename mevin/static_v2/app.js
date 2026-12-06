@@ -791,7 +791,7 @@ async function botEdit(id) {
 async function settingsPage() {
   const s = await api("/api/settings"), models = await api("/api/llm/models").catch(() => ({})), usage = await api("/api/usage").catch(() => ({}));
   const ml = (models.groups ? models.groups.flatMap(g => g.models || []) : (models.models || models.data || [])).map(m => m.id || m.name || m).filter(x => typeof x === "string");
-  page("Настройки", `Основные параметры. Остальное (MCP, агенты, устройства, навыки) — в <a href="https://agent.sf-family.ru" target="_blank">классическом интерфейсе</a>; данные общие.`,
+  page("Настройки", `Основные параметры. Остальное (MCP, агенты) — в <a href="https://agent.sf-family.ru" target="_blank">классическом интерфейсе</a>; данные общие.`,
     `${usageCard(usage)}<div class="card"><div class="grid2"><label class="field"><span>Модель</span><input id="sM" list="mlist" value="${esc(s.model)}"><datalist id="mlist">${ml.map(m => `<option value="${esc(m)}">`).join("")}</datalist></label>
       <label class="field"><span>Бюджет истории (символов)</span><input id="sC" type="number" value="${s.contextChars}"></label>
       <label class="field"><span>Максимум шагов за ход</span><input id="sSt" type="number" value="${s.maxSteps}"></label><label class="field"><span>Имя агента</span><input id="sN" value="${esc(s.agentName)}"></label>
@@ -808,6 +808,8 @@ async function settingsPage() {
       <label class="row small" style="margin:8px 0"><input type="checkbox" id="sSh" ${s.skillHints !== false ? "checked" : ""}> Подсказывать агенту подходящие навыки (только названия, загрузка через skill_load)</label>
       <div class="field"><span>Компьютеры: агент выполняет команды на ваших ПК и серверах (mevin_pc.py, нужен Python 3), а их папка workspace синхронизируется с /workspace в машине Mevin в обе стороны</span><div id="pcList" class="dim small">Загружаю…</div>
         <div class="row" style="flex-wrap:wrap"><input id="pcN" placeholder="Имя компьютера" style="max-width:180px"><input id="pcF" placeholder="Папка в /workspace (пусто — вся)" style="max-width:240px"><label class="row small" style="gap:6px"><input type="checkbox" id="pcS" checked>синхронизировать</label><button class="btn" id="sPc" type="button">Подключить компьютер</button></div><pre id="sPcCmd" style="white-space:pre-wrap;font-size:12px"></pre></div>
+      <div class="field"><span>Телефоны: приложение Mevin подключается по QR-коду, чаты, задачи и папки синхронизируются с панелью</span><div id="devList" class="dim small">Загружаю…</div>
+        <div class="row"><button class="btn" id="sPair" type="button">${icon("qr_code_2")}Подключить телефон</button></div></div>
       <label class="field"><span>Telegram: id пользователей, которым можно писать боту (через пробел). Токен бота — запись «telegram» в сейфе</span><input id="sTg" value="${esc(s.telegramAllowed || "")}"></label>
       <label class="field"><span>Команды «/» — по одной в строке: /имя = текст ({args} — что написано после команды)</span><textarea id="sMac" style="min-height:90px;font-family:var(--mono);font-size:12.5px">${esc((s.macros || []).map(m => `/${m.name.replace(/^\//, "")} = ${m.text.replace(/\n/g, "\\n")}`).join("\n"))}</textarea></label>
       <label class="field"><span>Возможности моделей вручную — по одной в строке: модель = thinking, tools, vision, search, audio</span><textarea id="sCaps" style="min-height:60px;font-family:var(--mono);font-size:12.5px">${esc(Object.entries(s.modelCaps || {}).map(([k, v]) => `${k} = ${v.join(", ")}`).join("\n"))}</textarea></label>
@@ -823,16 +825,17 @@ async function settingsPage() {
       <label class="field"><span>Прокси для основного сервера (http://… или socks5://user:pass@host:port, пусто — напрямую)</span><input id="sPx" value="${esc(s.proxy || "")}"></label>
       <div id="provList"></div><button class="btn ghost" id="pAdd">${icon("add")}Добавить провайдера</button>
       <div style="margin-top:14px"><button class="btn primary" id="sS">Сохранить</button></div></div>`);
-  const provs = (s.providers || []).map(p => ({...p})), TYPES = {openai: "OpenAI", gemini: "Google Gemini", anthropic: "Anthropic", compat: "OpenAI-совместимый"};
-  const URLS = {openai: "https://api.openai.com/v1", gemini: "https://generativelanguage.googleapis.com/v1beta/openai", anthropic: "https://api.anthropic.com/v1", compat: "https://…/v1"};
+  const provs = (s.providers || []).map(p => ({...p})), TYPES = {openai: "OpenAI", gemini: "Google Gemini", anthropic: "Anthropic", compat: "OpenAI-совместимый", gigacode: "GigaCode CLI"};
+  const URLS = {openai: "https://api.openai.com/v1", gemini: "https://generativelanguage.googleapis.com/v1beta/openai", anthropic: "https://api.anthropic.com/v1", compat: "https://…/v1", gigacode: "не нужен"};
   const pull = () => $$("#provList [data-pi]").forEach(r => { const p = provs[+r.dataset.pi], v = k => r.querySelector(`[data-k=${k}]`);
-    Object.assign(p, {name: v("name").value.trim(), type: v("type").value, baseUrl: v("baseUrl").value.trim(), apiKey: v("apiKey").value.trim(), proxy: v("proxy").value.trim(), models: v("models").value.split(",").map(x => x.trim()).filter(Boolean), enabled: v("enabled").checked}); });
+    Object.assign(p, {name: v("name").value.trim(), type: v("type").value, baseUrl: v("baseUrl").value.trim(), apiKey: v("apiKey").value.trim(), proxy: v("proxy").value.trim(), command: v("command").value.trim(), models: v("models").value.split(",").map(x => x.trim()).filter(Boolean), enabled: v("enabled").checked}); });
   const drawP = () => { $("#provList").innerHTML = provs.map((p, i) => `<div class="card prov" data-pi="${i}"><div class="grid2">
       <label class="field"><span>Название</span><input data-k="name" value="${esc(p.name || "")}"></label>
       <label class="field"><span>Тип</span><select data-k="type">${Object.entries(TYPES).map(([k, n]) => `<option value="${k}" ${k === (p.type || "compat") ? "selected" : ""}>${n}</option>`).join("")}</select></label>
       <label class="field"><span>Адрес API (пусто — стандартный)</span><input data-k="baseUrl" value="${esc(p.baseUrl || "")}" placeholder="${esc(URLS[p.type || "compat"])}"></label>
       <label class="field"><span>API-ключ</span><input data-k="apiKey" type="password" value="${esc(p.apiKey || "")}"></label>
       <label class="field"><span>Прокси (http:// или socks5://)</span><input data-k="proxy" value="${esc(p.proxy || "")}"></label>
+      <label class="field"${p.type === "gigacode" ? "" : ' style="display:none"'}><span>Команда gigacode (пусто — найти в PATH)</span><input data-k="command" value="${esc(p.command || "")}" placeholder="gigacode"></label>
       <label class="field"><span>Модели вручную через запятую (дополнительно к списку провайдера)</span><input data-k="models" value="${esc((p.models || []).join(", "))}"></label></div>
       <div class="row small"><label class="row"><input type="checkbox" data-k="enabled" ${p.enabled !== false ? "checked" : ""}> Включён</label><span class="grow"></span><span class="dim mono">${esc(p.id)}</span><button class="btn ghost" data-pdel="${i}">${icon("delete")}Удалить</button></div></div>`).join("");
     $$("[data-pdel]").forEach(b => b.onclick = () => { pull(); provs.splice(+b.dataset.pdel, 1); drawP(); });
@@ -844,6 +847,19 @@ async function settingsPage() {
     $$("[data-pcdel]").forEach(b => b.onclick = async () => { if (confirm("Отозвать токен? Компьютер отключится.")) { await api(`/api/pc/${b.dataset.pcdel}`, {method: "DELETE"}); drawPc(); } });
   };
   drawPc();
+  const drawDev = async () => {
+    const list = await api("/api/devices").catch(() => []);
+    $("#devList").innerHTML = list.map(d => `<div class="row small"><span class="dot ${Date.now() - d.lastSeen < 600000 ? "done" : ""}"></span><span class="grow"><b>${esc(d.name)}</b> · подключён ${ago(d.createdAt)} · в сети ${ago(d.lastSeen)}</span><button class="btn sm danger" type="button" data-devdel="${esc(d.id)}">Отключить</button></div>`).join("") || "Телефонов пока нет";
+    $$("[data-devdel]").forEach(b => b.onclick = async () => { if (confirm("Отключить телефон? Он перестанет синхронизироваться.")) { await api(`/api/devices/${b.dataset.devdel}`, {method: "DELETE"}); drawDev(); } });
+  };
+  drawDev();
+  $("#sPair").onclick = async () => {
+    const p = await api("/api/pair", {method: "POST"}).catch(e => toast(e.message)); if (!p) return;
+    dialog(`<h2>Подключить телефон</h2><div class="qr">${p.svg || `<b class="mono">${esc(p.code)}</b>`}</div>
+      <div class="dim small" style="text-align:center">В приложении: «Возможности» → «Сервер и фоновые задачи» → «Сканировать QR». Можно навести и обычную камеру.<br>Код одноразовый, действует 10 минут.</div>
+      <div class="row" style="justify-content:flex-end;margin-top:12px"><button class="btn primary" id="pairOk" type="button">Готово</button></div>`);
+    $("#pairOk").onclick = () => { closeDialog(); drawDev(); };
+  };
   $("#sPc").onclick = async () => {
     const name = $("#pcN").value.trim(), folder = $("#pcF").value.trim();
     const r = await api("/api/pc/token", {method: "POST", body: {name, folder: $("#pcS").checked ? folder : null}}).catch(e => toast(e.message)); if (!r) return;

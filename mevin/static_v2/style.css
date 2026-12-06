@@ -211,3 +211,4 @@ iframe.pv{width:100%;height:280px;border:1px solid var(--line);border-radius:8px
 #cmic.on{color:var(--err)}.composer{position:relative}
 
 .stepbody img.shot { max-width: 100%; border: 1px solid var(--line, #333); border-radius: 6px; margin-top: 6px; display: block; }
+.qr{background:#fff;border-radius:16px;padding:10px;width:260px;max-width:100%;margin:8px auto;text-align:center;color:#111}.qr svg{display:block;width:100%;height:auto}
