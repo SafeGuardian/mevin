@@ -615,6 +615,13 @@ def test_task_state_survives_in_note():
     assert t["failed"]
     t = smart.task_state(t, "shell_exec", '{"command": "go build"}', "DONE", "ok")
     assert not t["failed"] and len(t["facts"]) == 1
+    t = smart.task_state(t, "shell_exec", '{"command": "go test"}', "DONE", "exit 2\nFAIL")
+    assert t["failed"] and len(t["facts"]) == 1
+    t = smart.task_state(t, "shell_exec", '{"command": "ls"}', "DONE", "exit 0\nok")
+    assert t["failed"] and len(t["facts"]) == 2
+    for i in range(20):
+        t = smart.task_state(t, "fs_read", f'{{"path": "f{i}"}}', "DONE", "x")
+    assert len(t["facts"]) == 13 and "go build" in t["facts"][0] and "f19" in t["facts"][-1]
     note = smart.state_note(None, "", 0, 100000, "", t)
     assert "собери проект" in note and "go build" in note
 
@@ -676,3 +683,24 @@ def test_run_time_limit_stops(client, monkeypatch):  # noqa: F811
         return main.store.chat(c["id"])
     c = asyncio.run(go())
     assert any(m["role"] == "error" and "лимит времени" in m["content"] for m in c["messages"])
+    assert main.store.events(0)[-1]["kind"] == "error"
+
+
+def test_answer_keeps_goal(client, monkeypatch):  # noqa: F811
+    _setup()
+
+    async def fake(settings, messages, tools, on_delta=None, reasoning_effort=None, temperature=None):
+        if not any(m["role"] == "tool" for m in messages):
+            return call("ask_user", question="Какой порт?")
+        return text("готово")
+    monkeypatch.setattr(llm, "chat", fake)
+
+    async def go():
+        c = main.store.create_chat()
+        main.runner.send(c["id"], "подними сервер")
+        await main.runner.tasks[c["id"]]
+        main.runner.send(c["id"], "8080")
+        await main.runner.tasks[c["id"]]
+        return main.store.chat(c["id"])
+    c = asyncio.run(go())
+    assert c["task"]["goal"] == "подними сервер" and c["task"]["updates"] == ["8080"]

@@ -370,6 +370,8 @@ class Runner:
             if not c.get("members") and not any(m["role"] == "user" for m in c["messages"]):
                 c["title"] = (task_title or text.splitlines()[0])[:48] or c["title"]
             q = {"queued": True} if busy and text.strip() else {}
+            if c.get("waiting"):
+                q["answer"] = True  # the reply to the agent's question continues its task, it is not a new goal
             c["messages"] = [m for m in c["messages"] if m["role"] != "error"] + [msg("user", text.strip(), **({"system": True} if system else {}), **q)]
             c.pop("waiting", None)
             c.pop("sleep", None)
@@ -879,18 +881,25 @@ class Runner:
             focus = smart.task_of((self.store.chat(chat_id) or {}).get("messages", []))
             sp, sel, rest, stage = None, None, [], None
             run_start = len((self.store.chat(chat_id) or {}).get("messages", []))
-            goal = next((m.get("content") or "" for m in reversed((self.store.chat(chat_id) or {}).get("messages", []))
-                         if m["role"] == "user" and not m.get("system")), "")
-            if goal and goal[:1500] != ((self.store.chat(chat_id) or {}).get("task") or {}).get("goal"):
-                self.update(chat_id, lambda c: c.update(task={"goal": goal[:1500]}), touch=False)
+            ms0 = (self.store.chat(chat_id) or {}).get("messages", [])
+            goal = next((m.get("content") or "" for m in reversed(ms0) if m["role"] == "user" and not m.get("system")), "")
+            if goal and ms0 and ms0[-1]["role"] == "user":
+                # A new request (a scheduled repeat too) starts a fresh task state; a run resumed after a restart keeps it,
+                # and an answer to the agent's question is added to the current goal instead of replacing it.
+                def set_goal(c):
+                    t = c.get("task") or {}
+                    if ms0[-1].get("answer") and t.get("goal"):
+                        c["task"] = {**t, "updates": ((t.get("updates") or []) + [goal[:500]])[-3:]}
+                    else:
+                        c["task"] = {"goal": goal[:1500]}
+                self.update(chat_id, set_goal, touch=False)
             top = depth == 0 and not speaker
             if top and (s.get("plannerModel") or "").strip():
                 await self._plan_first(chat_id, s)
             deadline = time.time() + 60 * float(s.get("maxRunMinutes") or 0) if s.get("maxRunMinutes") else None
             for _ in range(int(s.get("maxSteps", 30)) if not task_title else max(int(s.get("maxSteps", 30)), 60)):
                 if deadline and time.time() > deadline:
-                    self.update(chat_id, lambda c: c["messages"].append(msg("error", f"Достигнут лимит времени запуска ({s.get('maxRunMinutes')} мин). Напишите «продолжай».")))
-                    return last
+                    raise RunLimit(f"Достигнут лимит времени запуска ({s.get('maxRunMinutes')} мин). Напишите «продолжай».")
                 if self.deliver(chat_id):
                     guard = smart.LoopGuard()  # a new user instruction may legitimately ask to undo an edit
                 c = self.store.chat(chat_id)
@@ -948,7 +957,11 @@ class Runner:
                         self.set_msg(chat_id, a["id"], touch=touch, content="".join(buf), reasoning="".join(rbuf), notice="")
                 eff = {"off": "none"}.get(s.get("reasoningEffort"), s.get("reasoningEffort"))
                 try:
-                    r = await self._llm(step_s, messages, specs, on_delta, lambda n: self.set_msg(chat_id, a["id"], notice=n), None if eff in (None, "auto") else eff)
+                    call_llm = self._llm(step_s, messages, specs, on_delta, lambda n: self.set_msg(chat_id, a["id"], notice=n), None if eff in (None, "auto") else eff)
+                    try:
+                        r = await (asyncio.wait_for(call_llm, max(1.0, deadline - time.time())) if deadline else call_llm)
+                    except asyncio.TimeoutError:
+                        raise RunLimit(f"Достигнут лимит времени запуска ({s.get('maxRunMinutes')} мин). Напишите «продолжай».")
                 except llm.LlmError as e:
                     if not overflow(e) or ctx_retry:
                         raise
@@ -967,6 +980,8 @@ class Runner:
                     last = r["content"]
                 if not r["tool_calls"] and any(m.get("queued") for m in self.store.chat(chat_id)["messages"]):
                     continue  # delivered at the next step, or by _run's restart if the step limit is reached
+                if not r["tool_calls"] and r.get("finish") == "length" and (cut_retries >= 2 or recoveries >= 8):
+                    self.set_msg(chat_id, a["id"], truncated=True)
                 if not r["tool_calls"] and r.get("finish") == "length" and cut_retries < 2 and recoveries < 8:
                     # The answer hit the generation limit mid-way: not a normal end of the step.
                     cut_retries += 1; recoveries += 1
@@ -1072,6 +1087,10 @@ class Runner:
                     return last
             self.update(chat_id, lambda c: c["messages"].append(msg("error", f"Достигнут лимит шагов ({s.get('maxSteps', 30)}). Напишите «продолжай».")))
             return last
+
+
+class RunLimit(RuntimeError):
+    """The run hit its time limit: reported as an error, so a waiting schedule does not see success."""
 
 
 class AskUser(Tool):

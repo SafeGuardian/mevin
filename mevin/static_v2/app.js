@@ -366,6 +366,7 @@ function feedHtml(c) {
       if (r) h += S.open.has(m.id) ? `<div class="stepsum" data-open="${esc(m.id)}">${icon("expand_less")}Размышления</div><div class="reason">${esc(r)}</div>` : `<div class="stepsum" data-open="${esc(m.id)}">${icon("psychology")}${m.streaming && !t ? '<span class="shimmer">Размышляет…</span>' : "Размышления"}</div>`;
       if (t) h += `<div class="md">${md(m.content)}</div>`;
       else if (m.streaming && !r) h += `<div class="row dim small"><span class="spin"></span><span class="shimmer">${esc(m.notice || "Думает…")}</span></div>`;
+      if (m.truncated && !m.streaming) h += `<div class="row dim small">Ответ оборван на лимите длины генерации</div>`;
       if (m.verification === "UNVERIFIED" && !m.streaming) h += `<div class="row dim small">Итог не проверен автоматически${m.verifyNote ? ": " + esc(m.verifyNote) : ""}</div>`;
       if (m.escalated) h = `<div class="qtag">${icon("upgrade")}Шаг выполнила ${esc(m.escalated)}: агент застрял</div>` + h;
       out.push(`<div class="msg a"><div class="av">${esc((m.author || agentName())[0])}</div><div class="abody">${agentHead(m)}${h}</div></div>`);

@@ -195,6 +195,8 @@ def state_note(plan: list | None, tips: str, used: int, budget: int, extra: str 
            + (" — скоро будет сжатие: держи важное в плане (plan_update)." if used > budget * 0.7 else ".")]
     if task.get("goal") and (plan or task.get("facts")):
         out.append(f"Цель: {task['goal']}")
+        if task.get("updates"):
+            out.append("Ответы пользователя по ходу задачи: " + " | ".join(task["updates"]))
     if plan:
         out += ["План:", "\n".join(f"- [{x.get('status')}] {x.get('title')}" for x in plan)]
         if tips:
@@ -317,9 +319,13 @@ def task_state(task: dict | None, name: str, args: str, status: str, text: str) 
     t = dict(task or {})
     head = re.sub(r"\s+", " ", (text or "").strip())[:160]
     a = re.sub(r"\s+", " ", args or "")[:100]
+    if status == "DONE" and re.match(r"exit (?!0\b)-?\d+", text or ""):
+        status = "ERROR"  # shell_exec reports a failed command as a normal result starting with its exit code
     if status == "DONE" and name not in ("plan_update", "message_user", "wait", "ask_user"):
-        t["facts"] = ([f for f in t.get("facts") or [] if not f.startswith(f"{name}({a})")] + [f"{name}({a}) → {head}"])[-10:]
-        t["failed"] = [f for f in t.get("failed") or [] if not f.startswith(name + "(")]
+        t["facts"] = ([f for f in t.get("facts") or [] if not f.startswith(f"{name}({a})")] + [f"{name}({a}) → {head}"])
+        if len(t["facts"]) > 13:
+            t["facts"] = t["facts"][:3] + t["facts"][-10:]  # the first results (setup, paths) matter for the whole task
+        t["failed"] = [f for f in t.get("failed") or [] if not f.startswith(f"{name}({a})")]
     elif status == "ERROR":
         t["failed"] = ([f for f in t.get("failed") or [] if not f.startswith(f"{name}({a})")] + [f"{name}({a}) → {head}"])[-4:]
     return t
