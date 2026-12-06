@@ -1,0 +1,99 @@
+import base64
+
+import pytest
+from fastapi.testclient import TestClient
+
+from mevin import config, main
+
+
+@pytest.fixture()
+def client(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "ADMIN_PASSWORD", "pw")
+    main.init(tmp_path)
+    with TestClient(main.app) as c:
+        yield c
+
+
+def pair(c):
+    assert c.post("/api/login", json={"password": "pw"}).status_code == 200
+    p = c.post("/api/pair").json()
+    assert p["uri"].startswith("mirage://pair?server=") and "<svg" in p["svg"]
+    r = c.post("/api/pair/claim", json={"code": p["code"], "name": "Pixel"}).json()
+    assert c.post("/api/pair/claim", json={"code": p["code"]}).status_code == 400
+    c.cookies.clear()
+    return {"Authorization": "Bearer " + r["token"]}
+
+
+def test_auth_required(client):
+    assert client.get("/api/chats").status_code == 401
+    assert client.post("/api/login", json={"password": "x"}).status_code == 401
+
+
+def test_sync_roundtrip(client):
+    h = pair(client)
+    chat = {"id": "c1", "title": "T", "createdAt": 1, "updatedAt": 1000, "messages": [{"id": "m", "role": "user", "content": "hi"}]}
+    r = client.post("/api/sync", headers=h, json={"since": 0, "chats": [chat],
+        "knowledge": [{"name": "memory.md", "content": "# M\n- x", "updatedAt": 5}],
+        "skills": [{"dir": "s1", "files": {"SKILL.md": base64.b64encode(b"---\nname: s1\ndescription: d\n---\nbody").decode()}, "updatedAt": 5}],
+        "settings": {"value": {"model": "qwen3-coder:30b"}, "updatedAt": 5}}).json()
+    assert all(c["id"] != "c1" for c in r["chats"])  # not echoed back
+    assert main.store.settings()["model"] == "qwen3-coder:30b"
+    assert main.store.read_kb("memory.md").endswith("- x")
+    assert main.store.skills()[0]["name"] == "s1"
+    # stale push loses, server copy comes back on next pull from 0
+    old = {**chat, "updatedAt": 10, "title": "old"}
+    r2 = client.post("/api/sync", headers=h, json={"since": 0, "chats": [old]}).json()
+    assert next(c for c in r2["chats"] if c["id"] == "c1")["title"] == "T"
+    rev = r2["rev"]
+    main.store.write_kb("notes.md", "n")
+    r3 = client.post("/api/sync", headers=h, json={"since": rev}).json()
+    assert [k["name"] for k in r3["knowledge"]] == ["notes.md"] and not r3["chats"]
+    client.post("/api/sync", headers=h, json={"since": rev, "deletedChats": [{"id": "c1", "at": 2000}]})
+    assert main.store.chat("c1") is None
+
+
+def test_files(client):
+    h = pair(client)
+    assert client.put("/api/files/Docs/content", params={"path": "a/b.txt", "mtime": 123}, content=b"hello", headers=h).status_code == 200
+    idx = client.get("/api/files/Docs/index", headers=h).json()["files"]
+    assert idx[0]["path"] == "a/b.txt" and idx[0]["mtime"] == 123
+    assert client.get("/api/files/Docs/content", params={"path": "a/b.txt"}, headers=h).content == b"hello"
+    assert client.put("/api/files/Docs/content", params={"path": "../x"}, content=b"x", headers=h).status_code == 400
+    client.delete("/api/files/Docs/content", params={"path": "a/b.txt"}, headers=h)
+    assert client.get("/api/files/Docs/index", headers=h).json()["files"][0]["deleted"] == 1
+
+
+def test_tasks(client):
+    h = pair(client)
+    assert client.post("/api/tasks", headers=h, json={"prompt": "x", "schedule": "bad cron"}).status_code == 400
+    t = client.post("/api/tasks", headers=h, json={"prompt": "Сводка новостей", "schedule": "0 9 * * *"}).json()
+    assert t["next_run"] and t["chat_id"] and t["enabled"]
+    t2 = client.post("/api/tasks", headers=h, json={"prompt": "p", "schedule": "every 2h"}).json()
+    assert 7100_000 < t2["next_run"] - t2["created_at"] < 7300_000
+    assert len(client.get("/api/tasks", headers=h).json()) == 2
+
+
+def test_sync_pages(client):
+    h = pair(client)
+    for i in range(6):
+        main.store.save_chat({"id": f"p{i}", "title": "x", "createdAt": 1, "updatedAt": 10 + i, "messages": [{"id": "m", "role": "user", "content": "y" * 3000}]})
+    got, since, pages = set(), 0, 0
+    while True:
+        r = client.post("/api/sync", headers=h, json={"since": since, "maxBytes": 5000}).json()
+        got |= {c["id"] for c in r["chats"]}
+        since, pages = r["rev"], pages + 1
+        if not r.get("more"):
+            break
+    assert {f"p{i}" for i in range(6)} <= got and pages >= 3
+    assert since == int(main.store.meta("rev"))
+    assert not client.post("/api/sync", headers=h, json={"since": since, "maxBytes": 5000}).json()["chats"]
+
+
+def test_sync_chats_first(client):
+    h = pair(client)
+    main.store.save_chat({"id": "cf", "title": "x", "createdAt": 1, "updatedAt": 5, "messages": [{"id": "m", "role": "user", "content": "y"}]})
+    main.store.write_kb("big.md", "z")
+    r = client.post("/api/sync", headers=h, json={"since": 0, "kinds": ["chat"], "maxBytes": 10**6}).json()
+    assert [c["id"] for c in r["chats"]] == ["cf"] and not r["knowledge"]
+    r2 = client.post("/api/sync", headers=h, json={"since": 0, "skipChatsUpTo": r["rev"], "maxBytes": 10**6}).json()
+    assert not r2["chats"] and "big.md" in [k["name"] for k in r2["knowledge"]]

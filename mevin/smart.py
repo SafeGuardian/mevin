@@ -1,0 +1,374 @@
+"""Harness tricks that make small local models behave better: per-step tool selection, argument validation,
+loop detection, a critic before "done", an optional bigger planner model and a prompt trimmed to what is relevant."""
+import json
+import logging
+import re
+from datetime import datetime
+
+log = logging.getLogger("mirage.smart")
+
+from . import llm
+
+CORE = {"message_user", "ask_user", "plan_update", "wait", "fs_read", "fs_edit", "fs_write", "fs_list", "grep", "shell_exec",
+        "skill_search", "skill_load", "memory_update", "delegate_task", "kb_read", "repo_map"}
+WORD = re.compile(r"[\wа-яё]{3,}", re.I)
+HINTS = {  # Russian task words → tool name fragments they usually need
+    "браузер": "browser", "сайт": "browser", "страниц": "browser", "кликни": "browser", "ssh": "ssh", "сервер": "ssh",
+    "git": "git", "коммит": "git", "репозит": "git", "pull": "github", "pr": "github", "фон": "shell_", "сборк": "shell_",
+    "погод": "weather", "крипт": "crypto", "биткоин": "crypto", "картин": "image", "изображ": "image", "замет": "notes",
+    "напомин": "task", "расписан": "task", "кажд": "task", "плейбук": "playbook", "сценари": "playbook", "памят": "memory",
+    "переимен": "fs_rename", "перемест": "fs_rename", "удали": "fs_delete", "папк": "fs_mkdir", "найди": "fs_search", "интернет": "web_fetch",
+    "ссылк": "web_fetch", "url": "web_fetch", "http": "web_fetch", "прошл": "chat_", "вспомни": "chat_", "навык": "skill",
+}
+
+PC_WORDS = re.compile(r"(?<![\wа-яё])(пк|pc|компьютер\w*|ноутбук\w*|ноут\w*|десктоп\w*|ai-agent-server)(?![\wа-яё])", re.I)
+
+
+def words(text: str) -> set:
+    return {w.lower()[:6] for w in WORD.findall(text or "")}
+
+
+def recent_text(messages: list, n: int = 6) -> str:
+    out = [m.get("content") or "" for m in messages if m["role"] == "user"][-2:]
+    out += [m.get("content") or "" for m in messages if m["role"] == "assistant"][-n:]
+    return "\n".join(out)[-6000:]
+
+
+def select_tools(tools: list, messages: list, plan: list | None, limit: int = 14) -> tuple[list, list]:
+    """Returns (tools sent with schemas, other tools listed by name only). Core tools, tools used recently and
+    tools matching the task words are kept; the model can still call any listed tool by name."""
+    if len(tools) <= limit + len(CORE):
+        return tools, []
+    ctx = recent_text(messages) + "\n" + "\n".join(x.get("title", "") for x in plan or [])
+    low, ws = ctx.lower(), words(ctx)
+    used = [m.get("toolName") for m in messages[-30:] if m["role"] == "tool"]
+    keep, scored = [], []
+    for t in tools:
+        if t.name in CORE or t.name in used:
+            keep.append(t)
+            continue
+        sc = sum(2 for k, frag in HINTS.items() if k in low and frag in t.name)
+        if t.name.startswith("pc_") and PC_WORDS.search(ctx):
+            sc += 10
+        sc += len(ws & words(t.name.replace("_", " ") + " " + t.description))
+        scored.append((sc, t))
+    scored.sort(key=lambda x: -x[0])
+    extra = [t for sc, t in scored[:limit] if sc > 0]
+    rest = [t for sc, t in scored if t not in extra]
+    return keep + extra, rest
+
+
+def validate(tool, raw: str) -> tuple[dict | None, str]:
+    """Parses and checks tool arguments against the schema; on failure returns a message that tells the model how to fix the call."""
+    try:
+        args = json.loads(raw or "{}")
+    except ValueError as e:
+        return None, f"Аргументы — не корректный JSON ({e}). Повтори вызов {tool.name} с правильным JSON-объектом."
+    if not isinstance(args, dict):
+        return None, f"Аргументы {tool.name} должны быть JSON-объектом."
+    props = tool.params or {}
+    missing = [k for k in tool.required or [] if args.get(k) in (None, "")]
+    if missing:
+        sch = ", ".join(f"{k} ({v.get('type', '?')}{', обязательно' if k in (tool.required or []) else ''})" for k, v in props.items())
+        return None, f"Не хватает обязательных полей: {', '.join(missing)}. Поля {tool.name}: {sch}. Повтори вызов со всеми полями."
+    for k, v in list(args.items()):
+        t = (props.get(k) or {}).get("type")
+        if t == "integer" and isinstance(v, str) and v.strip().lstrip("-").isdigit():
+            args[k] = int(v)
+        elif t == "number" and isinstance(v, str):
+            try:
+                args[k] = float(v)
+            except ValueError:
+                pass
+        elif t == "boolean" and isinstance(v, str):
+            args[k] = v.strip().lower() in ("true", "1", "да", "yes")
+        elif t == "string" and isinstance(v, (int, float)) and not isinstance(v, bool):
+            args[k] = str(v)
+    return args, ""
+
+
+class LoopGuard:
+    """Notices the model going in circles: identical failures, the same call over and over, an edit undone by the
+    next edit, tests failing after edit after edit. Each warning counts as an alarm; two alarms ask for escalation."""
+    def __init__(self):
+        self.seen: dict = {}
+        self.edits: list = []
+        self.red = 0
+        self.alarms = 0
+        self.escalated_at = -10
+        self.step = 0
+
+    def note(self, name: str, raw: str, status: str, text: str) -> str:
+        w = self._note(name, raw, status, text)
+        if w:
+            self.alarms += 1
+        return w
+
+    def _note(self, name, raw, status, text) -> str:
+        key = (name, (raw or "").strip())
+        n, fails = self.seen.get(key, (0, 0))
+        n, fails = n + 1, fails + (status == "ERROR" or text.startswith(("Ошибка", "Не найдено", "Нет папки")) or "\nexit 1" in text[:12] or text.startswith("exit ") and not text.startswith("exit 0"))
+        self.seen[key] = (n, fails)
+        if fails >= 2:
+            return (f"\n\n⚠ Этот же вызов {name} с теми же аргументами уже {fails} раз завершился ошибкой. Не повторяй его: "
+                    "прочитай ошибку, проверь пути (fs_list), состояние файлов (fs_read/grep) и попробуй другой подход или спроси пользователя.")
+        if n >= 3:
+            return f"\n\n⚠ Ты вызываешь {name} с теми же аргументами уже {n}-й раз и получаешь то же самое. Используй полученный результат и переходи к следующему шагу."
+        if name in ("fs_edit", "fs_write") and "Автотесты" in text:
+            self.red = 0 if "всё зелёное" in text else self.red + 1
+        if name == "fs_edit":
+            try:
+                a = json.loads(raw or "{}")
+            except ValueError:
+                a = {}
+            e = (a.get("path"), (a.get("old") or "").strip(), (a.get("new") or "").strip())
+            undo = (e[0], e[2], e[1]) in self.edits
+            self.edits.append(e)
+            if undo:
+                return ("\n\n⚠ Эта правка отменяет одну из твоих прошлых правок: ты ходишь по кругу. Остановись, прочитай целиком вывод упавшего теста "
+                        "и найди настоящую причину — возможно, ошибка в другом месте файла (grep по ключевым словам).")
+        if self.red >= 3:
+            self.red = 0
+            return ("\n\n⚠ Тесты падают уже после трёх правок подряд. Не подгоняй код наугад: прочитай тест и полный вывод ошибки, "
+                    "сравни ожидаемое и фактическое значение, найди место в коде, которое его даёт (grep), и только потом правь.")
+        return ""
+
+    def escalate(self) -> bool:
+        """True when the model looks stuck (two warnings since the last escalation): one step should go to the bigger model."""
+        self.step += 1
+        if self.alarms >= 2 and self.step - self.escalated_at > 3:
+            self.alarms, self.escalated_at = 0, self.step
+            return True
+        return False
+
+
+def fold(out: list, keep: int = 6, chunk: int = 6, limit: int = 600) -> list:
+    """Observation masking: results of older tool calls shrink to a one-line stub (the newest `keep` stay whole).
+    Folding happens in chunks so the prompt prefix stays the same for several steps and the model server can reuse its cache."""
+    idx = [i for i, m in enumerate(out) if m["role"] == "tool"]
+    n = max(0, (len(idx) - keep) // chunk * chunk)
+    for i in idx[:n]:
+        c = out[i].get("content") or ""
+        if len(c) > limit:
+            head = c[:limit // 2].rstrip()
+            out[i] = {**out[i], "content": f"{head}\n[…свёрнуто, было {len(c)} символов; если нужно — вызови инструмент снова]"}
+    return out
+
+
+def clip(text: str, limit: int) -> str:
+    """Caps a tool result: keeps the head and the tail (errors and summaries are usually at the end)."""
+    if len(text) <= limit:
+        return text
+    h = limit * 2 // 3
+    return text[:h] + f"\n[…пропущено {len(text) - limit} символов из середины…]\n" + text[-(limit - h):]
+
+
+TEXT_CALL = re.compile(r'"(?:name|tool|tool_name|function)"\s*:\s*"([\w.-]+)"')
+STALL = re.compile(r"(?i)\b(продолжу|запускаю|выполняю|проверяю|сейчас (запущу|проверю|выполню|сделаю|создам|исправлю|обновлю))\b"
+                   r"|\b(после (этого|проверки)|далее|затем)\b[^.\n]{0,60}\b(запущу|проверю|выполню|сделаю|создам|исправлю|продолжу|обновлю)")
+
+
+def stalled(content: str) -> bool:
+    """The model announced its next action ("сейчас запущу…", "после проверки продолжу") and ended the turn without calling a tool."""
+    return bool(STALL.search((content or "")[-500:]))
+
+
+def text_call(content: str, names: set) -> str:
+    """Name of a tool the model tried to call by writing JSON text (when recovery could not parse it)."""
+    m = TEXT_CALL.search(content or "")
+    return m.group(1) if m and m.group(1) in names else ""
+
+
+def state_note(plan: list | None, tips: str, used: int, budget: int, extra: str = "") -> str:
+    """Per-step state that changes often. It goes at the end of the last message, not into the system prompt,
+    so the long prefix stays byte-identical between steps. Empty while there is nothing worth saying."""
+    if not plan and not extra and used < budget * 0.5:
+        return ""
+    out = ["[Состояние — служебная заметка, не от пользователя]", f"Сейчас {datetime.now().strftime('%H:%M')}. Контекст занят на {min(99, used * 100 // max(1, budget))}%"
+           + (" — скоро будет сжатие: держи важное в плане (plan_update)." if used > budget * 0.7 else ".")]
+    if plan:
+        out += ["План:", "\n".join(f"- [{x.get('status')}] {x.get('title')}" for x in plan)]
+        if tips:
+            out.append(f"Советы планировщика: {tips}")
+    if extra:
+        out.append(extra)
+    return "\n".join(out)
+
+
+LESSONS_SYSTEM = ("Ты разбираешь журнал работы агента над задачей и выписываешь 0–3 урока на будущее: что помешало или помогло "
+                  "(пути, команды, окружение, ловушки инструментов). Только обобщаемое и проверенное в журнале, не пересказ задачи, без секретов. "
+                  'Ответь только JSON: {"lessons": ["короткий урок", ...]}.')
+
+
+async def lessons(s: dict, messages: list) -> list:
+    q = f"## Задача\n{task_of(messages)}\n\n## Журнал\n{journal(messages, 60)}\n\n## Итог\n{next((m.get('content') or '' for m in reversed(messages) if m['role'] == 'assistant' and m.get('content')), '')[:1500]}"
+    try:
+        r = {"content": await judge(s, LESSONS_SYSTEM, q, 0.1)}
+    except Exception:
+        log.warning("lessons call failed", exc_info=True)
+        return []
+    log.info("lessons: %s", (r.get("content") or "")[:300])
+    return [str(x).strip()[:300] for x in (parse_json(r.get("content") or "") or {}).get("lessons") or [] if str(x).strip()][:3]
+
+
+def add_lessons(cur: str, new: list, limit: int = 12000) -> str:
+    have = set(cur.split("\n"))
+    lines = [f"- {datetime.now().strftime('%d.%m')} {x}" for x in new if f"- {x}" not in have and not any(x in h for h in have)]
+    out = (cur.rstrip() or "# Уроки прошлых задач") + ("\n" + "\n".join(lines) if lines else "")
+    while len(out) > limit:
+        parts = out.split("\n")
+        out = "\n".join(parts[:1] + parts[2:])
+    return out + "\n"
+
+
+CRITIC_SYSTEM = ("Ты строгий проверяющий. Тебе дают задачу пользователя, план, журнал действий агента и его итоговый ответ. "
+                 "Реши, выполнена ли задача полностью по каждому требованию: файлы реально созданы, команды реально запускались и прошли, "
+                 "ничего не придумано. Ответь только JSON: {\"done\": true|false, \"missing\": [\"что конкретно не сделано или не проверено\", ...]}.")
+PLANNER_SYSTEM = ("Ты планировщик для агента-исполнителя (маленькой модели). Разбей задачу пользователя на 3–10 конкретных проверяемых шагов "
+                  "в порядке выполнения; в каждом шаге — что сделать и как проверить. Учитывай инструменты: fs_write/fs_edit/fs_read, shell_exec, git, plan_update. "
+                  "Ответь только JSON: {\"steps\": [\"шаг\", ...], \"tips\": \"1–3 коротких совета исполнителю\"}.")
+
+
+def task_of(messages: list) -> str:
+    us = [m for m in messages if m["role"] == "user" and not m.get("system") and not m.get("poll")]
+    pick = us[:1] + [m for m in us[-2:] if m is not us[0]] if us else []  # the original request plus the latest follow-ups
+    return "\n\n".join((m.get("content") or "")[:3000] for m in pick)[-6000:]
+
+
+def journal(messages: list, limit: int = 40) -> str:
+    out = []
+    for m in messages[-200:]:
+        if m["role"] == "tool":
+            c = m.get("content") or ""
+            c = c if len(c) <= 500 else c[:150] + " … " + c[-350:]
+            out.append(f"- {m.get('toolName')}({(m.get('toolArgs') or '')[:160]}) → {m.get('toolStatus')}: {c}")
+    return "\n".join(out[-limit:]) or "(инструменты не вызывались)"
+
+
+def parse_json(text: str) -> dict | None:
+    m = re.search(r"\{.*\}", text or "", re.S)
+    try:
+        return json.loads(m.group(0)) if m else None
+    except ValueError:
+        return None
+
+
+def judge_settings(s: dict, json_mode: bool = True) -> dict:
+    """Settings for planner/critic/lessons calls: the bigger model if set, JSON output mode requested."""
+    pm = (s.get("plannerModel") or "").strip()
+    return {**s, **({"model": pm} if pm else {}), **({"_json": True} if json_mode else {})}
+
+
+async def judge(s: dict, system: str, user: str, temperature: float) -> str:
+    """A planner/critic/lessons call in JSON mode; when that yields no JSON (some thinking models answer empty), retried once without it."""
+    for jm in (True, False):
+        r = await llm.chat(judge_settings(s, jm), [{"role": "system", "content": system}, {"role": "user", "content": user}], [], None, None, temperature)
+        if parse_json(r.get("content") or "") is not None:
+            break
+    return r.get("content") or ""
+
+
+async def critic(s: dict, messages: list, plan: list | None, final: str, task: str = "") -> list:
+    """Returns what is still missing (empty when the work looks complete or the critic fails).
+    messages should be the current run only: in a scheduled chat earlier runs made the same calls, and judging them as
+    part of this run made the critic demand "exactly one ssh_exec" after dozens of past runs."""
+    plan_s = "\n".join(f"- [{x.get('status')}] {x.get('title')}" for x in plan or []) or "(нет)"
+    q = f"## Задача\n{task or task_of(messages)}\n\n## План\n{plan_s}\n\n## Журнал действий\n{journal(messages)}\n\n## Итоговый ответ агента\n{final[:3000]}"
+    try:
+        r = {"content": await judge(s, CRITIC_SYSTEM, q, 0.1)}
+    except Exception:
+        log.warning("critic call failed", exc_info=True)
+        return []
+    log.info("critic: %s", (r.get("content") or "")[:300])
+    d = parse_json(r.get("content") or "")
+    if not d or d.get("done", True):
+        return []
+    return [str(x)[:300] for x in d.get("missing") or []][:6]
+
+
+async def plan_with(s: dict, task: str) -> dict | None:
+    try:
+        r = {"content": await judge(s, PLANNER_SYSTEM, task[:6000], 0.2)}
+    except Exception:
+        log.warning("planner call failed", exc_info=True)
+        return None
+    d = parse_json(r.get("content") or "")
+    steps = [str(x)[:200] for x in (d or {}).get("steps") or [] if str(x).strip()]
+    return {"steps": steps[:10], "tips": str((d or {}).get("tips") or "")[:600]} if steps else None
+
+
+def relevant(text: str, focus: str, budget: int) -> str:
+    """Keeps a long memory/knowledge file within budget: the head plus the lines that share words with the current task."""
+    if len(text) <= budget:
+        return text
+    if not words(focus):
+        return text[:budget] + f"\n[…обрезано до {budget} символов; полностью — kb_read]"
+    lines = text.split("\n")
+    fw = words(focus)
+    head, out, size = [], [], 0
+    for ln in lines[:8]:
+        head.append(ln)
+        size += len(ln) + 1
+    scored = sorted(((len(words(ln) & fw), i) for i, ln in enumerate(lines[8:], 8) if ln.strip()), key=lambda x: -x[0])
+    pick = set()
+    for sc, i in scored:
+        if sc == 0 or size + len(lines[i]) > budget:
+            continue
+        pick.add(i)
+        size += len(lines[i]) + 1
+    body = [lines[i] for i in sorted(pick)]
+    return "\n".join(head + body) + f"\n[…показаны строки, относящиеся к задаче: {len(head) + len(body)} из {len(lines)}; полностью — kb_read]"
+
+
+def apply_mode(s: dict, chat: dict) -> dict:
+    """Token modes on top of the settings: lite = economy, normal = optimal, ultra = maximum quality; plus the chat's reasoning override."""
+    mode, steps, ctx = chat.get("mode") or s.get("defaultMode") or "normal", int(s.get("maxSteps", 30)), int(s.get("contextChars", 60000))
+    if mode == "lite":
+        s = {**s, "reasoningEffort": "low", "maxSteps": max(8, steps // 2), "critic": False, "plannerModel": "", "lessons": False,
+             "skillHints": False, "diffReview": False, "autoCompress": True, "contextChars": max(20000, ctx // 2)}
+    elif mode == "ultra":
+        s = {**s, "reasoningEffort": "high", "maxSteps": steps * 2, "critic": True, "contextChars": ctx * 3 // 2}
+        if (s.get("ultraModel") or "").strip() and not (chat.get("model") or "").strip():
+            s["model"] = s["ultraModel"].strip()
+    if chat.get("effort") and chat["effort"] != "auto":
+        s = {**s, "reasoningEffort": chat["effort"]}
+    return s
+
+
+def expand_macro(s: dict, text: str) -> str:
+    """"/name rest" -> macro text; {args} in the macro is replaced by rest, otherwise rest is appended."""
+    t = (text or "").strip()
+    if not t.startswith("/"):
+        return text
+    name, _, rest = t[1:].partition(" ")
+    m = next((x for x in s.get("macros") or [] if (x.get("name") or "").strip().lstrip("/").lower() == name.lower()), None)
+    if not m or not (m.get("text") or "").strip():
+        return text
+    body, rest = m["text"].strip(), rest.strip()
+    return body.replace("{args}", rest) if "{args}" in body else body + (f"\n\n{rest}" if rest else "")
+
+
+def skill_hints(skills: list, messages: list, k: int = 3) -> str:
+    """Names of installed skills that look relevant to the latest request; the model still loads them via skill_load."""
+    q = next((m.get("content") or "" for m in reversed(messages) if m["role"] == "user" and not m.get("system")), "")
+    words = {w[:6] for w in re.findall(r"\w{4,}", q.lower())}
+    if not words:
+        return ""
+    def score(x):
+        hay = f"{x.get('name', '')} {x.get('description', '')}".lower()
+        return sum(w in hay for w in words)
+    top = [x for x in sorted((x for x in skills if x.get("enabled")), key=score, reverse=True)[:k] if score(x) >= 2]
+    if not top:
+        return ""
+    return "Возможно, пригодятся навыки (если подходят — загрузи skill_load): " + ", ".join(x.get("dir") or x.get("name") for x in top)
+
+
+REVIEW_SYSTEM = ("Ты ревьюер кода. Тебе дают дифф перед коммитом и задачу. Ищи только серьёзное: явные баги, сломанный синтаксис, "
+                 "удалённый нужный код, секреты в коде, мусор (кэш, временные файлы), правку тестов вместо кода. Мелочи стиля не считаются. "
+                 'Ответь только JSON: {"ok": true|false, "issues": ["коротко, с файлом", ...]}.')
+
+
+async def review_diff(s: dict, diff: str, task: str) -> list:
+    raw = await judge(s, REVIEW_SYSTEM, f"## Задача\n{task[:3000]}\n\n## Дифф\n{clip(diff, 30000)}", 0.1)
+    d = parse_json(raw) or {}
+    return [] if d.get("ok", True) else [str(x) for x in d.get("issues") or []][:8]

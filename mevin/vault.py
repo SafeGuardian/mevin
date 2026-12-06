@@ -1,0 +1,187 @@
+"""Encrypted vault (Fernet, key derived from MIRAGE_SECRET) and SSH tools that use its entries without showing secrets to the model."""
+import asyncio
+import base64
+import json
+import os
+import re
+import threading
+from pathlib import Path
+
+
+from .tools import P, make_tool
+
+PUBLIC = ("id", "name", "kind", "host", "port", "user", "description", "updatedAt")
+KINDS = ("ssh", "password", "token", "note")
+
+
+def _key(root: Path) -> bytes:
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+    sec = os.environ.get("MEVIN_SECRET") or os.environ.get("MIRAGE_SECRET")
+    if not sec:
+        kf = root / "vault.key"
+        if not kf.exists():
+            kf.write_bytes(os.urandom(32).hex().encode())
+            kf.chmod(0o600)
+        sec = kf.read_text().strip()
+    raw = HKDF(algorithm=hashes.SHA256(), length=32, salt=b"mirage-vault", info=b"v1").derive(sec.encode())
+    return base64.urlsafe_b64encode(raw)
+
+
+class Vault:
+    def __init__(self, root: Path):
+        self.root = Path(root)
+        self.path = self.root / "vault.enc"
+        try:
+            from cryptography.fernet import Fernet
+            self.f = Fernet(_key(self.root))
+        except ImportError:
+            self.f = None  # secrets need mevin[vault]; everything else works without it
+        self.lock = threading.Lock()
+
+    def _load(self) -> list:
+        if not self.path.exists():
+            return []
+        self._need()
+        return json.loads(self.f.decrypt(self.path.read_bytes()))
+
+    def _need(self):
+        if self.f is None:
+            raise RuntimeError("Хранилище секретов требует pip install 'mevin[vault]'")
+
+    def _save(self, items: list):
+        self._need()
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_bytes(self.f.encrypt(json.dumps(items, ensure_ascii=False).encode()))
+        tmp.chmod(0o600)
+        tmp.replace(self.path)
+
+    def list(self) -> list:
+        with self.lock:
+            return [{k: e.get(k) for k in PUBLIC} | {"hasSecret": bool(e.get("secret"))} for e in self._load()]
+
+    def get(self, name_or_id: str) -> dict | None:
+        n = (name_or_id or "").strip().casefold()
+        with self.lock:
+            return next((e for e in self._load() if n and n in (e.get("id", "").casefold(), (e.get("name") or "").strip().casefold())), None)
+
+    def put(self, e: dict, now: int) -> dict:
+        with self.lock:
+            items = self._load()
+            old = next((x for x in items if x["id"] == e.get("id")), None)
+            kind = e.get("kind") if e.get("kind") in KINDS else "password"
+            new = {k: e.get(k) for k in PUBLIC if k in e} | {"kind": kind, "updatedAt": now}
+            new["secret"] = e["secret"] if e.get("secret") else (old or {}).get("secret", "")
+            if new.get("port") in ("", None):
+                new.pop("port", None)
+            items = [new if x["id"] == new["id"] else x for x in items] if old else items + [new]
+            self._save(items)
+            return {k: new.get(k) for k in PUBLIC} | {"hasSecret": bool(new.get("secret"))}
+
+    def delete(self, eid: str):
+        with self.lock:
+            self._save([x for x in self._load() if x["id"] != eid])
+
+    def secrets(self) -> list:
+        with self.lock:
+            return [e["secret"] for e in self._load() if len(e.get("secret") or "") >= 4]
+
+
+def secret_env(vault: Vault, refs) -> dict:
+    """{"ENV_NAME": "vault entry"} -> {"ENV_NAME": secret}: commands get the value, the agent only ever sees the name."""
+    out = {}
+    if isinstance(refs, str) and refs.strip():
+        import json
+        try:
+            refs = json.loads(refs)
+        except ValueError:
+            raise ValueError('secrets должен быть объектом {"ИМЯ": "запись vault"}')
+    for k, name in (refs or {}).items() if isinstance(refs, dict) else []:
+        e = vault.get(str(name))
+        if not e or not e.get("secret"):
+            raise ValueError(f"В vault нет записи «{name}» с секретом. Список: vault_list")
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(k)):
+            raise ValueError(f"Плохое имя переменной {k}")
+        out[str(k)] = e["secret"]
+    return out
+
+
+def redact(text: str, vault: Vault) -> str:
+    for s in vault.secrets():
+        for part in [s] + [ln for ln in s.splitlines() if len(ln) >= 8]:
+            text = text.replace(part, "•••")
+    return text
+
+
+async def ssh_run(e: dict, command: str, timeout: int, known_hosts: Path, upload: tuple | None = None) -> str:
+    import asyncssh
+    host, port, user = e.get("host"), int(e.get("port") or 22), e.get("user") or "root"
+    if not host:
+        raise ValueError(f"У записи «{e.get('name')}» не указан host")
+    sec = e.get("secret") or ""
+    kw = {"client_keys": [asyncssh.import_private_key(sec)]} if "PRIVATE KEY" in sec else {"password": sec, "client_keys": None}
+    known = known_hosts.read_text().splitlines() if known_hosts.exists() else []
+    pinned = [ln.split(" ", 1)[1] for ln in known if ln.split(" ", 1)[0] == f"[{host}]:{port}"]
+    # Trust on first use: the first host key is pinned, later connections must present it.
+    trust = (lambda h, a, p: ([asyncssh.import_public_key(k) for k in pinned], [], [])) if pinned else None
+    async with asyncssh.connect(host, port=port, username=user, known_hosts=trust, connect_timeout=20, **kw) as conn:
+        if not pinned:
+            with known_hosts.open("a") as f:
+                f.write(f"[{host}]:{port} {conn.get_server_host_key().export_public_key().decode().strip()}\n")
+        if upload:
+            async with conn.start_sftp_client() as sftp:
+                async with sftp.open(upload[0], "wb") as f:
+                    await f.write(upload[1])
+            return f"Записано {len(upload[1])} байт в {upload[0]}"
+        r = await asyncio.wait_for(conn.run(command, check=False), timeout)
+        out = (r.stdout or "") + (("\n[stderr]\n" + r.stderr) if r.stderr else "")
+        return f"[exit {r.exit_status}]\n{out}"
+
+
+def vault_tools(vault: Vault, store) -> list:
+    kh = vault.root / "ssh_known_hosts"
+
+    async def vlist(a):
+        items = vault.list()
+        if not items:
+            return "Vault пуст. Пользователь добавляет записи в веб-панели: Возможности → Vault."
+        return "\n".join(f"- {e['name']} ({e['kind']})" + (f" {e.get('user') or 'root'}@{e['host']}:{e.get('port') or 22}" if e.get("host") else "") +
+                         (f" — {e['description']}" if e.get("description") else "") for e in items)
+
+    def entry(name):
+        e = vault.get(name)
+        if not e:
+            raise ValueError(f"В vault нет записи «{name}». Список: vault_list")
+        return e
+
+    async def sexec(a):
+        e = entry(a.get("server", ""))
+        out = await ssh_run(e, a.get("command", ""), min(int(a.get("timeout") or 120), 1800), kh)
+        out = redact(out, vault)
+        return out if len(out) <= 12000 else out[:6000] + f"\n[…{len(out) - 12000} символов пропущено, сузь вывод: tail, grep, --since…]\n" + out[-6000:]
+
+    async def supload(a):
+        e = entry(a.get("server", ""))
+        data = a["content"].encode() if a.get("content") is not None else None
+        if data is None and a.get("from"):
+            from .store import safe_rel
+            rel = safe_rel(a["from"])
+            folder, _, rest = (rel or "").partition("/")
+            src = store.folder_dir(folder) / rest if rel else None
+            if not src or not src.is_file():
+                raise ValueError("Файл from не найден")
+            data = src.read_bytes()
+        if data is None:
+            raise ValueError("Нужен content или from")
+        return await ssh_run(e, "", 120, kh, upload=(a["path"], data))
+
+    return [
+        make_tool("vault_list", "Список записей зашифрованного vault (серверы, пароли, токены) без самих секретов.", {}, [], vlist),
+        make_tool("ssh_exec", "Выполнить команду на удалённом сервере по SSH. server — имя записи из vault (там host, user, ключ или пароль). "
+                  "Секреты не показываются. Перед опасными действиями (удаление данных, перезагрузка, изменение доступа) опиши план и спроси пользователя.",
+                  {"server": P("string", "Имя записи vault"), "command": P("string", "Команда shell"), "timeout": P("integer", "Секунд, по умолчанию 120")},
+                  ["server", "command"], sexec),
+        make_tool("ssh_upload", "Записать файл на удалённый сервер по SFTP: текст content или файл from из синхронизированной папки.",
+                  {"server": P("string", "Имя записи vault"), "path": P("string", "Путь на удалённом сервере"), "content": P("string", "Текст файла"),
+                   "from": P("string", "Файл в синхронизированной папке")}, ["server", "path"], supload),
+    ]

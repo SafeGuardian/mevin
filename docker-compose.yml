@@ -1,0 +1,13 @@
+services:
+  mevin:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8031:8031"
+    environment:
+      MEVIN_ADMIN_PASSWORD: ${MEVIN_ADMIN_PASSWORD:?set MEVIN_ADMIN_PASSWORD}
+      MEVIN_PUBLIC_URL: ${MEVIN_PUBLIC_URL:-http://127.0.0.1:8031}
+    volumes:
+      - mevin-data:/data
+volumes:
+  mevin-data:

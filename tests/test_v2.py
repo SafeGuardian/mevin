@@ -1,0 +1,594 @@
+import asyncio
+import json
+import time
+
+from mevin import agent, llm, main
+from test_api import client  # noqa: F401
+
+
+def _fake(steps):
+    calls = []
+
+    async def fake(settings, messages, tools, on_delta=None, reasoning_effort=None, temperature=None):
+        calls.append(messages)
+        names = {t["function"]["name"] for t in tools}
+        assert {"message_user", "wait", "plan_update", "shell_start", "git"} <= names
+        return steps(messages)
+    return fake, calls
+
+
+def _setup():
+    s = main.store.settings()
+    main.store.save_settings({**s, "autoMemory": False, "toolSelect": False, "critic": False, "autoTest": False})
+
+
+def call(name, **args):
+    return {"content": "", "reasoning": "", "tool_calls": [{"id": "c" + str(time.time_ns()), "name": name, "arguments": json.dumps(args)}]}
+
+
+def text(t):
+    return {"content": t, "reasoning": "", "tool_calls": []}
+
+
+def test_message_user_block_waits_and_resumes(client, monkeypatch):  # noqa: F811
+    _setup()
+
+    def steps(ms):
+        last = ms[-1]
+        if last["role"] == "user" and last["content"] == "сделай":
+            return call("message_user", message="Какой цвет?", block=True)
+        return text("Готово: " + last["content"])
+    fake, calls = _fake(steps)
+    monkeypatch.setattr(llm, "chat", fake)
+
+    async def go():
+        c = main.store.create_chat()
+        main.runner.send(c["id"], "сделай")
+        await main.runner.tasks[c["id"]]
+        st = main.store.chat(c["id"])
+        assert st["waiting"] == "Какой цвет?" and main.runner.status(st) == "waiting"
+        assert len(calls) == 1
+        ev = [e for e in main.store.events(0) if e["chat_id"] == c["id"]]
+        assert [e["kind"] for e in ev] == ["waiting"]
+        main.runner.send(c["id"], "синий")
+        await main.runner.tasks[c["id"]]
+        return main.store.chat(c["id"])
+    c = asyncio.run(go())
+    assert "waiting" not in c and c["messages"][-1]["content"] == "Готово: синий"
+
+
+def test_wait_sleeps_and_wakes_on_shell_exit(client, monkeypatch):  # noqa: F811
+    _setup()
+
+    def steps(ms):
+        last = ms[-1]
+        if last["role"] == "user" and last["content"] == "собери":
+            return call("shell_start", id="build", command="sleep 2; echo BUILD-OK")
+        if last["role"] == "tool" and "build" in last["content"] and "запущена" in last["content"]:
+            return call("wait", shell_id="build", reason="сборка")
+        if last["role"] == "tool":
+            return text("сплю")
+        return text("итог: " + ("BUILD-OK" if "BUILD-OK" in last["content"] else "нет"))
+    fake, calls = _fake(steps)
+    monkeypatch.setattr(llm, "chat", fake)
+
+    async def go():
+        c = main.store.create_chat()
+        main.runner.send(c["id"], "собери")
+        await main.runner.tasks[c["id"]]
+        assert main.runner.status(main.store.chat(c["id"])) == "sleeping"
+        for _ in range(50):
+            await asyncio.sleep(0.1)
+            t = main.runner.tasks.get(c["id"])
+            if t and main.store.chat(c["id"]).get("sleep") is None:
+                await t
+                break
+        return main.store.chat(c["id"])
+    c = asyncio.run(go())
+    wake = [m for m in c["messages"] if m.get("system")]
+    assert wake and "build" in wake[0]["content"] and c["messages"][-1]["content"] == "итог: BUILD-OK"
+    assert main.runner._waits() == {}
+
+
+def test_timer_wait_persists_and_webhook(client, monkeypatch):  # noqa: F811
+    _setup()
+    monkeypatch.setattr(llm, "chat", _fake(lambda ms: call("wait", webhook=True, minutes=30) if ms[-1]["content"] == "жди" else text("ок " + ms[-1]["content"][:40]))[0])
+
+    async def go():
+        c = main.store.create_chat()
+        main.runner.send(c["id"], "жди")
+        await main.runner.tasks[c["id"]]
+        return c["id"]
+    cid = asyncio.run(go())
+    w = main.runner._waits()[cid]
+    assert w["until"] > time.time() * 1000 + 25 * 60_000 and w["hook"]
+    listed = next(x for x in client.get("/api/chats").json() if x["id"] == cid) if client.post("/api/login", json={"password": "pw"}).status_code == 200 else None
+    assert listed["status"] == "sleeping"
+    assert client.post("/api/hooks/nope", content=b"x").status_code == 404
+    assert client.post(f"/api/hooks/{w['hook']}", content=b"deploy done").status_code == 200
+    for _ in range(50):
+        if main.store.chat(cid)["messages"][-1]["role"] == "assistant" and not main.store.chat(cid)["messages"][-1].get("streaming"):
+            break
+        time.sleep(0.05)
+    assert "пришёл вебхук" in main.store.chat(cid)["messages"][-1]["content"]
+
+
+def test_plan_and_playbooks_api(client, monkeypatch):  # noqa: F811
+    _setup()
+    monkeypatch.setattr(llm, "chat", _fake(lambda ms: call("plan_update", items=[{"title": "A", "status": "done"}, {"title": "B", "status": "in_progress"}])
+                                          if ms[-1]["role"] == "user" else text("ок"))[0])
+    assert client.post("/api/login", json={"password": "pw"}).status_code == 200
+    r = client.put("/api/playbooks/p1", json={"title": "Деплой", "description": "как", "body": "1. собрать"}).json()
+    assert r["title"] == "Деплой" and client.get("/api/playbooks").json()[0]["id"] == "p1"
+    cid = client.post("/api/playbooks/p1/run", json={"input": "ветка main"}).json()["chatId"]
+    for _ in range(50):
+        c = main.store.chat(cid)
+        if c.get("plan"):
+            break
+        time.sleep(0.05)
+    assert c["title"] == "Деплой" and "ветка main" in c["messages"][0]["content"]
+    assert [x["status"] for x in c["plan"]] == ["done", "in_progress"]
+
+
+def test_shell_api(client):  # noqa: F811
+    assert client.post("/api/login", json={"password": "pw"}).status_code == 200
+    m = client.post("/api/shells", json={"id": "t1", "command": "read x; echo got:$x"}).json()
+    assert m["id"] == "t1"
+    assert client.post("/api/shells/t1/input", json={"text": "hi\n"}).json()["ok"]
+    for _ in range(40):
+        r = client.get("/api/shells/t1").json()
+        if not r["running"]:
+            break
+        time.sleep(0.05)
+    assert "got:hi" in r["text"] and r["exitCode"] == 0
+    assert client.get("/api/workspace").json()["dir"] is True
+    assert client.get("/api/workspace", params={"path": "../.."}).status_code in (400, 404)
+
+
+def test_v2_proxy_keeps_no_cookies(monkeypatch):
+    import httpx
+    from mevin import v2
+
+    def handler(req):
+        if req.url.path == "/api/login":
+            return httpx.Response(200, json={"ok": True}, headers={"set-cookie": "mirage_session=SECRET; Path=/; HttpOnly"})
+        return httpx.Response(200, json={"cookie": req.headers.get("cookie")})
+    monkeypatch.setattr(v2, "client", httpx.AsyncClient(base_url="http://up", transport=httpx.MockTransport(handler), cookies=v2._NoJar()))
+    from fastapi.testclient import TestClient
+    with TestClient(v2.app) as a:
+        r = a.post("/api/login", json={"password": "x"})
+        assert "mirage_session=SECRET" in r.headers["set-cookie"]
+    with TestClient(v2.app) as b:
+        assert b.get("/api/me").json()["cookie"] is None
+
+
+def test_shell_switch_hides_shell_and_git(client):  # noqa: F811
+    from mevin.devin_tools import session_tools
+    names = {t.name for t in session_tools(main.runner, "x", 0, shell=False)}
+    assert "plan_update" in names and "message_user" in names and not names & {"shell_start", "shell_output", "git"}
+
+
+def test_paused_scheduled_run_completes_after_reply(client, monkeypatch):  # noqa: F811
+    _setup()
+    monkeypatch.setattr(llm, "chat", _fake(lambda ms: call("message_user", message="Подтверди", block=True) if ms[-1]["content"] == "отчёт" else text("сделано"))[0])
+    done = []
+
+    async def go():
+        c = main.store.create_chat()
+        main.runner.send(c["id"], "отчёт", task_title="Утренний отчёт", on_done=lambda st, fin: done.append(st))
+        assert await main.runner.tasks[c["id"]] == "paused"
+        assert done == [] and main.runner.pending[c["id"]][0] == "Утренний отчёт"
+        main.runner.send(c["id"], "да")
+        assert await main.runner.tasks[c["id"]] == "ok"
+    asyncio.run(go())
+    assert done == ["ok"]
+
+
+def test_shell_wake_retried_while_chat_busy(client, monkeypatch):  # noqa: F811
+    c = main.store.create_chat()
+    main.runner.sleep(c["id"], shell="gone")
+    started = []
+    monkeypatch.setattr(main.runner, "start", lambda cid, title=None, on_done=None: started.append(cid) or True)
+    monkeypatch.setattr(main.runner, "running", lambda: [c["id"]])
+    main.runner._shell_exit("gone", 0)
+    assert started == [] and c["id"] in main.runner._waits()
+    monkeypatch.setattr(main.runner, "running", lambda: [])
+    assert main.runner._wake_due(c["id"], main.runner._waits()[c["id"]])
+    assert started == [c["id"]] and "gone" in main.store.chat(c["id"])["messages"][-1]["content"]
+
+
+def test_new_scheduled_run_supersedes_paused_one(client, monkeypatch):  # noqa: F811
+    _setup()
+    monkeypatch.setattr(llm, "chat", _fake(lambda ms: call("message_user", message="?", block=True) if ms[-1]["content"] == "отчёт" else text("ok"))[0])
+    first, second = [], []
+
+    async def go():
+        c = main.store.create_chat()
+        main.runner.send(c["id"], "отчёт", on_done=lambda st, fin: first.append(st))
+        assert await main.runner.tasks[c["id"]] == "paused"
+        main.runner.send(c["id"], "привет", on_done=lambda st, fin: second.append(st))
+        await main.runner.tasks[c["id"]]
+        main.runner.send(c["id"], "ещё")
+        await main.runner.tasks[c["id"]]
+    asyncio.run(go())
+    assert first == ["superseded"] and second == ["ok"]
+
+
+def test_many_skills_are_searched_not_listed(client):  # noqa: F811
+    from mevin.store import render_skill
+    from mevin.tools import build_tools
+    for i in range(300):
+        main.store.put_skill(f"s{i}", {"SKILL.md": render_skill(f"s{i}", f"Описание навыка номер {i} " + "x" * 40, "тело")}, b64=False)
+    main.store.put_skill("pdf-tools", {"SKILL.md": render_skill("pdf-tools", "Работа с PDF: извлечь текст, склеить", "тело")}, b64=False)
+    sp = agent.system_prompt(main.store, {"skill_search"}, [], None)
+    assert "Установлено навыков: 301" in sp and "Описание навыка номер 5 " not in sp
+    t = next(t for t in build_tools(main.store) if t.name == "skill_search")
+    assert asyncio.run(t.run({"query": "склеить pdf"})).startswith("- pdf-tools")
+
+
+def test_message_sent_mid_run_is_queued_then_delivered(client, monkeypatch):  # noqa: F811
+    _setup()
+    seen = []
+
+    async def fake(settings, messages, tools, on_delta=None, reasoning_effort=None, temperature=None):
+        seen.append([m["role"] for m in messages[1:]])
+        last = messages[-1]
+        if last["role"] == "user" and last["content"] == "долгая":
+            return call("wait", minutes=0.02)
+        if last["role"] == "tool":
+            return text("готово")
+        return text("ответ: " + last["content"][-20:])
+    monkeypatch.setattr(llm, "chat", fake)
+
+    async def go():
+        c = main.store.create_chat()
+        main.runner.send(c["id"], "долгая")
+        await asyncio.sleep(0.3)
+        assert main.runner.send(c["id"], "и ещё вот это") is True
+        st = main.store.chat(c["id"])
+        assert st["messages"][-1].get("queued") or st["messages"][-2].get("queued")
+        await main.runner.tasks[c["id"]]
+        for _ in range(30):
+            await asyncio.sleep(0.05)
+            t = main.runner.tasks[c["id"]]
+            if t.done():
+                break
+        await main.runner.tasks[c["id"]]
+        return main.store.chat(c["id"])
+    c = asyncio.run(go())
+    ms = c["messages"]
+    assert not any(m.get("queued") for m in ms)
+    q = next(i for i, m in enumerate(ms) if m.get("content") == "и ещё вот это")
+    assert ms[q].get("midRun") and ms[q - 1]["role"] == "tool"
+    assert ms[-1]["content"].startswith("ответ:") and "и ещё вот это" in ms[-1]["content"]
+    assert all(r.count("tool") <= r.count("assistant") for r in seen)
+
+
+def test_history_alternates_roles():
+    h = agent.alternate([{"role": "user", "content": "a"}, {"role": "assistant", "content": ""}, {"role": "assistant", "content": ""},
+                         {"role": "user", "content": "b"}, {"role": "assistant", "content": "x"},
+                         {"role": "assistant", "content": "y", "tool_calls": [{"id": "1"}]}, {"role": "tool", "content": "r"}])
+    assert [m["role"] for m in h] == ["user", "assistant", "tool"]
+    assert h[0]["content"] == "a\n\nb" and h[1]["content"] == "x\n\ny" and h[1]["tool_calls"]
+
+
+def test_shell_cwd_accepts_workspace_prefix(client):  # noqa: F811
+    from mevin.tools import build_tools
+    (main.store.workspace / "proj").mkdir()
+    t = next(t for t in build_tools(main.store) if t.name == "shell_exec")
+    assert asyncio.run(t.run({"command": "pwd", "cwd": "workspace/proj"})).rstrip().endswith("/workspace/proj")
+    assert "Нет папки" in asyncio.run(t.run({"command": "pwd", "cwd": "nope"}))
+
+
+def test_shell_cwd_accepts_workspace_prefix(client):  # noqa: F811
+    from mevin.tools import build_tools
+    (main.store.workspace / "proj").mkdir()
+    t = next(t for t in build_tools(main.store) if t.name == "shell_exec")
+    assert asyncio.run(t.run({"command": "pwd", "cwd": "workspace/proj"})).rstrip().endswith("/workspace/proj")
+    assert "Нет папки" in asyncio.run(t.run({"command": "pwd", "cwd": "nope"}))
+
+
+def test_recover_tool_calls_from_text():
+    names = {"fs_write", "shell_exec"}
+    r = agent.recover_tool_calls({"content": 'Пишу файл.\n```json\n{"name": "fs_write", "arguments": {"path": "workspace/a.py", "content": "x = {1: 2}\\n"}}\n```', "tool_calls": []}, names)
+    assert r["tool_calls"][0]["name"] == "fs_write" and json.loads(r["tool_calls"][0]["arguments"])["content"] == "x = {1: 2}\n"
+    assert r["content"] == "Пишу файл."
+    r = agent.recover_tool_calls({"content": '<tool_call>{"name": "shell_exec", "arguments": "{\\"command\\": \\"ls\\"}"}</tool_call>', "tool_calls": []}, names)
+    assert r["tool_calls"][0]["arguments"] == '{"command": "ls"}' and r["content"] == ""
+    plain = {"content": 'Пример JSON: {"a": 1} и {"name": "unknown", "arguments": {}}', "tool_calls": []}
+    assert agent.recover_tool_calls(plain, names) == plain
+
+
+def test_error_message_unwraps_task_group():
+    import httpx
+    e = BaseExceptionGroup("unhandled errors in a TaskGroup", [BaseExceptionGroup("x", [httpx.ReadError("oops")])])
+    assert "Связь с моделью" in agent.root_error(e)
+
+
+def test_fs_edit_grep_and_autocheck(client):  # noqa: F811
+    from mevin.tools import build_tools
+    t = {x.name: x for x in build_tools(main.store)}
+    run = lambda n, **a: asyncio.run(t[n].run(a))  # noqa: E731
+    r = run("fs_write", path="workspace/p/m.py", content="def f(x):\n    return x + 1\n")
+    assert "Проверка синтаксиса: OK" in r
+    assert "   2|     return x + 1" in run("fs_read", path="workspace/p/m.py")
+    assert "строка 2" in run("fs_edit", path="workspace/p/m.py", old="   2|     return x + 1", new="    return x + 2")
+    assert (main.store.workspace / "p/m.py").read_text() == "def f(x):\n    return x + 2\n"
+    assert "SyntaxError в строке 2" in run("fs_edit", path="workspace/p/m.py", old="return x + 2", new="return (x + 2")
+    assert "не найден" in run("fs_edit", path="workspace/p/m.py", old="nothing here", new="x")
+    assert "workspace/p/m.py:1: def f(x):" in run("grep", pattern=r"def \w+", path="workspace/p")
+
+
+def test_autotests_run_after_edit(client):  # noqa: F811
+    from mevin.tools import build_tools
+    main.store.save_settings({**main.store.settings(), "autoTest": True})
+    t = {x.name: x for x in build_tools(main.store)}
+    d = main.store.workspace / "q"
+    d.mkdir()
+    (d / ".git").mkdir()
+    (d / "test_a.py").write_text("import unittest\nfrom a import f\nclass T(unittest.TestCase):\n    def test(self):\n        self.assertEqual(f(), 1)\n")
+    r = asyncio.run(t["fs_write"].run({"path": "workspace/q/a.py", "content": "def f():\n    return 2\n"}))
+    assert "Автотесты" in r and "код 1" in r
+    r = asyncio.run(t["fs_edit"].run({"path": "workspace/q/a.py", "old": "return 2", "new": "return 1"}))
+    assert "всё зелёное" in r
+
+
+def test_validate_and_loop_guard():
+    from mevin import smart
+    from mevin.tools import P, make_tool
+    tool = make_tool("fs_write", "", {"path": P("string", ""), "content": P("string", ""), "append": P("boolean", "")}, ["path", "content"], None)
+    args, bad = smart.validate(tool, '{"content": "x"}')
+    assert args is None and "path" in bad
+    args, bad = smart.validate(tool, '{"path": "a", "content": 5, "append": "true"}')
+    assert not bad and args == {"path": "a", "content": "5", "append": True}
+    g = smart.LoopGuard()
+    assert g.note("shell_exec", '{"command":"x"}', "DONE", "exit 1\nboom") == ""
+    assert "уже 2 раз" in g.note("shell_exec", '{"command":"x"}', "DONE", "exit 1\nboom")
+
+
+def test_select_tools_keeps_core_and_relevant(client):  # noqa: F811
+    from mevin import smart
+    from mevin.tools import make_tool
+    tools = [make_tool(n, d, {}, [], None) for n, d in [("fs_read", ""), ("shell_exec", ""), ("browser_open", "Открыть страницу в браузере")] +
+             [(f"mcp_x__t{i}", "Посчитать что-то") for i in range(40)] + [("mcp_Weather__now", "Погода сейчас в городе")]]
+    sel, rest = smart.select_tools(tools, [{"role": "user", "content": "какая погода в Москве и открой сайт в браузере"}], None)
+    names = {t.name for t in sel}
+    assert {"fs_read", "shell_exec", "browser_open", "mcp_Weather__now"} <= names and len(sel) < 25 and rest
+    tools += [make_tool(n, "", {}, [], None) for n in ("pc_list", "pc_exec", "pc_sync")]
+    sel, _ = smart.select_tools(tools, [{"role": "user", "content": "подключись к пк, там дальше собирай"}], None)
+    assert {"pc_list", "pc_exec", "pc_sync"} <= {t.name for t in sel}
+    sel, _ = smart.select_tools(tools, [{"role": "user", "content": "нажми кнопку"}], None)
+    assert "pc_exec" not in {t.name for t in sel}
+
+
+def test_critic_sends_agent_back(client, monkeypatch):  # noqa: F811
+    _setup()
+    main.store.save_settings({**main.store.settings(), "critic": True})
+    state = {"crit": 0}
+
+    async def fake(settings, messages, tools, on_delta=None, reasoning_effort=None, temperature=None):
+        if messages[0]["content"].startswith("Ты строгий проверяющий"):
+            state["crit"] += 1
+            return text('{"done": false, "missing": ["README не создан"]}' if state["crit"] == 1 else '{"done": true}')
+        last = messages[-1]
+        if last["role"] == "user" and last["content"].startswith("[Проверка"):
+            return call("fs_write", path="workspace/r/README.md", content="hi")
+        n = sum(m["role"] == "tool" for m in messages)
+        if n < 3:
+            return call("fs_list", path="")
+        return text("готово")
+    monkeypatch.setattr(llm, "chat", fake)
+
+    async def go():
+        c = main.store.create_chat()
+        main.runner.send(c["id"], "сделай проект")
+        await main.runner.tasks[c["id"]]
+        return main.store.chat(c["id"])
+    c = asyncio.run(go())
+    assert state["crit"] == 2 and (main.store.workspace / "r/README.md").exists()
+    assert any(m.get("system") and "README не создан" in m["content"] for m in c["messages"])
+
+
+def test_relevant_memory_trim():
+    from mevin import smart
+    mem = "# Память\n" + "\n".join(f"- факт номер {i} про разное" for i in range(500)) + "\n- Пользователь любит Python и pytest"
+    out = smart.relevant(mem, "напиши тесты pytest на Python", 2000)
+    assert len(out) < 2300 and "любит Python и pytest" in out
+
+
+def test_fold_clip_and_text_call():
+    from mevin import smart
+    out = [{"role": "tool", "content": "x" * 2000} for _ in range(13)]
+    f = smart.fold([dict(m) for m in out])
+    assert sum("свёрнуто" in m["content"] for m in f) == 6 and f[-1]["content"] == "x" * 2000
+    c = smart.clip("a" * 100 + "END", 60)
+    assert c.endswith("END") and "пропущено" in c
+    assert smart.text_call('{"name": "fs_read", "arguments": {broken', {"fs_read"}) == "fs_read"
+    assert smart.text_call('{"name": "nope"}', {"fs_read"}) == ""
+
+
+def test_guard_flip_flop_and_escalate():
+    from mevin import smart
+    g = smart.LoopGuard()
+    a = json.dumps({"path": "p.py", "old": "A", "new": "B"})
+    b = json.dumps({"path": "p.py", "old": "B", "new": "A"})
+    assert g.note("fs_edit", a, "DONE", "ok") == ""
+    assert "по кругу" in g.note("fs_edit", b, "DONE", "ok")
+    red = "Изменено\nАвтотесты (-m unittest, код 1):\nFAIL"
+    for i in range(3):
+        w = g.note("fs_edit", json.dumps({"path": "p.py", "old": f"x{i}", "new": f"y{i}"}), "DONE", red)
+    assert "трёх правок" in w
+    assert g.escalate() and not g.escalate()
+
+
+def test_repo_map_and_regression_hint(client):  # noqa: F811
+    import subprocess
+    from mevin.tools import build_tools
+    main.store.save_settings({**main.store.settings(), "autoTest": True})
+    t = {x.name: x for x in build_tools(main.store)}
+    d = main.store.workspace / "rg"
+    d.mkdir()
+    (d / "test_a.py").write_text("import unittest\nfrom a import f, g\nclass T(unittest.TestCase):\n    def test_f(self):\n        self.assertEqual(f(), 1)\n"
+                                 "    def test_g(self):\n        self.assertEqual(g(), 2)\n")
+    (d / "a.py").write_text("def f():\n    return 1\n\n\ndef g():\n    return 2\n")
+    subprocess.run("git init -q && git add -A && git -c user.email=a@b -c user.name=t commit -qm init", shell=True, cwd=d, check=True)
+    r = asyncio.run(t["fs_edit"].run({"path": "workspace/rg/a.py", "old": "return 2", "new": "return 2  # same"}))
+    assert "всё зелёное" in r
+    r = asyncio.run(t["fs_edit"].run({"path": "workspace/rg/a.py", "old": "return 1", "new": "return 5"}))
+    assert "Тесты стали хуже" in r and "refs/mirage/checkpoint -- a.py" in r
+    subprocess.run("git checkout refs/mirage/checkpoint -- a.py", shell=True, cwd=d, check=True)
+    assert "return 1" in (d / "a.py").read_text()
+    m = asyncio.run(t["repo_map"].run({"path": "workspace/rg"}))
+    assert "a.py" in m and "f():1" in m and "class T:3 [test_f, test_g]" in m and ".git" not in m
+
+
+def test_stable_prefix_state_tail_and_escalation(client, monkeypatch):  # noqa: F811
+    _setup()
+    main.store.save_settings({**main.store.settings(), "toolSelect": True, "plannerModel": "big", "model": "small"})
+    seen = []
+
+    async def fake(settings, messages, tools, on_delta=None, reasoning_effort=None, temperature=None):
+        seen.append((settings["model"], messages[0]["content"], messages[-1]["content"]))
+        n = len(seen)
+        if n == 1:
+            return call("plan_update", items=[{"title": "шаг", "status": "in_progress"}])
+        if n <= 5:
+            return call("shell_exec", command="false")
+        return text("готово")
+    monkeypatch.setattr(llm, "chat", fake)
+
+    async def go():
+        c = main.store.create_chat()
+        main.runner.send(c["id"], "сделай")
+        await main.runner.tasks[c["id"]]
+        return main.store.chat(c["id"])
+    c = asyncio.run(go())
+    models = [x[0] for x in seen]
+    assert "big" in models and models[0] == "small"
+    assert len({x[1] for x in seen[1:]}) == 1  # system prompt unchanged step to step
+    assert "[Состояние" in seen[2][2] and "шаг" in seen[2][2]
+    assert any(m.get("escalated") == "big" for m in c["messages"])
+
+
+def test_lessons_written_after_task(client, monkeypatch):  # noqa: F811
+    _setup()
+    main.store.save_settings({**main.store.settings(), "autoMemory": True, "lessons": True})
+
+    async def fake(settings, messages, tools, on_delta=None, reasoning_effort=None, temperature=None):
+        sys_ = messages[0]["content"]
+        if sys_.startswith("Ты разбираешь журнал"):
+            return text('{"lessons": ["pytest запускать из .venv проекта"]}')
+        if sys_.startswith("Ты ведёшь долговременную"):
+            return text('{"add": [], "remove": []}')
+        if sum(m["role"] == "tool" for m in messages) < 5:
+            return call("fs_list", path="")
+        return text("готово")
+    monkeypatch.setattr(llm, "chat", fake)
+
+    async def go():
+        c = main.store.create_chat()
+        main.runner.send(c["id"], "проект")
+        await main.runner.tasks[c["id"]]
+        for _ in range(50):
+            await asyncio.sleep(0.02)
+            if "venv" in main.store.read_kb("lessons.md"):
+                break
+    asyncio.run(go())
+    assert "pytest запускать из .venv проекта" in main.store.read_kb("lessons.md")
+    sp = agent.system_prompt(main.store, set(), [], None, focus="запусти pytest в проекте")
+    assert "Уроки прошлых задач" in sp and ".venv" in sp
+
+
+def test_stall_nudge_and_judge_fallback(client, monkeypatch):  # noqa: F811
+    from mevin import smart
+    _setup()
+    seen = []
+
+    async def fake(settings, messages, tools, on_delta=None, reasoning_effort=None, temperature=None):
+        seen.append(messages[-1]["content"])
+        if len(seen) == 1:
+            return text("Сейчас запущу тесты.")
+        return text("Готово.")
+    monkeypatch.setattr(llm, "chat", fake)
+
+    async def go():
+        c = main.store.create_chat()
+        main.runner.send(c["id"], "сделай")
+        await main.runner.tasks[c["id"]]
+    asyncio.run(go())
+    assert len(seen) == 2 and "описал следующее действие" in seen[1]
+
+    modes = []
+
+    async def judge_fake(settings, messages, tools, on_delta=None, reasoning_effort=None, temperature=None):
+        modes.append(bool(settings.get("_json")))
+        return text("" if settings.get("_json") else '{"done": false, "missing": ["README"]}')
+    monkeypatch.setattr(llm, "chat", judge_fake)
+    assert asyncio.run(smart.critic(main.store.settings(), [{"role": "user", "content": "x"}], None, "ok")) == ["README"]
+    assert modes == [True, False]
+
+
+def test_python_shim(client):  # noqa: F811
+    import shutil
+    from mevin.shells import shell_env
+    env = shell_env(main.store)
+    assert shutil.which("python", path=env["PATH"]) and env["GIT_AUTHOR_NAME"]
+
+
+def test_chat_get_tail_and_since(client):  # noqa: F811
+    _setup()
+    assert client.post("/api/login", json={"password": "pw"}).status_code == 200
+    c = main.store.create_chat("big")
+    c["messages"] = [{"id": f"m{i}", "role": "user", "content": f"msg {i}", "createdAt": i} for i in range(50)]
+    main.store.save_chat(c)
+    r = client.get(f"/api/chats/{c['id']}?tail=10").json()
+    assert len(r["messages"]) == 10 and r["msgOffset"] == 40 and r["msgTotal"] == 50 and r["messages"][0]["content"] == "msg 40" and r["ctxChars"] > 0
+    assert client.get(f"/api/chats/{c['id']}?tail=10&since={r['updatedAt']}").json()["unchanged"] is True
+    assert len(client.get(f"/api/chats/{c['id']}").json()["messages"]) == 50
+
+
+def test_critic_sees_only_current_run(client, monkeypatch):  # noqa: F811
+    _setup()
+    main.store.save_settings({**main.store.settings(), "critic": True})
+    prompts = []
+
+    async def fake(settings, messages, tools, on_delta=None, reasoning_effort=None, temperature=None):
+        if messages[0]["content"].startswith("Ты строгий проверяющий"):
+            prompts.append(messages[-1]["content"])
+            return text('{"done": true}')
+        start = max(i for i, m in enumerate(messages) if m["role"] == "user")
+        if sum(m["role"] == "tool" for m in messages[start:]) < 3:
+            return call("fs_list", path="")
+        return text("готово")
+    monkeypatch.setattr(llm, "chat", fake)
+
+    async def go():
+        c = main.store.create_chat()
+        for t in ("проверка один", "проверка два"):
+            main.runner.send(c["id"], t)
+            await main.runner.tasks[c["id"]]
+    asyncio.run(go())
+    assert len(prompts) == 2
+    assert "проверка два" in prompts[1] and "проверка один" not in prompts[1]
+    assert prompts[1].count("- fs_list(") == 3
+
+
+def test_reasoning_only_step_is_nudged(client, monkeypatch):  # noqa: F811
+    _setup()
+    n = {"k": 0}
+
+    async def fake(settings, messages, tools, on_delta=None, reasoning_effort=None, temperature=None):
+        n["k"] += 1
+        if n["k"] == 1:
+            return {"content": "", "reasoning": "думаю, что делать дальше", "tool_calls": []}
+        return text("итог")
+    monkeypatch.setattr(llm, "chat", fake)
+
+    async def go():
+        c = main.store.create_chat()
+        main.runner.send(c["id"], "сделай")
+        await main.runner.tasks[c["id"]]
+        return main.store.chat(c["id"])
+    c = asyncio.run(go())
+    assert c["messages"][-1]["content"] == "итог" and not any(m["role"] == "error" for m in c["messages"])
+    assert any(m.get("system") and "одними размышлениями" in m["content"] for m in c["messages"])
