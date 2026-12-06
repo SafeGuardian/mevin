@@ -203,7 +203,7 @@ class Sync:
                 base = json.loads(self.state.read_text("utf-8"))
             except Exception:
                 base = {}
-            if base.pop("", None) != m.get("folder"):  # the PC was moved to another server folder: start a fresh baseline
+            if base.pop("", m.get("folder")) != m.get("folder"):  # moved to another server folder: fresh baseline (old state files have no folder)
                 base = {}
             base = {k: v for k, v in base.items() if not excluded(k, patterns)}
             st = {"up": 0, "down": 0, "deleted": 0, "conflicts": []}
