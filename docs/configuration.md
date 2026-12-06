@@ -32,7 +32,7 @@ Settings, and they sync to the phone. See [models.md](models.md) and [bots.md](b
 
 ## Agent loop limits
 
-These are agent settings in `settings.json` (panel: Settings → Agent).
+These are agent settings in `settings.json`.
 
 | Setting | Default | Meaning |
 |---|---|---|
