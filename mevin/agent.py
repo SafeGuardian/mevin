@@ -1026,7 +1026,7 @@ class Runner:
                 step_s, extra = s, ""
                 pm = (s.get("plannerModel") or "").strip()
                 eff = {"off": "none"}.get(s.get("reasoningEffort"), s.get("reasoningEffort"))
-                par = inference.plan(c["messages"], s, self.store.usage()) if inference.enabled(s) and eff in (None, "auto") else None
+                par = inference.plan(c["messages"], s) if inference.enabled(s) and eff in (None, "auto") else None
                 em = ((s.get("escalateModel") or "").strip() or pm) if par and par["escalate"] else pm
                 if guard.escalate() and pm and pm != s["model"]:
                     step_s, extra = {**s, "model": pm}, f"Этот шаг выполняет более сильная модель ({pm}), потому что работа застопорилась: разберись в причине и наметь правильный путь."
@@ -1059,8 +1059,9 @@ class Runner:
                             last_touch[0] = time.time()
                         self.set_msg(chat_id, a["id"], touch=touch, content="".join(buf), reasoning="".join(rbuf), notice="")
                 if par:
+                    par = inference.timed(par, step_s, self.store.usage(), s)
                     eff, budget = par["effort"], par["budget"]
-                    step_s = {**step_s, "_thinkBudget": budget}
+                    step_s = {**step_s, "_thinkBudget": budget, "_thinkSec": par["hardSec"]}
                     self.set_msg(chat_id, a["id"], effort=eff, thinkBudget=budget, thinkWhy=par["reason"])
                 try:
                     call_llm = self._llm(step_s, messages, specs, on_delta, lambda n: self.set_msg(chat_id, a["id"], notice=n), None if eff in (None, "auto") else eff)

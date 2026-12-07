@@ -401,7 +401,7 @@ function perfLine(m) {
   if (p.decode_tps) x.push(`генерация ${Math.round(p.decode_tps)} ток/с`);
   if (p.cached != null) x.push(`кеш ${p.cached}`);
   if (m.effort) x.push(`размышления: ${m.effort}${m.thinkBudget ? " ≤" + m.thinkBudget : ""}${m.thinkWhy ? " — " + esc(m.thinkWhy) : ""}`);
-  if (p.think_n != null || p.think_ms != null) x.push(`думал ${p.think_n != null ? (p.think_est ? "≈" : "") + p.think_n + " ток" : ""}${p.think_ms != null ? " за " + (p.think_ms / 1000).toFixed(1) + " с" : ""}${m.thinkBudget && p.think_n > m.thinkBudget * 1.5 + 256 ? " (API не соблюдает бюджет)" : ""}`);
+  if (p.think_n != null || p.think_ms != null) x.push(`думал ${p.think_n != null ? (p.think_est ? "≈" : "") + p.think_n + " ток" : ""}${p.think_ms != null ? " за " + (p.think_ms / 1000).toFixed(1) + " с" : ""}${p.think_cut ? " (остановлены по времени)" : ""}${m.thinkBudget && !p.think_cut && p.think_n > m.thinkBudget * 1.5 + 256 ? " (API не соблюдает бюджет)" : ""}`);
   return x.join(" · ");
 }
 function usageCard(u) {
@@ -825,10 +825,12 @@ async function settingsPage() {
       <div class="dim small">Progressive Adaptive Reasoning: новый запрос — стартовый бюджет; успешный рабочий шаг — уровнем ниже; повторная ошибка или шаги без прогресса — уровнем выше (архитектурная — на два); на потолке с повторными ошибками — более сильная модель.</div>
       <label class="field"><span>Уровни бюджета размышлений, токены</span><input id="sTl" value="${esc((s.thinkLevels || [256, 512, 1024, 2048, 4096]).join(", "))}"></label>
       <div class="row" style="flex-wrap:wrap">
-        <label class="field"><span>Старт для нового запроса</span><input id="sTs" type="number" value="${s.thinkStart || 2048}"></label>
+        <label class="field"><span>Старт для нового запроса</span><input id="sTst" type="number" value="${s.thinkStart || 1024}"></label>
+        <label class="field"><span>Минимум</span><input id="sTmn" type="number" value="${s.thinkMin || 256}"></label>
         <label class="field"><span>Потолок (и для high)</span><input id="sTm" type="number" value="${s.thinkMax || 4096}"></label>
-        <label class="field"><span>Не дольше, с (по скорости decode)</span><input id="sTsec" type="number" value="${s.thinkMaxSec ?? 90}"></label>
-        <label class="field"><span>Шагов без прогресса до повышения</span><input id="sTnp" type="number" value="${s.thinkNoProgressSteps || 3}"></label>
+        <label class="field"><span>Целевое время, с (по скорости decode)</span><input id="sTsec" type="number" value="${s.thinkMaxSec ?? 60}"></label>
+        <label class="field"><span>Жёсткий предел, с (0 — нет)</span><input id="sThs" type="number" value="${s.thinkHardSec ?? 90}"></label>
+        <label class="field"><span>Шагов без прогресса до повышения</span><input id="sTnp" type="number" value="${s.thinkNoProgressSteps || 5}"></label>
         <label class="field"><span>Ошибок на потолке до эскалации</span><input id="sTea" type="number" value="${s.thinkEscalateAfter || 2}"></label>
         <label class="field"><span>Файлов с ошибками — архитектурная</span><input id="sTaf" type="number" value="${s.thinkArchFiles || 4}"></label>
       </div>
@@ -901,8 +903,8 @@ async function settingsPage() {
   $("#pAdd").onclick = () => { pull(); provs.push({id: "p" + Date.now().toString(36).slice(-5), name: "", type: "openai", enabled: true, models: []}); drawP(); };
   $("#sS").onclick = async () => { S.settings = await api("/api/settings", {method: "PUT", body: {...s, model: $("#sM").value.trim(), contextChars: +$("#sC").value || 60000, vmLimits: {...(s.vmLimits || {}), memMb: +$("#vM").value || 3072, diskGb: +$("#vD").value || 6, procs: +$("#vP").value || 1024}, maxSteps: +$("#sSt").value || 30, agentName: $("#sN").value.trim() || s.agentName, sessionTools: $("#sT").checked, autoCompress: $("#sA").checked,
     plannerModel: $("#sPl").value.trim(), fallbackModel: $("#sFb").value.trim(), ultraModel: $("#sUl").value.trim(), defaultMode: $("#sDm").value, diffReview: $("#sDr").checked, skillHints: $("#sSh").checked, inferenceController: $("#sIc").checked, fastModel: $("#sFm").value.trim(),
-    thinkLevels: $("#sTl").value.split(/[\s,;]+/).map(Number).filter(x => x > 0), thinkStart: +$("#sTs").value || 2048, thinkMax: +$("#sTm").value || 4096,
-    thinkMaxSec: +$("#sTsec").value || 0, thinkNoProgressSteps: +$("#sTnp").value || 3, thinkEscalateAfter: +$("#sTea").value || 2, thinkArchFiles: +$("#sTaf").value || 4,
+    thinkLevels: $("#sTl").value.split(/[\s,;]+/).map(Number).filter(x => x > 0), thinkStart: +$("#sTst").value || 1024, thinkMin: +$("#sTmn").value || 256, thinkMax: +$("#sTm").value || 4096,
+    thinkMaxSec: +$("#sTsec").value || 0, thinkHardSec: +$("#sThs").value || 0, thinkNoProgressSteps: +$("#sTnp").value || 5, thinkEscalateAfter: +$("#sTea").value || 2, thinkArchFiles: +$("#sTaf").value || 4,
     escalateModel: $("#sTem").value.trim(), thinkBudgetParam: $("#sTbp").value.trim(), publicUrl: $("#sPu").value.trim(),
     telegramAllowed: $("#sTg").value.trim(),
     macros: $("#sMac").value.split("\n").map(l => l.match(/^\s*\/?([\wа-яё-]+)\s*=\s*(.+)$/i)).filter(Boolean).map(m => ({name: m[1], text: m[2].replace(/\\n/g, "\n")})),

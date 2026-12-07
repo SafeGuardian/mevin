@@ -204,7 +204,8 @@ async def chat(settings: dict, messages: list, tools: list, on_delta=None, reaso
         body["response_format"] = {"type": "json_object"}
     headers = {"Accept": "text/event-stream", **headers_for(settings)}
     content, reasoning, calls, finish, done, usage = [], [], {}, None, False, None
-    in_think, timings, t0, first, th = False, None, time.time(), None, [None, None]
+    in_think, timings, t0, first, th, cut = False, None, time.time(), None, [None, None], False
+    hard = float(settings.get("_thinkSec") or 0)
     async with client(settings, httpx.Timeout(600, connect=20)) as c:
         async with c.stream("POST", settings["baseUrl"].rstrip("/") + "/chat/completions", json=body, headers=headers) as r:
             if r.status_code >= 400:
@@ -262,6 +263,9 @@ async def chat(settings: dict, messages: list, tools: list, on_delta=None, reaso
                         on_delta and (on_delta("", part) if in_think else on_delta(part, ""))
                     if i >= 0:
                         in_think = not in_think
+                if hard and th[0] and not content and not calls and time.time() - th[0] > hard:
+                    cut = True  # closing the stream stops the generation on the server
+                    break
                 for i, tc in enumerate(d.get("tool_calls") or []):
                     slot = calls.setdefault(tc.get("index", i), {"id": "", "name": "", "arguments": ""})
                     if tc.get("extra_content"):
@@ -276,7 +280,19 @@ async def chat(settings: dict, messages: list, tools: list, on_delta=None, reaso
                         slot["arguments"] += a
                     elif isinstance(a, dict):
                         slot["arguments"] += json.dumps(a, ensure_ascii=False)
-    if not done and finish is None:
+    if cut and not settings.get("_thinkCut"):
+        # Reasoning ran past its hard limit: ask again without reasoning, giving the model what it already thought.
+        part = "".join(reasoning).strip()
+        note = {"role": "user", "content": f"[Подсказка системы] Время на размышления ({hard:g} с) вышло. Ты успел обдумать:\n{part[-6000:]}\n\n"
+                "Теперь действуй без долгих размышлений: вызови нужный инструмент или дай ответ."}
+        r2 = await chat({**settings, "_thinkCut": True, "_thinkBudget": None}, messages + [note], tools, on_delta, "none", temperature)
+        r2["reasoning"] = (part + f"\n\n[размышления остановлены через {hard:g} с]\n\n" + r2["reasoning"]).strip()
+        r2["perf"] = {**r2.get("perf", {}), "think_cut": True, "think_ms": round((th[1] - th[0]) * 1000) + (r2.get("perf") or {}).get("think_ms", 0),
+                      "think_n": len(part) // 4 + (r2.get("perf") or {}).get("think_n", 0), "think_est": True}
+        return r2
+    if cut:
+        finish = "think_timeout"
+    elif not done and finish is None:
         raise httpx.ReadError("поток ответа оборвался до завершения")
     tcs = [{"id": v["id"] or f"call_{k}_{id(v)}", "name": v["name"], "arguments": v["arguments"] or "{}", **({"extra": v["extra"]} if v.get("extra") else {})} for k, v in sorted(calls.items()) if v["name"]]
     out = {"content": "".join(content).strip(), "reasoning": "".join(reasoning).strip(), "tool_calls": tcs, "finish": finish}

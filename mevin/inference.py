@@ -27,8 +27,8 @@ def failed(m: dict) -> bool:
 # Progressive Adaptive Reasoning: the budget moves one level at a time. A new request starts at thinkStart, a working
 # step that succeeded steps down, a repeated failure (or several steps with no confirmed progress) steps up, and a
 # failure that keeps coming back at the ceiling hands the step to a stronger model instead of thinking longer.
-DEFAULTS = {"thinkLevels": [256, 512, 1024, 2048, 4096], "thinkStart": 2048, "thinkMax": 4096, "thinkMaxSec": 90,
-            "thinkNoProgressSteps": 3, "thinkEscalateAfter": 2, "thinkArchFiles": 4}
+DEFAULTS = {"thinkLevels": [256, 512, 1024, 2048, 4096], "thinkStart": 1024, "thinkMin": 256, "thinkMax": 4096, "thinkMaxSec": 60,
+            "thinkHardSec": 90, "thinkNoProgressSteps": 5, "thinkEscalateAfter": 2, "thinkArchFiles": 4}
 KINDS = {"tool": ("ошибка инструмента", 1), "compile": ("ошибка сборки", 1), "test": ("падение тестов", 1),
          "verify": ("замечание проверки итога", 1), "arch": ("архитектурная проблема", 2)}
 RANK = ("tool", "verify", "compile", "test", "arch")
@@ -38,12 +38,15 @@ BUILD = re.compile(r"SyntaxError|IndentationError|NameError|ModuleNotFoundError|
                    r"undefined: |\[build failed\]|compilation (?:failed|terminated)|BUILD FAILED|could not compile|: error:|"
                    r"\"(?:build|lint)[^\"]*\": \{\"status\": \"FAILED", re.I)
 TESTS = re.compile(r"--- FAIL|FAILED [\w/.-]+::|\b[1-9]\d* failed|AssertionError|Tests? failed|panicked at|\"test[^\"]*\": \{\"status\": \"FAILED", re.I)
+CONFIRM = re.compile(r"\b[1-9]\d* passed\b|\bPASSED\b|^OK(?: \(|$)|BUILD SUCCESS|Tests? passed|\bok\s+\S+\s+[\d.]+s\b", re.M)
+NOTHING = re.compile(r"\A\s*(?:\(пусто\)|Ничего не найдено|Нет совпадений|No matches|\[\])?\s*\Z")
+OPEN = ("compile", "test", "arch", "verify")  # a failure only a passing check or test proves fixed
 
 
 def cfg(s: dict) -> dict:
     c = {k: s[k] if s.get(k) not in (None, "", []) else v for k, v in DEFAULTS.items()}
-    cap = int(c["thinkMax"])
-    lv = sorted({int(x) for x in c["thinkLevels"] if int(x) > 0 and int(x) <= cap}) or [max(1, min(cap, 256))]
+    lo, cap = int(c["thinkMin"]), int(c["thinkMax"])
+    lv = sorted({int(x) for x in c["thinkLevels"] if lo <= int(x) <= cap}) or [max(1, min(cap, lo))]
     return {**c, "thinkLevels": lv}
 
 
@@ -70,8 +73,13 @@ def decode_tps(usage: dict, model: str, ep: str = "") -> float:
     return tok / ms * 1000 if tok >= 256 and ms > 0 else 0.0
 
 
+def effort(budget: int) -> str:
+    return "low" if budget <= 512 else "medium" if budget <= 2048 else "high"
+
+
 def plan(messages: list, s: dict, usage: dict | None = None) -> dict:
-    """The next call's reasoning: {effort, budget, level, reason, kind, escalate}. Replays the run since the last request."""
+    """The next call's reasoning: {effort, budget, level, reason, kind, escalate}. Replays the run since the last request.
+    History compression only inserts a summary and keeps every message, so the replay is the same before and after it."""
     c = cfg(s)
     lv_ = c["thinkLevels"]
     top = len(lv_) - 1
@@ -81,8 +89,8 @@ def plan(messages: list, s: dict, usage: dict | None = None) -> dict:
             first = i
             break
     lv = max([i for i, x in enumerate(lv_) if x <= int(c["thinkStart"])] or [0])
-    fails = noprog = atcap = 0
-    why, kind = "новый запрос", None
+    fails = noprog = atcap = done = 0
+    why, kind, seen = "новый запрос", None, set()
     steps, cur = [], None
     for m in messages[first + 1:]:
         if m["role"] == "assistant":
@@ -96,8 +104,9 @@ def plan(messages: list, s: dict, usage: dict | None = None) -> dict:
     for tools in steps:
         if not tools:
             continue
-        bad = ["verify" if m.get("toolName") == "_verify" else classify(m, s) for m in tools]
-        bad = [k for k in bad if k]
+        bad = [k for k in ("verify" if m.get("toolName") == "_verify" else classify(m, s) for m in tools) if k]
+        names = [m.get("toolName") or "" for m in tools]
+        ticks = max([(m.get("content") or "").count("[x]") for m in tools if m.get("toolName") == "plan_update"] or [done])
         if bad:
             kind = max(bad, key=RANK.index)
             name, up = KINDS[kind]
@@ -109,26 +118,48 @@ def plan(messages: list, s: dict, usage: dict | None = None) -> dict:
                 why = f"{name}, {fails}-я подряд: бюджет выше"
             else:
                 why = f"{name}, первая: бюджет прежний"
-        elif any((m.get("toolName") or "") not in READ_ONLY for m in tools):
+        elif ticks > done or any(n == "run_checks" or CONFIRM.search(m.get("content") or "") and n not in READ_ONLY
+                                 for n, m in zip(names, tools)):
             lv, fails, noprog, atcap, kind = max(0, lv - 1), 0, 0, 0, None
-            why = "успешный рабочий шаг: бюджет ниже"
+            why = "подтверждённый прогресс (проверка прошла или шаг плана выполнен): бюджет ниже"
+        elif any(n not in READ_ONLY and n != "plan_update" for n in names):
+            if kind in OPEN:
+                why = f"правка без подтверждения, {KINDS[kind][0]} ещё не исправлена: бюджет прежний"
+            else:
+                lv, fails, noprog, atcap, kind = max(0, lv - 1), 0, 0, 0, None
+                why = "успешный рабочий шаг: бюджет ниже"
         else:
-            noprog += 1
-            why = "чтение"
+            new = False
+            for n, m in zip(names, tools):
+                key = (n, hash((m.get("content") or "")[:4000]))
+                new |= key not in seen and not NOTHING.match(m.get("content") or "")
+                seen.add(key)
+            if new:
+                why = "чтение, получены новые данные"
+            else:
+                noprog += 1
+                why = "чтение без новых данных"
             if noprog >= int(c["thinkNoProgressSteps"]):
                 lv, noprog = min(top, lv + 1), 0
-                why = f"{c['thinkNoProgressSteps']} шага без подтверждённого прогресса: бюджет выше"
-    budget = lv_[lv]
-    tps = decode_tps(usage or {}, s.get("model", ""), endpoint(s))
-    sec = float(c["thinkMaxSec"])
-    if tps and sec > 0 and budget > tps * sec:
-        budget = max(lv_[0], int(tps * sec))
-        why += f"; не дольше {sec:g} с при {tps:.0f} ток/с"
+                why = f"{c['thinkNoProgressSteps']} шагов без подтверждённого прогресса: бюджет выше"
+        done = max(done, ticks)
     esc = atcap >= int(c["thinkEscalateAfter"]) and fails >= 2
-    if esc:
-        why += "; на потолке ошибки повторяются: эскалация модели"
-    return {"effort": "low" if budget <= 512 else "medium" if budget <= 2048 else "high", "budget": budget, "level": lv,
-            "reason": why, "kind": kind, "escalate": esc}
+    p = {"effort": effort(lv_[lv]), "budget": lv_[lv], "level": lv, "reason": why + ("; на потолке ошибки повторяются: эскалация модели" if esc else ""),
+         "kind": kind, "escalate": esc}
+    return timed(p, s, usage) if usage is not None else p
+
+
+def timed(p: dict, ms: dict, usage: dict, s: dict | None = None) -> dict:
+    """Caps the budget by time at the measured decode speed of the model that will actually run the step (ms)."""
+    c = cfg(s or ms)
+    tps = decode_tps(usage or {}, ms.get("model", ""), endpoint(ms))
+    sec = float(c["thinkMaxSec"])
+    hard = float(c["thinkHardSec"] or 0)
+    p = {**p, "hardSec": hard if hard > 0 else None}
+    if tps and sec > 0 and p["budget"] > tps * sec:
+        b = max(c["thinkLevels"][0], int(tps * sec))
+        p |= {"budget": b, "effort": effort(b), "reason": p["reason"] + f"; цель {sec:g} с при {tps:.0f} ток/с"}
+    return p
 
 
 def step(messages: list, escalated: bool, s: dict) -> tuple:
