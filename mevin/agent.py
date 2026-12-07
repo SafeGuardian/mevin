@@ -614,7 +614,7 @@ class Runner:
                     + ("Можно выбрать несколько вариантов. " if p.get("multi") else "Выбери ровно один вариант. ")
                     + 'Ответь только JSON: {"choice": [номера вариантов с 1], "reason": "обоснование в 1-2 предложениях по-русски"}')
             try:
-                r = await self._llm(ss, [{"role": "system", "content": sysm}, {"role": "user", "content": (f"Недавний разговор:\n{tr}\n\n" if tr else "") + ask}], [], None, effort="none")
+                r = await self._llm(ss, [{"role": "system", "content": sysm}, {"role": "user", "content": (f"Недавний разговор:\n{tr}\n\n" if tr else "") + ask}], [], None, effort="none", service=True)
                 j = json.loads(re.search(r"\{.*\}", r["content"], re.S).group(0))
                 ch = j.get("choice")
                 ch = [int(x) - 1 for x in (ch if isinstance(ch, list) else [ch]) if str(x).strip().isdigit()]
@@ -638,7 +638,7 @@ class Runner:
         tr = "\n".join(f"{m.get('author') or ('Пользователь' if m['role'] == 'user' else 'Агент')}: {m['content'][:1500]}" for m in recent)
         roster = "\n".join(f"- {g[1]}: {(g[2] or '')[:300]}" for g in group)
         try:
-            r = await self._llm(s, [{"role": "system", "content": ROUTER_SYSTEM}, {"role": "user", "content": f"Участники:\n{roster}\n\nРазговор:\n{tr}"}], [], None, effort="none")
+            r = await self._llm(s, [{"role": "system", "content": ROUTER_SYSTEM}, {"role": "user", "content": f"Участники:\n{roster}\n\nРазговор:\n{tr}"}], [], None, effort="none", service=True)
             names = json.loads(re.search(r"\{.*\}", r["content"], re.S).group(0)).get("agents") or []
             ids = [g[0] for n in names for g in group if isinstance(n, str) and n.strip().casefold() == (g[1] or "").casefold()]
             if ids:
@@ -726,7 +726,7 @@ class Runner:
         transcript = "\n\n".join(f"[{m['role']}] {m['content'][:3000]}" for m in new)[-12000:]
         cur = self.store.read_kb("memory.md")
         r = await self._llm(s, [{"role": "system", "content": MEMORY_SYSTEM},
-                                {"role": "user", "content": f"Текущая память:\n{cur[-8000:]}\n\nФрагмент разговора:\n{transcript}"}], [], None, effort="none")
+                                {"role": "user", "content": f"Текущая память:\n{cur[-8000:]}\n\nФрагмент разговора:\n{transcript}"}], [], None, effort="none", service=True)
         self.update(chat_id, lambda c: c.update(memoryAt=n), touch=False)
         t = r["content"]
         i, j = t.find("{"), t.rfind("}")
@@ -740,8 +740,9 @@ class Runner:
         self.store.write_kb("memory.md", nxt)
         return True
 
-    async def _llm(self, s, messages, specs, on_delta, notice_cb=None, effort=None):
-        if effort == "none" and inference.enabled(s):
+    async def _llm(self, s, messages, specs, on_delta, notice_cb=None, effort=None, service=False):
+        """service: a side job (memory, compression, routing), never the user's task, even when thinking is off."""
+        if service and inference.enabled(s):
             s = inference.route(s)
         try:
             return await self._llm_try(s, messages, specs, on_delta, notice_cb, effort, RETRY)
@@ -770,7 +771,7 @@ class Runner:
                     notice_cb("В очереди к модели: она занята другими чатами…")
                 async with gate:
                     r = await llm.chat(s, messages, specs, on_delta, effort, s.get("temperature"))
-                self.store.add_usage(s.get("model", ""), r.get("usage"), r.get("perf"))
+                self.store.add_usage(s.get("model", ""), r.get("usage"), r.get("perf"), inference.endpoint(s))
                 return r
             except (httpx.TransportError, llm.LlmError) as e:
                 transient = isinstance(e, httpx.TransportError) or getattr(e, "code", None) in (408, 425, 429, 500, 502, 503, 504)
@@ -795,7 +796,7 @@ class Runner:
         last_user = next((m for m in reversed(msgs) if m["role"] == "user"), None)
         carry = msgs.index(last_user) < cut if last_user else False
         transcript = "\n\n".join(f"[{m['role']}{(' ' + m.get('toolName', '')) if m['role'] == 'tool' else ''}] {m.get('content', '')[:4000]}" for m in part)[-max(s["contextChars"] * 2, 20000):]
-        r = await self._llm(s, [{"role": "system", "content": COMPRESS_SYSTEM}, {"role": "user", "content": "Сожми эту историю диалога в конспект:\n\n" + transcript}], [], None, effort="none")
+        r = await self._llm(s, [{"role": "system", "content": COMPRESS_SYSTEM}, {"role": "user", "content": "Сожми эту историю диалога в конспект:\n\n" + transcript}], [], None, effort="none", service=True)
         text = (r["content"].strip() + (f"\n\n**Текущий запрос пользователя (дословно):** {last_user['content']}" if carry else "")
                 + f"\n\n_Полная история до сжатия сохранена: chat_read(chat_id=\"{chat_id}\")._")
         sm = msg("summary", text, notice=f"Сжато сообщений: {len(part)}")

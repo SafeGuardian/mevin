@@ -1,6 +1,7 @@
 """Inference Controller (settings.inferenceController, off by default): per step it picks how long the model may think,
 sends side jobs (compression, memory, routing) to a fast model, and sizes the history to the model's measured prefill
 speed. The speed numbers come from the provider: llama.cpp/Strata `timings` and `usage.prompt_tokens_details`."""
+import re
 
 READ_ONLY = ("fs_read", "fs_list", "grep", "glob", "code_symbols", "code_def", "code_refs", "code_deps", "project_info",
              "web_search", "web_fetch", "pc_list", "chat_read", "skill_load", "kb_read", "browser_snapshot")
@@ -12,9 +13,16 @@ def enabled(s: dict) -> bool:
     return s.get("inferenceController") is True
 
 
+# Tools report many failures as plain text with status DONE, so the text is read too.
+FAIL_START = ("Ошибка", "Error", "ERROR", "Патч не применён", "Патч откатан", "Фрагмент old", "Нет папки", "Файла ", "Таймаут",
+              "Не уложилось", "Неизвестный инструмент", "Укажи ", "Нужно ", "Чат не найден", "Не удалось", "Отказано")
+FAIL_IN = re.compile(r"\[код выхода (?!0\])-?\d+\]|Traceback \(most recent call last\)|не на связи|не ответил|Permission denied|command not found")
+
+
 def failed(m: dict) -> bool:
-    t = m.get("content") or ""
-    return m.get("toolStatus") == "ERROR" or t.startswith(("Ошибка", "run_checks: FAILED")) or "[код выхода 0]" not in t and "[код выхода" in t
+    t = (m.get("content") or "").lstrip()
+    return (m.get("toolStatus") in ("ERROR", "DENIED") or t.startswith(FAIL_START) or "FAILED" in t.split("\n", 1)[0]
+            or bool(FAIL_IN.search(t)))
 
 
 def step(messages: list, escalated: bool, s: dict) -> tuple:
@@ -40,17 +48,21 @@ def route(s: dict) -> dict:
     return {**s, "model": fm} if fm else s
 
 
-def prefill_tps(usage: dict, model: str) -> float:
+def endpoint(s: dict) -> str:
+    """Speed belongs to a model on one server: the same name on two servers is two different speeds."""
+    return f"{s.get('model', '')}@{(s.get('baseUrl') or '').rstrip('/')}"
+
+
+def prefill_tps(usage: dict, model: str, ep: str = "") -> float:
     tok = ms = 0
     for day in sorted(usage)[-2:]:
-        r = (usage[day] or {}).get(model) or {}
-        tok, ms = tok + r.get("pf_tok", 0), ms + r.get("pf_ms", 0)
+        r = ((usage[day] or {}).get(model) or {}).get("pf") or {}
+        tok, ms = tok + (r.get(ep) or [0, 0])[0], ms + (r.get(ep) or [0, 0])[1]
     return tok / ms * 1000 if tok >= 4096 and ms > 0 else 0.0
 
 
 def context_chars(s: dict, usage: dict) -> int:
-    """History budget that the model can read in about PREFILL_SEC seconds from scratch (never above contextChars)."""
-    tps, cur = prefill_tps(usage, s.get("model", "")), int(s["contextChars"])
+    tps, cur = prefill_tps(usage, s.get("model", ""), endpoint(s)), int(s["contextChars"])
     if not tps:
         return cur
     return min(cur, max(16000, int(tps * float(s.get("prefillBudgetSec") or PREFILL_SEC) * 3.5)))

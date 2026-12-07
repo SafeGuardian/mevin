@@ -219,7 +219,7 @@ class Store:
             self._write(self.kb_dir / "index.json", json.dumps([k for k in self.kb_index() if k["name"] != n], ensure_ascii=False))
             self.touch("kb", n, updated_at, deleted=True)
 
-    def add_usage(self, model: str, u: dict | None, perf: dict | None = None):
+    def add_usage(self, model: str, u: dict | None, perf: dict | None = None, endpoint: str = ""):
         if not u:
             return
         p, day = self.root / "usage.json", time.strftime("%Y-%m-%d")
@@ -238,6 +238,8 @@ class Store:
                 r["cached"] = r.get("cached", 0) + pf["cached"]
             if pf.get("prefill_n", 0) >= 256:  # short prompts say little about prefill speed
                 r["pf_tok"] = r.get("pf_tok", 0) + pf["prefill_n"]; r["pf_ms"] = r.get("pf_ms", 0) + pf["prefill_ms"]
+                e = r.setdefault("pf", {}).setdefault(endpoint, [0, 0])
+                e[0] += pf["prefill_n"]; e[1] += pf["prefill_ms"]
             if pf.get("decode_n"):
                 r["dec_tok"] = r.get("dec_tok", 0) + pf["decode_n"]; r["dec_ms"] = r.get("dec_ms", 0) + pf["decode_ms"]
             for k in sorted(d)[:-90]:

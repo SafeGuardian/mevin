@@ -239,8 +239,9 @@ async def chat(settings: dict, messages: list, tools: list, on_delta=None, reaso
                 if isinstance(obj.get("timings"), dict):
                     timings = obj["timings"]
                 ch = (obj.get("choices") or [{}])[0]
-                if first is None and ch.get("delta"):
-                    first = time.time()
+                dl = ch.get("delta") or {}
+                if first is None and (dl.get("content") or dl.get("reasoning") or dl.get("reasoning_content") or dl.get("tool_calls")):
+                    first = time.time()  # the first real token, not the opening chunk that only carries the role
                 finish = ch.get("finish_reason") or finish
                 d = ch.get("delta") or ch.get("message") or {}
                 r_ = d.get("reasoning") or d.get("reasoning_content") or ""
