@@ -20,7 +20,7 @@ from .tools import P, Tool, build_tools
 from . import config
 from .devin_tools import MESSAGE, WAIT, plan_text, session_tools
 from .shells import Shells
-from . import smart
+from . import inference, smart
 
 log = logging.getLogger("mirage.agent")
 RETRY = [1, 3, 6, 12, 20, 30]
@@ -741,6 +741,8 @@ class Runner:
         return True
 
     async def _llm(self, s, messages, specs, on_delta, notice_cb=None, effort=None):
+        if effort == "none" and inference.enabled(s):
+            s = inference.route(s)
         try:
             return await self._llm_try(s, messages, specs, on_delta, notice_cb, effort, RETRY)
         except (httpx.TransportError, llm.LlmError) as e:
@@ -768,7 +770,7 @@ class Runner:
                     notice_cb("В очереди к модели: она занята другими чатами…")
                 async with gate:
                     r = await llm.chat(s, messages, specs, on_delta, effort, s.get("temperature"))
-                self.store.add_usage(s.get("model", ""), r.get("usage"))
+                self.store.add_usage(s.get("model", ""), r.get("usage"), r.get("perf"))
                 return r
             except (httpx.TransportError, llm.LlmError) as e:
                 transient = isinstance(e, httpx.TransportError) or getattr(e, "code", None) in (408, 425, 429, 500, 502, 503, 504)
@@ -925,6 +927,8 @@ class Runner:
             if top and (s.get("plannerModel") or "").strip():
                 await self._plan_first(chat_id, s)
             deadline = time.time() + 60 * float(s.get("maxRunMinutes") or 0) if s.get("maxRunMinutes") else None
+            if inference.enabled(s):
+                s = {**s, "contextChars": inference.context_chars(s, self.store.usage())}
             for _ in range(int(s.get("maxSteps", 30)) if not task_title else max(int(s.get("maxSteps", 30)), 60)):
                 if self.draining and depth == 0 and chat_id not in self.callbacks:
                     raise Drained()  # between steps: nothing half-done is lost
@@ -986,6 +990,10 @@ class Runner:
                             last_touch[0] = time.time()
                         self.set_msg(chat_id, a["id"], touch=touch, content="".join(buf), reasoning="".join(rbuf), notice="")
                 eff = {"off": "none"}.get(s.get("reasoningEffort"), s.get("reasoningEffort"))
+                if inference.enabled(s) and eff in (None, "auto"):
+                    eff, budget = inference.step(c["messages"], step_s is not s, s)
+                    step_s = {**step_s, "_thinkBudget": budget} if budget else step_s
+                    self.set_msg(chat_id, a["id"], effort=eff, **({"thinkBudget": budget} if budget else {}))
                 try:
                     call_llm = self._llm(step_s, messages, specs, on_delta, lambda n: self.set_msg(chat_id, a["id"], notice=n), None if eff in (None, "auto") else eff)
                     try:
@@ -1005,7 +1013,8 @@ class Runner:
                 ctx_retry = False
                 r = recover_tool_calls(r, set(by))
                 self.update(chat_id, lambda c, u=r.get("usage") or {}: add_chat_usage(c, u), touch=False)
-                self.set_msg(chat_id, a["id"], touch=True, content=r["content"], reasoning=r["reasoning"], toolCalls=r["tool_calls"], streaming=False, notice="")
+                self.set_msg(chat_id, a["id"], touch=True, content=r["content"], reasoning=r["reasoning"], toolCalls=r["tool_calls"], streaming=False, notice="",
+                             **({"perf": r["perf"]} if r.get("perf") else {}))
                 if r["content"]:
                     last = r["content"]
                 if not r["tool_calls"] and any(m.get("queued") for m in self.store.chat(chat_id)["messages"]):

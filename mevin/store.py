@@ -21,7 +21,7 @@ DEFAULT_SETTINGS = {
     "llmConcurrency": 2, "autoMemory": True, "agents": [], "groupTurns": 6, "browserTool": True, "sshTool": True,
     "scheduleTool": True, "fallbackModel": "", "fallbackBaseUrl": "", "fallbackApiKey": "",
     "plannerModel": "", "toolSelect": True, "critic": True, "autoTest": True, "memoryChars": 6000, "lessons": True, "toolOutputChars": 12000,
-    "proxy": "", "providers": [], "skillSources": ["anthropics/skills", "anthropics/claude-plugins-official"],
+    "proxy": "", "providers": [], "inferenceController": False, "fastModel": "", "skillSources": ["anthropics/skills", "anthropics/claude-plugins-official"],
 }
 BUILTIN_KB = [
     {"name": "persona.md", "description": "Роль, стиль общения, тон", "inPrompt": True, "builtin": True},
@@ -219,7 +219,7 @@ class Store:
             self._write(self.kb_dir / "index.json", json.dumps([k for k in self.kb_index() if k["name"] != n], ensure_ascii=False))
             self.touch("kb", n, updated_at, deleted=True)
 
-    def add_usage(self, model: str, u: dict | None):
+    def add_usage(self, model: str, u: dict | None, perf: dict | None = None):
         if not u:
             return
         p, day = self.root / "usage.json", time.strftime("%Y-%m-%d")
@@ -230,6 +230,16 @@ class Store:
                 d = {}
             r = d.setdefault(day, {}).setdefault(model or "?", {"in": 0, "out": 0, "calls": 0, "est": 0})
             r["in"] += u.get("in", 0); r["out"] += u.get("out", 0); r["calls"] += 1; r["est"] += 1 if u.get("est") else 0
+            pf = perf or {}
+            if pf.get("ttft_ms") is not None:
+                r["perf_n"] = r.get("perf_n", 0) + 1
+                r["ttft_ms"] = r.get("ttft_ms", 0) + pf["ttft_ms"]
+            if pf.get("cached") is not None:
+                r["cached"] = r.get("cached", 0) + pf["cached"]
+            if pf.get("prefill_n", 0) >= 256:  # short prompts say little about prefill speed
+                r["pf_tok"] = r.get("pf_tok", 0) + pf["prefill_n"]; r["pf_ms"] = r.get("pf_ms", 0) + pf["prefill_ms"]
+            if pf.get("decode_n"):
+                r["dec_tok"] = r.get("dec_tok", 0) + pf["decode_n"]; r["dec_ms"] = r.get("dec_ms", 0) + pf["decode_ms"]
             for k in sorted(d)[:-90]:
                 d.pop(k)
             p.write_text(json.dumps(d, ensure_ascii=False), "utf-8")

@@ -368,6 +368,7 @@ function feedHtml(c) {
       else if (m.streaming && !r) h += `<div class="row dim small"><span class="spin"></span><span class="shimmer">${esc(m.notice || "Думает…")}</span></div>`;
       if (m.truncated && !m.streaming) h += `<div class="row dim small">Ответ оборван на лимите длины генерации</div>`;
       if (m.verification === "UNVERIFIED" && !m.streaming) h += `<div class="row dim small">Итог не проверен автоматически${m.verifyNote ? ": " + esc(m.verifyNote) : ""}</div>`;
+      if (m.perf && !m.streaming && S.settings.inferenceController) h += `<div class="row dim small" title="Время до первого токена, скорость чтения промпта и генерации, токены из кеша">${perfLine(m)}</div>`;
       if (m.escalated) h = `<div class="qtag">${icon("upgrade")}Шаг выполнила ${esc(m.escalated)}: агент застрял</div>` + h;
       out.push(`<div class="msg a"><div class="av">${esc((m.author || agentName())[0])}</div><div class="abody">${agentHead(m)}${h}</div></div>`);
     } else if (m.role === "tool") {
@@ -393,13 +394,23 @@ function askHtml(m, ans) {
   return `<div class="msg a"><div class="av">${esc(agentName()[0])}</div><div class="abody">${agentHead(m)}<div class="ask"><div class="q">${esc(a.question || "")}</div>${body}</div></div></div>`;
 }
 function tk(n) { return n >= 1e6 ? (n / 1e6).toFixed(1) + "M" : n >= 1e3 ? Math.round(n / 1e3) + "K" : String(n || 0); }
+function perfLine(m) {
+  const p = m.perf, x = [];
+  if (p.ttft_ms != null) x.push(`TTFT ${(p.ttft_ms / 1000).toFixed(1)} с`);
+  if (p.prefill_tps) x.push(`чтение ${Math.round(p.prefill_tps)} ток/с (${p.prefill_n})`);
+  if (p.decode_tps) x.push(`генерация ${Math.round(p.decode_tps)} ток/с`);
+  if (p.cached != null) x.push(`кеш ${p.cached}`);
+  if (m.effort) x.push(`размышления: ${m.effort}${m.thinkBudget ? " ≤" + m.thinkBudget : ""}`);
+  return x.join(" · ");
+}
 function usageCard(u) {
   const days = Object.keys(u || {}).sort().reverse().slice(0, 14);
   if (!days.length) return "";
-  const tot = {}; days.forEach(d => Object.entries(u[d]).forEach(([m, r]) => { const t = tot[m] = tot[m] || {in: 0, out: 0, calls: 0, est: 0}; ["in", "out", "calls", "est"].forEach(k => t[k] += r[k] || 0); }));
-  const rows = Object.entries(tot).sort((a, b) => (b[1].in + b[1].out) - (a[1].in + a[1].out)).map(([m, r]) => `<tr><td>${esc(m)}</td><td>${tk(r.in)}</td><td>${tk(r.out)}</td><td>${r.calls}${r.est ? ` <span class="dim" title="Провайдер не прислал счётчик: ${r.est} запросов оценены по длине текста">~</span>` : ""}</td></tr>`).join("");
+  const tot = {}; days.forEach(d => Object.entries(u[d]).forEach(([m, r]) => { const t = tot[m] = tot[m] || {in: 0, out: 0, calls: 0, est: 0}; ["in", "out", "calls", "est", "perf_n", "ttft_ms", "cached", "pf_tok", "pf_ms", "dec_tok", "dec_ms"].forEach(k => t[k] = (t[k] || 0) + (r[k] || 0)); }));
+  const sp = r => r.perf_n ? `${(r.ttft_ms / r.perf_n / 1000).toFixed(1)} с · ${r.pf_ms ? Math.round(r.pf_tok / r.pf_ms * 1000) : "—"} / ${r.dec_ms ? Math.round(r.dec_tok / r.dec_ms * 1000) : "—"} ток/с · кеш ${r.in ? Math.round(r.cached / r.in * 100) : 0}%` : "";
+  const rows = Object.entries(tot).sort((a, b) => (b[1].in + b[1].out) - (a[1].in + a[1].out)).map(([m, r]) => `<tr><td>${esc(m)}</td><td>${tk(r.in)}</td><td>${tk(r.out)}</td><td>${r.calls}${r.est ? ` <span class="dim" title="Провайдер не прислал счётчик: ${r.est} запросов оценены по длине текста">~</span>` : ""}</td><td class="dim" title="TTFT в среднем · чтение / генерация · доля входа из кеша">${sp(r)}</td></tr>`).join("");
   const byDay = days.map(d => { const v = Object.values(u[d]).reduce((s, r) => s + r.in + r.out, 0); return `<span class="small dim">${d.slice(5)}: ${tk(v)}</span>`; }).join(" · ");
-  return `<div class="card"><h3 style="margin:0 0 6px;font-size:14px">Расход токенов за ${days.length} дн.</h3><table class="small" style="width:100%"><tr class="dim"><td>Модель</td><td>Вход</td><td>Выход</td><td>Запросов</td></tr>${rows}</table><div style="margin-top:6px">${byDay}</div></div>`;
+  return `<div class="card"><h3 style="margin:0 0 6px;font-size:14px">Расход токенов за ${days.length} дн.</h3><table class="small" style="width:100%"><tr class="dim"><td>Модель</td><td>Вход</td><td>Выход</td><td>Запросов</td><td>Скорость</td></tr>${rows}</table><div style="margin-top:6px">${byDay}</div></div>`;
 }
 function ctxPct(c) {
   if (c.ctxChars != null) return Math.round(c.ctxChars / (S.settings.contextChars || 60000) * 100);
@@ -807,6 +818,9 @@ async function settingsPage() {
       <label class="field"><span>Режим по умолчанию для новых чатов</span><select id="sDm">${Object.entries(MODES).map(([k, m]) => `<option value="${k}" ${(s.defaultMode || "normal") === k ? "selected" : ""}>${m[0]}</option>`).join("")}</select></label>
       <label class="field"><span>Модель для режима «Максимум» (пусто — текущая модель чата)</span><input id="sUl" list="mlist" value="${esc(s.ultraModel || "")}"></label>
       <label class="row small" style="margin:8px 0"><input type="checkbox" id="sDr" ${s.diffReview !== false ? "checked" : ""}> Ревью диффа планировщиком перед git commit</label>
+      <h3 style="margin:18px 0 4px;font-size:14px">Inference Controller (бета)</h3>
+      <label class="row small" style="margin:8px 0"><input type="checkbox" id="sIc" ${s.inferenceController ? "checked" : ""}> Включить: размышления по сложности шага, быстрая модель для служебных задач, история по скорости модели</label>
+      <label class="field"><span>Быстрая модель для сжатия истории, памяти и маршрутизации (пусто — основная)</span><input id="sFm" list="mlist" value="${esc(s.fastModel || "")}"></label>
       <label class="row small" style="margin:8px 0"><input type="checkbox" id="sSh" ${s.skillHints !== false ? "checked" : ""}> Подсказывать агенту подходящие навыки (только названия, загрузка через skill_load)</label>
       <div class="field"><span>Компьютеры: агент выполняет команды на ваших ПК и серверах (mevin_pc.py, нужен Python 3), а их папка workspace синхронизируется с /workspace в машине Mevin в обе стороны</span><div id="pcList" class="dim small">Загружаю…</div>
         <div class="row" style="flex-wrap:wrap"><input id="pcN" placeholder="Имя компьютера" style="max-width:180px"><input id="pcF" placeholder="Папка в /workspace (пусто — вся)" style="max-width:240px"><label class="row small" style="gap:6px"><input type="checkbox" id="pcS" checked>синхронизировать</label><button class="btn" id="sPc" type="button">Подключить компьютер</button></div><pre id="sPcCmd" style="white-space:pre-wrap;font-size:12px"></pre></div>
@@ -873,7 +887,7 @@ async function settingsPage() {
   };
   $("#pAdd").onclick = () => { pull(); provs.push({id: "p" + Date.now().toString(36).slice(-5), name: "", type: "openai", enabled: true, models: []}); drawP(); };
   $("#sS").onclick = async () => { S.settings = await api("/api/settings", {method: "PUT", body: {...s, model: $("#sM").value.trim(), contextChars: +$("#sC").value || 60000, vmLimits: {...(s.vmLimits || {}), memMb: +$("#vM").value || 3072, diskGb: +$("#vD").value || 6, procs: +$("#vP").value || 1024}, maxSteps: +$("#sSt").value || 30, agentName: $("#sN").value.trim() || s.agentName, sessionTools: $("#sT").checked, autoCompress: $("#sA").checked,
-    plannerModel: $("#sPl").value.trim(), fallbackModel: $("#sFb").value.trim(), ultraModel: $("#sUl").value.trim(), defaultMode: $("#sDm").value, diffReview: $("#sDr").checked, skillHints: $("#sSh").checked, publicUrl: $("#sPu").value.trim(),
+    plannerModel: $("#sPl").value.trim(), fallbackModel: $("#sFb").value.trim(), ultraModel: $("#sUl").value.trim(), defaultMode: $("#sDm").value, diffReview: $("#sDr").checked, skillHints: $("#sSh").checked, inferenceController: $("#sIc").checked, fastModel: $("#sFm").value.trim(), publicUrl: $("#sPu").value.trim(),
     telegramAllowed: $("#sTg").value.trim(),
     macros: $("#sMac").value.split("\n").map(l => l.match(/^\s*\/?([\wа-яё-]+)\s*=\s*(.+)$/i)).filter(Boolean).map(m => ({name: m[1], text: m[2].replace(/\\n/g, "\n")})),
     modelCaps: Object.fromEntries($("#sCaps").value.split("\n").map(l => l.split("=")).filter(x => x.length === 2 && x[0].trim()).map(([k, v]) => [k.trim(), v.split(",").map(x => x.trim()).filter(Boolean)])), memoryChars: +$("#sMem").value || 6000, toolSelect: $("#sTs").checked, critic: $("#sCr").checked, autoTest: $("#sAt").checked, lessons: $("#sLe").checked, toolOutputChars: +$("#sTo").value || 12000, proxy: $("#sPx").value.trim(), providers: (pull(), provs.map(p => ({...p, name: p.name || TYPES[p.type]})))}}); S.models = null; toast("Сохранено"); renderSide(true); };

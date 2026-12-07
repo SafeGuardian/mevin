@@ -1,5 +1,6 @@
 import asyncio
 import json
+import time
 import os
 import shutil
 import tempfile
@@ -194,13 +195,15 @@ async def chat(settings: dict, messages: list, tools: list, on_delta=None, reaso
         body["temperature"] = temperature
     if reasoning_effort and native:
         body["reasoning_effort"] = reasoning_effort
+    if settings.get("_thinkBudget") and native:
+        body["reasoning_budget_tokens"] = int(settings["_thinkBudget"])  # Strata; llama.cpp and vLLM ignore unknown fields
     if native and not settings.get("_nousage"):
         body["stream_options"] = {"include_usage": True}
     if settings.get("_json") and not tools:
         body["response_format"] = {"type": "json_object"}
     headers = {"Accept": "text/event-stream", **headers_for(settings)}
     content, reasoning, calls, finish, done, usage = [], [], {}, None, False, None
-    in_think = False
+    in_think, timings, t0, first = False, None, time.time(), None
     async with client(settings, httpx.Timeout(600, connect=20)) as c:
         async with c.stream("POST", settings["baseUrl"].rstrip("/") + "/chat/completions", json=body, headers=headers) as r:
             if r.status_code >= 400:
@@ -233,7 +236,11 @@ async def chat(settings: dict, messages: list, tools: list, on_delta=None, reaso
                     raise LlmError(str(obj["error"]))
                 if obj.get("usage"):
                     usage = obj["usage"]
+                if isinstance(obj.get("timings"), dict):
+                    timings = obj["timings"]
                 ch = (obj.get("choices") or [{}])[0]
+                if first is None and ch.get("delta"):
+                    first = time.time()
                 finish = ch.get("finish_reason") or finish
                 d = ch.get("delta") or ch.get("message") or {}
                 r_ = d.get("reasoning") or d.get("reasoning_content") or ""
@@ -269,6 +276,8 @@ async def chat(settings: dict, messages: list, tools: list, on_delta=None, reaso
     tcs = [{"id": v["id"] or f"call_{k}_{id(v)}", "name": v["name"], "arguments": v["arguments"] or "{}", **({"extra": v["extra"]} if v.get("extra") else {})} for k, v in sorted(calls.items()) if v["name"]]
     out = {"content": "".join(content).strip(), "reasoning": "".join(reasoning).strip(), "tool_calls": tcs, "finish": finish}
     out["usage"] = token_usage(usage, messages, out)
+    from .inference import perf
+    out["perf"] = perf(t0, first, time.time(), timings, usage)
     return out
 
 
