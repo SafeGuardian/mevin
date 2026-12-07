@@ -370,7 +370,7 @@ class Runner:
             if not c.get("members") and not any(m["role"] == "user" for m in c["messages"]):
                 c["title"] = (task_title or text.splitlines()[0])[:48] or c["title"]
             q = {"queued": True} if busy and text.strip() else {}
-            if c.get("waiting"):
+            if c.get("waiting") and not task_title and not system:
                 q["answer"] = True  # the reply to the agent's question continues its task, it is not a new goal
             c["messages"] = [m for m in c["messages"] if m["role"] != "error"] + [msg("user", text.strip(), **({"system": True} if system else {}), **q)]
             c.pop("waiting", None)
@@ -883,8 +883,8 @@ class Runner:
             run_start = len((self.store.chat(chat_id) or {}).get("messages", []))
             ms0 = (self.store.chat(chat_id) or {}).get("messages", [])
             goal = next((m.get("content") or "" for m in reversed(ms0) if m["role"] == "user" and not m.get("system")), "")
-            if goal and ms0 and ms0[-1]["role"] == "user":
-                # A new request (a scheduled repeat too) starts a fresh task state; a run resumed after a restart keeps it,
+            if goal and ms0 and ms0[-1]["role"] == "user" and not ms0[-1].get("system"):
+                # A new request (a scheduled repeat too) starts a fresh task state; a run resumed after a restart or a wake-up keeps it,
                 # and an answer to the agent's question is added to the current goal instead of replacing it.
                 def set_goal(c):
                     t = c.get("task") or {}
