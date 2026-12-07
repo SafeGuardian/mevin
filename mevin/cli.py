@@ -1,0 +1,210 @@
+"""The `mevin` command: serve the panel, first-run setup, tokens for external clients, GigaCode CLI and PC connection."""
+import argparse
+import getpass
+import importlib.util
+import json
+import os
+import secrets
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+from . import __version__
+
+CONFIG_DIR = Path(os.environ.get("MEVIN_CONFIG_DIR") or Path.home() / ".config" / "mevin")
+ENV_FILE = Path(os.environ.get("MEVIN_ENV_FILE") or CONFIG_DIR / "mevin.env")
+EXTRAS = {"mcp": "mcp", "cron": "croniter", "vault": "cryptography", "ssh": "asyncssh", "browser": "playwright", "qr": "segno", "socks": "socksio"}
+
+
+def load_env(path: Path = ENV_FILE) -> dict:
+    """Reads KEY=VALUE lines into os.environ without overriding variables that are already set."""
+    out = {}
+    if path.is_file():
+        for line in path.read_text().splitlines():
+            k, sep, v = line.strip().partition("=")
+            if sep and k and not k.startswith("#"):
+                out[k] = v.strip().strip('"').strip("'")
+                os.environ.setdefault(k, out[k])
+    return out
+
+
+def save_env(values: dict, path: Path = ENV_FILE):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    cur = {}
+    if path.is_file():
+        for line in path.read_text().splitlines():
+            k, sep, v = line.partition("=")
+            if sep and k.strip() and not k.startswith("#"):
+                cur[k.strip()] = v.strip()
+    cur.update({k: v for k, v in values.items() if v is not None})
+    path.write_text("# Mevin settings (mevin setup). Keep this file private.\n" + "".join(f"{k}={v}\n" for k, v in cur.items()))
+    path.chmod(0o600)
+
+
+def cmd_setup(a) -> int:
+    old = load_env()
+    print(f"Настройка Mevin → {ENV_FILE}")
+    ask = (lambda q, d: d) if a.yes else (lambda q, d: input(f"{q} [{d}]: ").strip() or d)
+    data = ask("Папка данных", old.get("MEVIN_DATA") or str(Path.home() / ".local" / "share" / "mevin"))
+    url = ask("Публичный адрес панели (для телефона, ПК и GigaCode)", old.get("MEVIN_PUBLIC_URL") or f"http://127.0.0.1:{a.port}")
+    pw = a.password or old.get("MEVIN_ADMIN_PASSWORD") or ""
+    if not pw and not a.yes:
+        pw = getpass.getpass("Пароль веб-панели (пусто — сгенерировать): ").strip()
+    gen = not pw
+    pw = pw or secrets.token_urlsafe(12)
+    save_env({"MEVIN_DATA": data, "MEVIN_PUBLIC_URL": url.rstrip("/"), "MEVIN_ADMIN_PASSWORD": pw,
+              "MEVIN_SECRET": old.get("MEVIN_SECRET") or secrets.token_hex(32)})
+    Path(data).mkdir(parents=True, exist_ok=True)
+    print("Готово." + (f" Пароль панели: {pw}" if gen else "") + "\nЗапуск: mevin serve")
+    return 0
+
+
+def _ensure_config():
+    load_env()
+    if not (os.environ.get("MEVIN_ADMIN_PASSWORD") or os.environ.get("MIRAGE_ADMIN_PASSWORD")):
+        if sys.stdin.isatty():
+            cmd_setup(argparse.Namespace(yes=False, password="", port=8031))
+        else:
+            cmd_setup(argparse.Namespace(yes=True, password="", port=8031))
+        load_env()
+
+
+def cmd_serve(a) -> int:
+    _ensure_config()
+    if a.data:
+        os.environ["MEVIN_DATA"] = a.data
+    os.environ.setdefault("MEVIN_DATA", os.environ.get("MIRAGE_DATA") or str(Path.home() / ".local" / "share" / "mevin"))
+    Path(os.environ["MEVIN_DATA"]).mkdir(parents=True, exist_ok=True)
+    os.environ["MEVIN_UPSTREAM"] = f"http://127.0.0.1:{a.api_port}"
+    import asyncio
+
+    import uvicorn
+
+    # Sockets handed over by systemd (deploy/deploy-ssh.sh writes mevin-web.socket and mevin-api.socket): they stay
+    # open while the service restarts, so requests wait in the queue for the new version instead of failing.
+    fds = {}
+    if os.environ.get("LISTEN_PID") == str(os.getpid()):
+        names = os.environ.get("LISTEN_FDNAMES", "").split(":")
+        fds = {(names[i] if i < len(names) else str(i)): 3 + i for i in range(int(os.environ.get("LISTEN_FDS") or 0))}
+
+    def bind(name, host, port):
+        return {"fd": fds[name]} if name in fds else {"host": host, "port": port}
+
+    async def main():
+        api = uvicorn.Server(uvicorn.Config("mevin.main:app", **bind("api", "127.0.0.1" if not a.expose_api else a.host, a.api_port),
+                                            proxy_headers=True, log_level=a.log_level, timeout_graceful_shutdown=3))
+        web = uvicorn.Server(uvicorn.Config("mevin.v2:app", **bind("web", a.host, a.port), proxy_headers=True, log_level=a.log_level,
+                                            timeout_graceful_shutdown=3))
+        print(f"Mevin {__version__}: панель http://{a.host}:{a.port}  (данные: {os.environ['MEVIN_DATA']})", flush=True)
+        await asyncio.gather(api.serve(), web.serve())
+
+    asyncio.run(main())
+    return 0
+
+
+def _store():
+    _ensure_config()
+    from . import config
+    from .store import Store
+    return Store(config.DATA)
+
+
+def new_token(name: str) -> str:
+    import hashlib
+    from .store import new_id, now_ms
+    s = _store()
+    tok = "mad_" + secrets.token_urlsafe(32)
+    s.db.execute("INSERT INTO devices VALUES(?,?,?,?,?)", (new_id(), name[:60], hashlib.sha256(tok.encode()).hexdigest(), now_ms(), now_ms()))
+    s.db.commit() if hasattr(s.db, "commit") else None
+    return tok
+
+
+def cmd_token(a) -> int:
+    if a.action == "create":
+        print(new_token(a.name))
+    else:
+        for r in _store().db.execute("SELECT id, name, last_seen FROM devices ORDER BY created_at"):
+            print(r[0], r[1])
+    return 0
+
+
+def cmd_gigacode(a) -> int:
+    """Registers Mevin's /mcp endpoint in GigaCode CLI (mcpServers in settings.json)."""
+    _ensure_config()
+    url = (a.url or os.environ.get("MEVIN_PUBLIC_URL") or "http://127.0.0.1:8031").rstrip("/") + "/mcp"
+    tok = a.token or new_token(a.label)
+    entry = {"httpUrl": url, "headers": {"Authorization": f"Bearer {tok}"}, "timeout": 900000}
+    path = Path(a.settings) if a.settings else (Path.home() / ".gigacode" / "settings.json" if a.scope == "user" else Path(".gigacode") / "settings.json")
+    if a.print:
+        print(json.dumps({"mcpServers": {a.name: entry}}, ensure_ascii=False, indent=2))
+        return 0
+    path.parent.mkdir(parents=True, exist_ok=True)
+    cfg = json.loads(path.read_text()) if path.is_file() and path.read_text().strip() else {}
+    cfg.setdefault("mcpServers", {})[a.name] = entry
+    path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n")
+    path.chmod(0o600)
+    print(f"Mevin добавлен в GigaCode CLI ({path}) как MCP-сервер «{a.name}» → {url}\nПроверка: запустите gigacode и наберите /mcp")
+    return 0
+
+
+def cmd_pc(a) -> int:
+    agent = Path(__file__).parent / "pc_agent" / "mevin_pc.py"
+    return subprocess.call([sys.executable, str(agent), *a.rest])
+
+
+def cmd_doctor(a) -> int:
+    load_env()
+    print(f"Mevin {__version__}, Python {sys.version.split()[0]}, настройки: {ENV_FILE if ENV_FILE.is_file() else 'нет (mevin setup)'}")
+    for extra, mod in EXTRAS.items():
+        ok = importlib.util.find_spec(mod) is not None
+        hint = f'нет  (pip install "mevin[{extra}]")'
+        print(f"  {'+' if ok else '-'} {extra:8} {'есть' if ok else hint}")
+    for tool in ("git", "gigacode", "unshare"):
+        print(f"  {'+' if shutil.which(tool) else '-'} {tool}")
+    return 0
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(prog="mevin", description="Mevin — свой ИИ-агент: веб-панель, телефон, ПК, MCP, навыки, боты.")
+    ap.add_argument("--version", action="version", version=f"mevin {__version__}")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("serve", help="запустить панель")
+    p.add_argument("--host", default=os.environ.get("MEVIN_HOST", "127.0.0.1"))
+    p.add_argument("--port", type=int, default=int(os.environ.get("MEVIN_PORT", "8031")))
+    p.add_argument("--api-port", type=int, default=int(os.environ.get("MEVIN_API_PORT", "8030")))
+    p.add_argument("--expose-api", action="store_true", help="слушать API тоже на --host (по умолчанию только 127.0.0.1)")
+    p.add_argument("--data")
+    p.add_argument("--log-level", default="info")
+    p.set_defaults(fn=cmd_serve)
+    p = sub.add_parser("setup", help="первая настройка: пароль, адрес, папка данных")
+    p.add_argument("--yes", action="store_true", help="без вопросов, значения по умолчанию")
+    p.add_argument("--password", default="")
+    p.add_argument("--port", type=int, default=8031)
+    p.set_defaults(fn=cmd_setup)
+    p = sub.add_parser("token", help="токены для внешних клиентов")
+    p.add_argument("action", choices=["create", "list"])
+    p.add_argument("--name", default="Клиент")
+    p.set_defaults(fn=cmd_token)
+    p = sub.add_parser("gigacode", help="подключить GigaCode CLI к Mevin по MCP")
+    p.add_argument("action", choices=["connect"])
+    p.add_argument("--url", help="адрес панели, по умолчанию MEVIN_PUBLIC_URL")
+    p.add_argument("--token", help="готовый токен (иначе создаётся новый; на этой машине должны быть данные Mevin)")
+    p.add_argument("--name", default="mevin", help="имя сервера в GigaCode")
+    p.add_argument("--label", default="GigaCode CLI", help="имя токена в Mevin")
+    p.add_argument("--scope", choices=["user", "project"], default="user")
+    p.add_argument("--settings", help="путь к settings.json")
+    p.add_argument("--print", action="store_true", help="только показать JSON")
+    p.set_defaults(fn=cmd_gigacode)
+    p = sub.add_parser("pc", help="агент ПК (то же, что mevin_pc.py)", add_help=False)
+    p.add_argument("rest", nargs=argparse.REMAINDER)
+    p.set_defaults(fn=cmd_pc)
+    p = sub.add_parser("doctor", help="что установлено")
+    p.set_defaults(fn=cmd_doctor)
+    a = ap.parse_args(argv)
+    load_env()  # before anything imports mevin.config
+    return a.fn(a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

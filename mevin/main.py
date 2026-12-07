@@ -1,0 +1,1173 @@
+import asyncio
+import hashlib
+import hmac
+import io
+import json
+import logging
+import os
+import re
+import secrets
+import tarfile
+import time
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+import httpx
+from fastapi import Body, Depends, FastAPI, HTTPException, Request, Response
+from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.staticfiles import StaticFiles
+
+from . import config, llm
+from .agent import Runner
+from .public_mcp import router as public_mcp
+from .scheduler import Scheduler
+from . import bots
+from . import remote as remote_mod
+from .store import Store, new_id, now_ms, safe_rel
+
+logging.basicConfig(level=logging.INFO)
+store: Store = None  # type: ignore
+runner: Runner = None  # type: ignore
+sched: Scheduler = None  # type: ignore
+STATIC = Path(__file__).parent / "static"
+
+
+def init(root=None):
+    global store, runner, sched
+    store = Store(root)
+    runner = Runner(store)
+    sched = Scheduler(store, runner)
+    runner.sched = sched
+    bots.init_db(store)
+    remote_mod.init_db(store)
+
+
+@asynccontextmanager
+async def lifespan(app):
+    if store is None:
+        init()
+    t = asyncio.create_task(sched.loop())
+    w = asyncio.create_task(runner.waker())
+    from .telegram import Telegram
+    tg = asyncio.create_task(Telegram(store, runner).loop())
+    import os
+    import signal
+    (store.root / "drained").unlink(missing_ok=True)
+    if hasattr(signal, "SIGUSR1"):  # not on Windows
+        try:
+            asyncio.get_running_loop().add_signal_handler(signal.SIGUSR1, runner.drain)
+            (store.root / "drain.pid").write_text(str(os.getpid()), "utf-8")  # the deploy script drains only a process that can
+        except (NotImplementedError, RuntimeError, ValueError):
+            pass
+    resumed = runner.resume()
+    if resumed:
+        logging.info("resumed chats after restart: %s", resumed)
+    yield
+    runner.shutting_down = True
+    try:
+        await runner.browser.close()
+    except Exception:
+        pass
+    t.cancel()
+    w.cancel()
+    tg.cancel()
+    runner.shells.close()
+
+
+app = FastAPI(title="Mirage Agent Server", lifespan=lifespan)
+app.include_router(public_mcp)
+
+
+
+# ---- auth: admin cookie (web) or device bearer token (phone) ----
+def _sign(v: str) -> str:
+    return v + "." + hmac.new(config.SECRET.encode(), v.encode(), hashlib.sha256).hexdigest()
+
+
+def _hash(tok: str) -> str:
+    return hashlib.sha256(tok.encode()).hexdigest()
+
+
+def auth(request: Request) -> str:
+    h = request.headers.get("authorization", "")
+    if h.startswith("Bearer "):
+        r = store.db.execute("SELECT id FROM devices WHERE token_hash=?", (_hash(h[7:].strip()),)).fetchone()
+        if r:
+            store.db.execute("UPDATE devices SET last_seen=? WHERE id=?", (now_ms(), r[0]))
+            return r[0]
+    c = request.cookies.get("mirage_session", "")
+    v, _, _ = c.rpartition(".")
+    if v and hmac.compare_digest(_sign(v), c) and int(v.split(":")[1]) > time.time():
+        return "admin"
+    raise HTTPException(401, "Нужен вход")
+
+
+def admin(who: str = Depends(auth)) -> str:
+    if who != "admin":
+        raise HTTPException(403, "Только из веб-панели")
+    return who
+
+
+@app.post("/mcp")
+async def mevin_mcp(request: Request, _: str = Depends(auth)):
+    from .agent_mcp import endpoint
+    return await endpoint(request, store, runner)
+
+
+@app.post("/api/tokens")
+def token_create(body: dict = Body(...), _: str = Depends(admin)):
+    """A device token for an external client (GigaCode CLI, scripts): shown once."""
+    tok = "mad_" + secrets.token_urlsafe(32)
+    did = new_id()
+    store.db.execute("INSERT INTO devices VALUES(?,?,?,?,?)", (did, (body.get("name") or "Клиент")[:60], _hash(tok), now_ms(), now_ms()))
+    return {"token": tok, "deviceId": did, "server": config.PUBLIC_URL}
+
+
+@app.post("/api/login")
+def login(response: Response, body: dict = Body(...)):
+    if not config.ADMIN_PASSWORD or not hmac.compare_digest(body.get("password", ""), config.ADMIN_PASSWORD):
+        time.sleep(1)
+        raise HTTPException(401, "Неверный пароль")
+    response.set_cookie("mirage_session", _sign(f"admin:{int(time.time()) + 30 * 86400}"), max_age=30 * 86400, httponly=True, samesite="lax", secure=config.PUBLIC_URL.startswith("https"))
+    return {"ok": True}
+
+
+@app.post("/api/logout")
+def logout(response: Response):
+    response.delete_cookie("mirage_session")
+    return {"ok": True}
+
+
+@app.get("/api/me")
+def me(who: str = Depends(auth)):
+    return {"who": who, "server": config.PUBLIC_URL, "running": runner.running(), "classic": config.CLASSIC_URL}
+
+
+# ---- QR pairing ----
+@app.post("/api/pair")
+def pair_start(_: str = Depends(admin)):
+    code = secrets.token_urlsafe(12)
+    store.db.execute("DELETE FROM pair_codes WHERE expires_at<?", (now_ms(),))
+    store.db.execute("INSERT INTO pair_codes VALUES(?,?)", (code, now_ms() + 10 * 60_000))
+    uri = f"mirage://pair?server={config.PUBLIC_URL}&code={code}"
+    svg = ""
+    try:
+        import segno
+        buf = io.BytesIO()
+        segno.make(uri, error="m").save(buf, kind="svg", scale=6, border=2, xmldecl=False, omitsize=True, dark="#1a1033", light="#ffffff")
+        svg = buf.getvalue().decode()
+    except ImportError:
+        pass  # without mevin[qr] the panel shows the code and the link instead of a QR picture
+    return {"code": code, "uri": uri, "svg": svg, "expiresAt": now_ms() + 10 * 60_000}
+
+
+@app.post("/api/pair/claim")
+def pair_claim(body: dict = Body(...)):
+    code = body.get("code", "")
+    r = store.db.execute("SELECT * FROM pair_codes WHERE code=? AND expires_at>?", (code, now_ms())).fetchone()
+    if not r:
+        raise HTTPException(400, "Код недействителен или истёк — покажите новый QR")
+    store.db.execute("DELETE FROM pair_codes WHERE code=?", (code,))
+    tok = "mad_" + secrets.token_urlsafe(32)
+    did = new_id()
+    store.db.execute("INSERT INTO devices VALUES(?,?,?,?,?)", (did, (body.get("name") or "Телефон")[:60], _hash(tok), now_ms(), now_ms()))
+    return {"token": tok, "deviceId": did, "server": config.PUBLIC_URL}
+
+
+@app.get("/api/devices")
+def devices(_: str = Depends(admin)):
+    return [dict(id=r["id"], name=r["name"], createdAt=r["created_at"], lastSeen=r["last_seen"]) for r in store.db.execute("SELECT * FROM devices ORDER BY created_at")]
+
+
+@app.delete("/api/devices/{did}")
+def device_delete(did: str, _: str = Depends(admin)):
+    store.db.execute("DELETE FROM devices WHERE id=?", (did,))
+    return {"ok": True}
+
+
+# ---- sync (phone <-> server), last-writer-wins by client updatedAt, cursor = server rev ----
+
+def _keep_server_settings(cur: dict, pushed: dict) -> dict:
+    """A device must not wipe connections it never received: an empty value never replaces
+    a filled one, and providers/bots are merged by id (the device's copy wins per id).
+    Deleting a provider or a bot is done in the panel."""
+    out = dict(pushed)
+    for k, v in pushed.items():
+        if v in ("", None, [], {}) and cur.get(k) not in ("", None, [], {}):
+            out.pop(k)
+    for k in ("providers", "agents"):
+        if isinstance(pushed.get(k), list) and cur.get(k):
+            mine = {x.get("id"): x for x in pushed[k] if isinstance(x, dict)}
+            out[k] = [{**x, **mine.pop(x.get("id"), {})} for x in cur[k] if isinstance(x, dict)] + list(mine.values())
+    return out
+
+
+@app.post("/api/sync")
+def sync(body: dict = Body(...), _: str = Depends(auth)):
+    since = int(body.get("since", 0))
+    pushed = set()
+    for c in body.get("chats", []):
+        if c["id"] in runner.running():
+            continue
+        if store.newer("chat", c["id"], c.get("updatedAt", 0)):
+            store.save_chat(c)
+            pushed.add(("chat", c["id"]))
+    for d in body.get("deletedChats", []):
+        if not re.fullmatch(r"[\w-]{1,64}", str(d.get("id", ""))):
+            continue
+        if store.newer("chat", d["id"], d.get("at", now_ms())):
+            store.delete_chat(d["id"], d.get("at"))
+            pushed.add(("chat", d["id"]))
+    for k in body.get("knowledge", []):
+        if store.newer("kb", k["name"], k.get("updatedAt", 0)):
+            if k.get("deleted"):
+                store.delete_kb(k["name"], k.get("updatedAt"))
+            else:
+                store.write_kb(k["name"], k.get("content", ""), k.get("description"), k.get("inPrompt"), k.get("updatedAt"))
+            pushed.add(("kb", k["name"]))
+    for s in body.get("skills", []):
+        if store.newer("skill", s["dir"], s.get("updatedAt", 0)):
+            if s.get("deleted"):
+                store.delete_skill(s["dir"], s.get("updatedAt"))
+            else:
+                store.put_skill(s["dir"], s.get("files", {}), s.get("enabled", True), s.get("updatedAt"))
+            pushed.add(("skill", s["dir"]))
+    if body.get("settings") and store.newer("settings", "settings", body["settings"].get("updatedAt", 0)):
+        with store.lock:  # a panel save between the read and the write must not be undone
+            kept = _keep_server_settings(store.settings(), body["settings"]["value"])
+            store.save_settings(kept, body["settings"]["updatedAt"])
+        if kept == body["settings"]["value"]:  # otherwise the device gets the merged copy back
+            pushed.add(("settings", "settings"))
+    if body.get("mcp") and store.newer("mcp", "mcp", body["mcp"].get("updatedAt", 0)):
+        store.save_mcp(body["mcp"]["value"], body["mcp"]["updatedAt"]); pushed.add(("mcp", "mcp"))
+    out = {"chats": [], "deletedChats": [], "knowledge": [], "skills": [], "settings": None, "mcp": None}
+    skills_by = None
+    # Phones ask for pages ("maxBytes"): the first sync of a big server would not fit in their memory in one reply.
+    budget, size, page_rev = int(body.get("maxBytes") or 0), 0, None
+    # A newly paired phone first takes only chats ("kinds"), then everything else without those chats again.
+    kinds, skip_chats = set(body.get("kinds") or []), int(body.get("skipChatsUpTo") or 0)
+    with store.lock:  # the cursor must not pass a revision that is not in this reply
+        top, rows = int(store.meta("rev") or 0), store.changed(since)
+    for row in rows:
+        if row["rev"] > top:
+            break
+        key = (row["kind"], row["key"])
+        if key in pushed or (kinds and row["kind"] not in kinds) or (row["kind"] == "chat" and row["rev"] <= skip_chats):
+            continue
+        if budget and size >= budget:
+            out["more"] = True
+            break
+        page_rev = row["rev"]
+        n = sum(len(out[k]) for k in ("chats", "deletedChats", "knowledge", "skills"))
+        if row["kind"] == "chat":
+            c = store.chat(row["key"])
+            if row["deleted"] or c is None:
+                out["deletedChats"].append({"id": row["key"], "at": row["updated_at"]})
+            else:
+                out["chats"].append(c)
+        elif row["kind"] == "kb":
+            out["knowledge"].append({"name": row["key"], "deleted": True, "updatedAt": row["updated_at"]} if row["deleted"] else {**store.kb_payload(row["key"]), "updatedAt": row["updated_at"]})
+        elif row["kind"] == "skill":
+            if skills_by is None:
+                skills_by = {x["dir"]: x for x in store.skills()}
+            sk = skills_by.get(row["key"])
+            out["skills"].append({"dir": row["key"], "deleted": True, "updatedAt": row["updated_at"]} if row["deleted"] or not sk else
+                                 {"dir": row["key"], "files": store.skill_files(row["key"]), "enabled": sk["enabled"], "updatedAt": row["updated_at"]})
+        elif row["kind"] == "settings":
+            out["settings"] = {"value": store.settings(), "updatedAt": row["updated_at"]}
+        elif row["kind"] == "mcp":
+            out["mcp"] = {"value": store.mcp(), "updatedAt": row["updated_at"]}
+        if budget:
+            added = [x for k in ("chats", "deletedChats", "knowledge", "skills") for x in out[k]][n:]
+            size += sum(len(json.dumps(x, ensure_ascii=False)) for x in added) + (len(json.dumps(out[row["kind"]])) if row["kind"] in ("settings", "mcp") else 0)
+    out["rev"] = page_rev if out.get("more") else top
+    out["events"] = store.events(int(body.get("eventsAfter", 0)))
+    out["running"] = runner.running()
+    out["folders"] = store.folders()
+    return out
+
+
+# ---- chats (web UI, and phone "run on server") ----
+@app.get("/api/chats")
+def chats(_: str = Depends(auth)):
+    run, waits = runner.running(), runner._waits()
+    return [{"id": c["id"], "title": c.get("title"), "parentId": c.get("parentId"), "status": runner.status(c, run, waits), "agentId": c.get("agentId"), "members": c.get("members") or [], "avatar": c.get("avatar") or "",
+             "updatedAt": c.get("updatedAt"), "count": len(c.get("messages", [])), **_last(c)} for c in store.chats()]
+
+
+def _last(c: dict) -> dict:
+    ms = c.get("messages") or []
+    typing = next((m.get("author") for m in reversed(ms[-3:]) if m.get("role") == "assistant" and m.get("streaming")), None)
+    for m in reversed(ms):
+        if m.get("role") in ("user", "assistant") and ((m.get("content") or "").strip() or m.get("images")):
+            return {"last": {"role": m["role"], "content": (m.get("content") or "")[:160], "author": m.get("author"), "createdAt": m.get("createdAt")}, "typing": typing}
+    return {"last": None, "typing": typing}
+
+
+@app.post("/api/chats")
+async def chat_create(req: Request, _: str = Depends(auth)):
+    try:
+        body = await req.json()
+    except Exception:
+        body = {}
+    c = store.create_chat()
+    body = body if isinstance(body, dict) else {}
+    patch = {k: body[k] for k in ("agentId", "members", "title", "avatar", "model") if body.get(k)}
+    if patch:
+        c = runner.update(c["id"], lambda x: x.update(patch)) or c
+    return c
+
+
+@app.get("/api/vault")
+def vault_list(_: str = Depends(auth)):
+    return runner.vault.list()
+
+
+@app.put("/api/vault/{eid}")
+def vault_put(eid: str, body: dict = Body(...), _: str = Depends(auth)):
+    if not (body.get("name") or "").strip():
+        raise HTTPException(400, "Нужно имя")
+    return runner.vault.put({**body, "id": eid, "name": body["name"].strip()}, now_ms())
+
+
+@app.delete("/api/vault/{eid}")
+def vault_delete(eid: str, _: str = Depends(auth)):
+    runner.vault.delete(eid)
+    return {"ok": True}
+
+
+@app.put("/api/chats/{cid}/members")
+def chat_members(cid: str, body: dict = Body(...), _: str = Depends(auth)):
+    if store.chat(cid) is None:
+        raise HTTPException(404, "Нет чата")
+    ms = [m for m in dict.fromkeys(body.get("members") or []) if isinstance(m, str) and m]
+    title = (body.get("title") or "").strip()[:60]
+    extra = ({"title": title} if title else {}) | ({"avatar": str(body["avatar"])[:200_000]} if "avatar" in body else {})
+    return runner.update(cid, lambda x: x.update(members=ms, agentId=None if ms else x.get("agentId"), **extra))
+
+
+@app.post("/api/chats/{cid}/clear")
+def chat_clear(cid: str, _: str = Depends(auth)):
+    if store.chat(cid) is None:
+        raise HTTPException(404, "Нет чата")
+    runner.stop(cid)
+    return runner.update(cid, lambda x: x.update(messages=[], memoryAt=0))
+
+
+@app.post("/api/chats/{cid}/poll")
+async def chat_poll(cid: str, body: dict = Body(...), _: str = Depends(auth)):
+    if store.chat(cid) is None:
+        raise HTTPException(404, "Нет чата")
+    q = str(body.get("question") or "").strip()[:300]
+    opts = [str(o).strip()[:120] for o in body.get("options") or [] if str(o).strip()][:10]
+    if not q or len(opts) < 2:
+        raise HTTPException(400, "Нужен вопрос и хотя бы 2 варианта")
+    m = runner.poll(cid, q, opts, bool(body.get("multi")))
+    if m is None:
+        raise HTTPException(409, "Агент уже работает в этом чате")
+    return m
+
+
+@app.get("/api/chats/{cid}")
+def chat_get(cid: str, tail: int = 0, since: int = 0, _: str = Depends(auth)):
+    """tail=N returns only the last N messages (msgOffset = how many were left out); since=updatedAt returns
+    {"unchanged": true} when nothing changed, so an open web page does not re-download a big chat every second."""
+    c = store.chat(cid)
+    if not c:
+        raise HTTPException(404, "Нет чата")
+    run = runner.running()
+    status = runner.status(c, run)
+    if since and c.get("updatedAt") == since:
+        return {"id": cid, "unchanged": True, "updatedAt": since, "running": cid in run, "status": status}
+    ms = c.get("messages") or []
+    at = max((i for i, m in enumerate(ms) if m.get("role") == "summary"), default=0)
+    ctx = sum(len(m.get("content") or "") + len(m.get("toolArgs") or "") for m in ms[at:] if isinstance(m.get("content") or "", str))
+    off = max(0, len(ms) - tail) if tail > 0 else 0
+    subs = {x["parentCallId"]: {**x, "messages": x["messages"][-60:], "running": x["id"] in run} for x in store.chats() if x.get("parentId") == cid and x.get("parentCallId")}
+    return {**c, "messages": ms[off:], "msgOffset": off, "msgTotal": len(ms), "ctxChars": ctx, "running": cid in run, "status": status, "subchats": subs}
+
+
+@app.delete("/api/chats/{cid}")
+def chat_delete(cid: str, _: str = Depends(auth)):
+    runner.stop(cid)
+    store.delete_chat(cid)
+    return {"ok": True}
+
+
+@app.post("/api/chats/{cid}/send")
+async def chat_send(cid: str, body: dict = Body(...), _: str = Depends(auth)):
+    if store.chat(cid) is None:
+        if body.get("chat"):
+            store.save_chat(body["chat"])
+        else:
+            raise HTTPException(404, "Нет чата")
+    text = body.get("text", "").strip()
+    ok = runner.send(cid, text) if text else runner.start(cid)
+    if not ok:
+        raise HTTPException(409, "Агент уже работает в этом чате")
+    return {"ok": True}
+
+
+@app.post("/api/chats/{cid}/stop")
+def chat_stop(cid: str, _: str = Depends(auth)):
+    runner.stop(cid)
+    return {"ok": True}
+
+
+@app.post("/api/chats/{cid}/compress")
+async def chat_compress(cid: str, _: str = Depends(auth)):
+    return {"ok": await runner.compress(cid)}
+
+
+@app.post("/api/chats/{cid}/sleep")
+def chat_sleep(cid: str, body: dict = Body(default={}), _: str = Depends(auth)):
+    if store.chat(cid) is None:
+        raise HTTPException(404, "Нет чата")
+    runner.stop(cid)
+    m = body.get("minutes")
+    return runner.sleep(cid, minutes=float(m) if m else None, reason=str(body.get("reason") or "усыплено пользователем"))
+
+
+@app.post("/api/chats/{cid}/wake")
+async def chat_wake(cid: str, _: str = Depends(auth)):
+    if store.chat(cid) is None:
+        raise HTTPException(404, "Нет чата")
+    if cid not in runner._waits():
+        return {"ok": runner.start(cid)}
+    return {"ok": runner.wake(cid, "разбужено пользователем")}
+
+
+@app.post("/api/hooks/{token}")
+async def hook(token: str, req: Request):
+    body = (await req.body())[:16_000].decode(errors="replace")
+    if not runner.wake_hook(token, body):
+        raise HTTPException(404, "Нет такого ожидания")
+    return {"ok": True}
+
+
+# ---- user's computers (mevin_pc.py) ----
+def pc_auth(request: Request) -> dict:
+    tok = request.headers.get("x-pc-token", "")
+    if tok:
+        r = store.db.execute("SELECT * FROM pcs WHERE token_hash=?", (_hash(tok),)).fetchone()
+        if r:
+            store.db.execute("UPDATE pcs SET last_seen=? WHERE id=?", (now_ms(), r["id"]))
+            return dict(r)
+        h = store.settings().get("pcTokenHash")
+        if h and hmac.compare_digest(_hash(tok), h):
+            return {"id": None, "name": None, "folder": None}
+    raise HTTPException(401, "Неверный токен компьютера")
+
+
+def _pc_folder(v):
+    if v is None or v is False:
+        return None
+    try:
+        return safe_rel(str(v))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.post("/api/pc/token")
+def pc_token(body: dict = Body(default={}), _: str = Depends(admin)):
+    """One token per machine: issuing a token for an existing name rotates it, other machines stay connected."""
+    name = (str(body.get("name") or "").strip() or f"pc-{len(remote_mod.pcs(store)) + 1}")[:64]
+    folder = _pc_folder(body["folder"] if "folder" in body else name)
+    tok = "pc_" + secrets.token_urlsafe(24)
+    old = remote_mod.pcs(store).get(name)
+    pid = old["id"] if old else new_id()
+    store.db.execute("INSERT INTO pcs(id,name,token_hash,folder,created_at) VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET token_hash=excluded.token_hash, folder=excluded.folder",
+                     (pid, name, _hash(tok), folder, now_ms()))
+    return {"token": tok, "id": pid, "name": name, "folder": folder}
+
+
+@app.put("/api/pc/{pid}")
+def pc_update(pid: str, body: dict = Body(...), _: str = Depends(admin)):
+    store.db.execute("UPDATE pcs SET folder=? WHERE id=?", (_pc_folder(body.get("folder")), pid))
+    return {"ok": True}
+
+
+@app.delete("/api/pc/{pid}")
+def pc_revoke(pid: str, _: str = Depends(admin)):
+    r = store.db.execute("SELECT name FROM pcs WHERE id=?", (pid,)).fetchone()
+    store.db.execute("DELETE FROM pcs WHERE id=?", (pid,))
+    if r:
+        runner.remote.machines.pop(r["name"], None)
+    return {"ok": True}
+
+
+def _sync_root(m: dict) -> Path:
+    if not m.get("id") or m.get("folder") is None:
+        raise HTTPException(409, "Синхронизация workspace для этого компьютера выключена")
+    return store.workspace / m["folder"] if m["folder"] else store.workspace
+
+
+def _sync_path(m: dict, path: str) -> Path:
+    try:
+        rel = safe_rel(path)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    if not rel or remote_mod.excluded(rel):
+        raise HTTPException(400, "Этот путь не синхронизируется")
+    root = _sync_root(m)
+    if not (root / rel).resolve().is_relative_to(root.resolve()):
+        raise HTTPException(400, "Путь ведёт за пределы папки")
+    return root / rel
+
+
+@app.get("/api/pc/sync/manifest")
+def pc_sync_manifest(m: dict = Depends(pc_auth)):
+    root = _sync_root(m)
+    return {"folder": "workspace/" + m["folder"] if m["folder"] else "workspace", "exclude": remote_mod.EXCLUDE, "maxFile": remote_mod.MAX_FILE,
+            "files": remote_mod.manifest(root, big=(big := [])), "big": big}
+
+
+@app.get("/api/pc/sync/file")
+def pc_sync_get(path: str, m: dict = Depends(pc_auth)):
+    p = _sync_path(m, path)
+    if not p.is_file():
+        raise HTTPException(404, "Нет файла")
+    return FileResponse(p)
+
+
+@app.post("/api/pc/sync/pull")
+def pc_sync_pull(body: dict = Body(...), m: dict = Depends(pc_auth)):
+    """Many files in one tar.gz, so a first sync of thousands of small files is not one request per file."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz", compresslevel=3) as tar:
+        for rel in (body.get("paths") or [])[:5000]:
+            p = _sync_path(m, rel)
+            if p.is_file() and not p.is_symlink():
+                tar.add(p, arcname=safe_rel(rel), recursive=False)
+    return Response(buf.getvalue(), media_type="application/gzip")
+
+
+@app.post("/api/pc/sync/push")
+async def pc_sync_push(req: Request, m: dict = Depends(pc_auth)):
+    data = await req.body()
+    if len(data) > 4 * remote_mod.MAX_FILE:
+        raise HTTPException(413, "Архив больше 200 МБ")
+    n = 0
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:*") as tar:
+        for ti in tar:
+            if not ti.isfile() or ti.size > remote_mod.MAX_FILE:
+                continue
+            p = _sync_path(m, ti.name)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            tmp = p.with_name(p.name + ".mevin-tmp")
+            tmp.write_bytes(tar.extractfile(ti).read())
+            tmp.replace(p)
+            if ti.mtime:
+                os.utime(p, (ti.mtime, ti.mtime))
+            n += 1
+    return {"ok": True, "files": n}
+
+
+@app.put("/api/pc/sync/file")
+async def pc_sync_put(path: str, req: Request, mtime: float = 0, m: dict = Depends(pc_auth)):
+    p = _sync_path(m, path)
+    data = await req.body()
+    if len(data) > remote_mod.MAX_FILE:
+        raise HTTPException(413, "Файл больше 50 МБ")
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(p.name + ".mevin-tmp")
+    tmp.write_bytes(data)
+    tmp.replace(p)
+    if mtime:
+        os.utime(p, (mtime, mtime))
+    return {"ok": True}
+
+
+@app.delete("/api/pc/sync/file")
+def pc_sync_delete(path: str, m: dict = Depends(pc_auth)):
+    """Deletions from the PC go to workspace/.mevin-trash, not straight away."""
+    p = _sync_path(m, path)
+    if p.is_file():
+        dst = store.workspace / ".mevin-trash" / time.strftime("%Y%m%d") / (m["folder"] or "") / safe_rel(path)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        p.replace(dst)
+    return {"ok": True}
+
+
+@app.post("/api/pc/sync/done")
+def pc_sync_done(body: dict = Body(default={}), m: dict = Depends(pc_auth)):
+    if m.get("id"):
+        store.db.execute("UPDATE pcs SET last_sync=?, sync_stats=? WHERE id=?", (now_ms(), json.dumps(body, ensure_ascii=False)[:2000], m["id"]))
+    for c in (body.get("conflicts") or [])[:20]:
+        bots.add(store, None, None, "fyi", f"Конфликт синхронизации на «{m.get('name')}»: {c}",
+                 f"Файл изменился и на компьютере, и в машине Mevin. Оставлена версия компьютера, версия машины сохранена рядом как `{c}.conflict-vm`.")
+    return {"ok": True}
+
+
+@app.get("/api/pc/agent.py")
+def pc_agent_script():
+    return Response((Path(__file__).parent / "pc_agent" / "mevin_pc.py").read_bytes(), media_type="text/x-python")
+
+
+@app.get("/api/pc/poll")
+async def pc_poll(name: str = "", info: str = "", m: dict = Depends(pc_auth)):
+    if not m.get("name") and name[:64] in remote_mod.pcs(store):
+        raise HTTPException(403, "Это имя занято компьютером со своим токеном: общий токен не может работать от его имени")
+    return await runner.remote.poll((m.get("name") or name)[:64], info[:200])
+
+
+@app.post("/api/pc/result")
+def pc_result(body: dict = Body(...), m: dict = Depends(pc_auth)):
+    return {"ok": runner.remote.result(str(body.get("id")), str(body.get("output") or "")[:200_000], body.get("code"), m.get("name"))}
+
+
+@app.get("/api/pc")
+def pc_list(_: str = Depends(auth)):
+    on = runner.remote.online()
+    ms = [{k: r.get(k) for k in ("id", "name", "folder", "last_seen", "last_sync")} | {"online": r["name"] in on, "info": (runner.remote.machines.get(r["name"]) or {}).get("info", ""),
+           "stats": json.loads(r.get("sync_stats") or "null")} for r in remote_mod.pcs(store).values()]
+    return {"online": [{"name": n, "info": runner.remote.machines[n]["info"]} for n in on], "machines": ms}
+
+
+# ---- persistent shells (v2 terminal panel) ----
+@app.get("/api/shells")
+def shells(chat: str | None = None, _: str = Depends(admin)):
+    return runner.shells.list(chat)
+
+
+@app.get("/api/shells/{sid}")
+def shell_read(sid: str, offset: int = 0, _: str = Depends(admin)):
+    try:
+        r = runner.shells.read(sid, offset=offset)
+    except KeyError:
+        raise HTTPException(404, "Нет сессии")
+    return {**r, "text": runner.redact(r["text"])}
+
+
+@app.post("/api/shells")
+async def shell_new(body: dict = Body(...), _: str = Depends(admin)):
+    from .devin_tools import ws_path
+    try:
+        return await runner.shells.start(str(body.get("id") or ""), str(body.get("command") or "sh -i 2>&1"), ws_path(store, body.get("cwd") or ""), body.get("chatId"))
+    except ValueError as e:
+        raise HTTPException(409, str(e))
+
+
+@app.post("/api/shells/{sid}/input")
+async def shell_in(sid: str, body: dict = Body(...), _: str = Depends(admin)):
+    try:
+        await runner.shells.write(sid, str(body.get("text") or ""))
+    except ValueError as e:
+        raise HTTPException(409, str(e))
+    return {"ok": True}
+
+
+@app.post("/api/shells/{sid}/kill")
+def shell_kill(sid: str, _: str = Depends(admin)):
+    return {"ok": runner.shells.kill(sid)}
+
+
+@app.delete("/api/shells/{sid}")
+def shell_del(sid: str, _: str = Depends(admin)):
+    runner.shells.delete(sid)
+    return {"ok": True}
+
+
+
+@app.get("/api/images/{name}")
+def image_get(name: str, _: str = Depends(auth)):
+    f = store.root / "images" / Path(name).name
+    if not f.is_file():
+        raise HTTPException(404, "Нет изображения")
+    return Response(f.read_bytes(), media_type="image/png" if f.suffix == ".png" else "image/jpeg", headers={"Cache-Control": "private, max-age=86400"})
+
+# ---- live browser view / takeover ----
+def _page(cid: str):
+    p = runner.browser.pages.get(cid)
+    if p is None or p.is_closed():
+        raise HTTPException(404, "Браузер в этой сессии не открыт")
+    return p
+
+
+@app.get("/api/browser/{cid}/shot")
+async def browser_shot(cid: str, _: str = Depends(admin)):
+    p = _page(cid)
+    png = await p.screenshot(type="jpeg", quality=70)
+    return Response(png, media_type="image/jpeg", headers={"X-Url": p.url[:500], "Cache-Control": "no-store"})
+
+
+@app.post("/api/browser/{cid}/act")
+async def browser_act(cid: str, body: dict = Body(...), _: str = Depends(admin)):
+    p, a = _page(cid), body.get("action")
+    if a == "click":
+        await p.mouse.click(float(body["x"]), float(body["y"]))
+    elif a == "type":
+        await p.keyboard.type(str(body.get("text") or ""))
+    elif a == "key":
+        await p.keyboard.press(str(body.get("key") or "Enter"))
+    elif a == "scroll":
+        await p.mouse.wheel(0, float(body.get("dy") or 600))
+    elif a == "goto":
+        url = str(body.get("url") or "")
+        await p.goto(url if "://" in url else "https://" + url, timeout=30000)
+    elif a == "back":
+        await p.go_back()
+    else:
+        raise HTTPException(400, "Неизвестное действие")
+    return {"ok": True, "url": p.url}
+
+
+# ---- workspace (v2 files panel) ----
+@app.get("/api/workspace")
+def workspace(path: str = "", _: str = Depends(admin)):
+    root = store.workspace.resolve()
+    try:
+        f = (root / safe_rel(path)).resolve()
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    if root != f and root not in f.parents:
+        raise HTTPException(400, "Вне рабочей папки")
+    if f.is_dir():
+        items = sorted(f.iterdir(), key=lambda x: (not x.is_dir(), x.name.lower()))
+        return {"dir": True, "items": [{"name": x.name, "dir": x.is_dir(), "size": x.stat().st_size if x.is_file() else 0} for x in items if x.name != ".git"][:500]}
+    if not f.exists():
+        raise HTTPException(404, "Нет файла")
+    data = f.read_bytes()[:400_000]
+    return {"dir": False, "size": f.stat().st_size, "text": runner.redact(data.decode(errors="replace"))}
+
+
+# ---- playbooks ----
+@app.get("/api/playbooks")
+def playbooks(_: str = Depends(auth)):
+    from .devin_tools import store_playbooks
+    return sorted(store_playbooks(store), key=lambda p: p.get("title", "").lower())
+
+
+@app.put("/api/playbooks/{pid}")
+def playbook_put(pid: str, body: dict = Body(...), _: str = Depends(auth)):
+    from .devin_tools import save_playbook
+    if not (body.get("title") or "").strip() or not (body.get("body") or "").strip():
+        raise HTTPException(400, "Нужны название и текст")
+    p = {"id": pid, "title": body["title"].strip()[:80], "description": (body.get("description") or "").strip()[:300], "body": body["body"], "updatedAt": now_ms()}
+    save_playbook(store, p)
+    return p
+
+
+@app.delete("/api/playbooks/{pid}")
+def playbook_del(pid: str, _: str = Depends(auth)):
+    from .devin_tools import delete_playbook
+    delete_playbook(store, pid)
+    return {"ok": True}
+
+
+@app.post("/api/playbooks/{pid}/run")
+async def playbook_run(pid: str, body: dict = Body(default={}), _: str = Depends(auth)):
+    from .devin_tools import find_playbook
+    p = find_playbook(store, pid)
+    if not p:
+        raise HTTPException(404, "Нет плейбука")
+    c = store.create_chat(p["title"][:48])
+    extra = (body.get("input") or "").strip()
+    runner.send(c["id"], f"Выполни плейбук «{p['title']}».\n\n{p['body']}" + (f"\n\n## Вводные\n{extra}" if extra else ""))
+    runner.update(c["id"], lambda x: x.update(title=p["title"][:48], playbookId=p["id"]))
+    return {"chatId": c["id"]}
+
+
+# ---- bots ----
+BOT_FIELDS = ("name", "role", "model", "avatar", "secrets", "mcp", "description")
+
+
+def _bot(bid: str) -> dict:
+    b = next((a for a in bots.bots(store.settings()) if a["id"] == bid), None)
+    if not b:
+        raise HTTPException(404, "Нет бота")
+    return b
+
+
+def _save_bot(bid: str, fn):
+    agents = [dict(a) for a in store.settings().get("agents") or []]
+    agents = [x for a in agents for x in ([fn(a)] if a.get("id") == bid else [a]) if x]
+    store.save_settings({"agents": agents})
+
+
+@app.get("/api/bots")
+def bot_list(_: str = Depends(auth)):
+    tasks_by = {}
+    for t in sched.list():
+        tasks_by.setdefault(t.get("agent"), []).append(t)
+    open_by = {}
+    for i in bots.inbox(store):
+        open_by[i.get("bot")] = open_by.get(i.get("bot"), 0) + 1
+    return {"bots": [{**b, "tasks": tasks_by.get(b["id"], []), "inbox": open_by.get(b["id"], 0)} for b in bots.bots(store.settings())],
+            "templates": bots.TEMPLATES}
+
+
+@app.post("/api/bots")
+def bot_create(body: dict = Body(...), _: str = Depends(auth)):
+    tpl = next((t for t in bots.TEMPLATES if t["id"] == body.get("template")), {})
+    name = (body.get("name") or tpl.get("name") or "").strip()[:60]
+    if not name:
+        raise HTTPException(400, "Нужно имя")
+    if any((a.get("name") or "").casefold() == name.casefold() for a in store.settings().get("agents") or []):
+        raise HTTPException(400, "Агент с таким именем уже есть")
+    b = {"id": "bot" + bots.new_id()[:10], "bot": True, "name": name, "role": body.get("role") or tpl.get("instructions") or "",
+         "description": body.get("description") or tpl.get("description") or "", "model": body.get("model") or "", "avatar": tpl.get("icon") or "smart_toy",
+         "secrets": body.get("secrets") if isinstance(body.get("secrets"), list) else [], "mcp": body.get("mcp") if isinstance(body.get("mcp"), list) else [],
+         "createdAt": bots.now_ms()}
+    c = store.create_chat(name)
+    runner.update(c["id"], lambda x: x.update(agentId=b["id"], botChat=True))
+    b["chatId"] = c["id"]
+    store.save_settings({"agents": (store.settings().get("agents") or []) + [b]})
+    return b
+
+
+@app.put("/api/bots/{bid}")
+def bot_update(bid: str, body: dict = Body(...), _: str = Depends(auth)):
+    _bot(bid)
+    patch = {k: body[k] for k in BOT_FIELDS if k in body}
+    _save_bot(bid, lambda a: {**a, **patch})
+    if patch.get("name"):
+        runner.update(_bot(bid)["chatId"], lambda x: x.update(title=patch["name"]))
+    return _bot(bid)
+
+
+@app.delete("/api/bots/{bid}")
+def bot_delete(bid: str, _: str = Depends(auth)):
+    _bot(bid)
+    for t in sched.list():
+        if t.get("agent") == bid:
+            sched.save({"enabled": False}, t["id"])
+    _save_bot(bid, lambda a: None)
+    return {"ok": True}
+
+
+@app.get("/api/bots/{bid}/memory")
+def bot_memory(bid: str, _: str = Depends(auth)):
+    _bot(bid)
+    return {"content": store.read_kb(f"memory-{bid}.md")}
+
+
+@app.put("/api/bots/{bid}/memory")
+def bot_memory_put(bid: str, body: dict = Body(...), _: str = Depends(auth)):
+    _bot(bid)
+    store.write_kb(f"memory-{bid}.md", str(body.get("content") or ""), "Рабочая память агента", False)
+    return {"ok": True}
+
+
+@app.get("/api/bots/{bid}/template")
+def bot_template(bid: str, _: str = Depends(auth)):
+    """Sharing a bot as a template carries only its prompt: no memory, secrets, connections or conversation."""
+    b = _bot(bid)
+    return {"name": b["name"], "description": b.get("description", ""), "instructions": b.get("role", "")}
+
+
+# ---- "needs you" inbox ----
+@app.get("/api/inbox")
+def inbox_list(all: int = 0, _: str = Depends(auth)):
+    return bots.inbox(store, bool(all))
+
+
+def _inbox(iid: str) -> dict:
+    it = bots.get(store, iid)
+    if not it:
+        raise HTTPException(404, "Нет такого пункта")
+    return it
+
+
+@app.post("/api/inbox/{iid}/answer")
+async def inbox_answer(iid: str, body: dict = Body(...), _: str = Depends(auth)):
+    it, ans = _inbox(iid), str(body.get("answer") or "").strip()
+    if not ans:
+        raise HTTPException(400, "Пустой ответ")
+    act, note = it.get("action") or {}, ""
+    if act.get("type") == "enable_task" and sched.get(act.get("task") or ""):
+        on = ans.casefold() == (it["options"] or ["Включить"])[0].casefold()
+        sched.save({"enabled": on}, act["task"])
+        note = " Автоматизация включена." if on else " Автоматизация осталась выключенной."
+    bots.close(store, iid, "done", ans)
+    if act.get("type") == "pc_exec":
+        if ans.casefold() == "выполнить":
+            asyncio.create_task(_approved_pc_exec(it, act))
+            return {"ok": True}
+        note = " Команду не выполняй и не пытайся обойти подтверждение."
+    if it.get("chat_id") and store.chat(it["chat_id"]) is not None:
+        runner.send(it["chat_id"], f"Ответ из «Нужно вам» на «{it['title']}»: {ans}.{note}")
+    return {"ok": True}
+
+
+async def _approved_pc_exec(it: dict, act: dict):
+    try:
+        out = runner.redact(await runner.remote.run(act["machine"], act["command"], act.get("cwd") or "", 600))
+    except Exception as e:
+        out = f"Не выполнилась: {e}"
+    if it.get("chat_id") and store.chat(it["chat_id"]) is not None:
+        runner.send(it["chat_id"], f"Пользователь подтвердил команду на «{act['machine']}»: `{act['command']}`. Результат:\n```\n{out[-6000:]}\n```")
+
+
+@app.post("/api/inbox/{iid}/snooze")
+def inbox_snooze(iid: str, body: dict = Body(default={}), _: str = Depends(auth)):
+    _inbox(iid)
+    bots.close(store, iid, "snoozed", "", bots.now_ms() + int(float(body.get("hours") or 4) * 3600_000))
+    return {"ok": True}
+
+
+@app.post("/api/inbox/{iid}/dismiss")
+def inbox_dismiss(iid: str, _: str = Depends(auth)):
+    _inbox(iid)
+    bots.close(store, iid, "dismissed")
+    return {"ok": True}
+
+
+# ---- tasks ----
+@app.get("/api/tasks")
+def tasks(_: str = Depends(auth)):
+    return sched.list()
+
+
+@app.post("/api/tasks")
+def task_create(body: dict = Body(...), _: str = Depends(auth)):
+    try:
+        t = sched.save(body)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    if body.get("runNow"):
+        sched.run_now(t["id"])
+    return t
+
+
+@app.put("/api/tasks/{tid}")
+def task_update(tid: str, body: dict = Body(...), _: str = Depends(auth)):
+    if not sched.get(tid):
+        raise HTTPException(404, "Нет задачи")
+    try:
+        return sched.save(body, tid)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.delete("/api/tasks/{tid}")
+def task_delete(tid: str, _: str = Depends(auth)):
+    sched.delete(tid)
+    return {"ok": True}
+
+
+@app.post("/api/tasks/{tid}/run")
+async def task_run(tid: str, _: str = Depends(auth)):
+    if not sched.run_now(tid):
+        raise HTTPException(409, "Задача не найдена или уже выполняется")
+    return {"ok": True}
+
+
+# ---- knowledge / skills / settings / mcp (web UI) ----
+@app.get("/api/knowledge")
+def kb_list(_: str = Depends(auth)):
+    return [store.kb_payload(k["name"]) for k in store.kb_index()]
+
+
+@app.put("/api/knowledge/{name}")
+def kb_put(name: str, body: dict = Body(...), _: str = Depends(auth)):
+    store.write_kb(name, body.get("content", ""), body.get("description"), body.get("inPrompt"))
+    return {"ok": True}
+
+
+@app.delete("/api/knowledge/{name}")
+def kb_del(name: str, _: str = Depends(auth)):
+    store.delete_kb(name)
+    return {"ok": True}
+
+
+@app.get("/api/skills")
+def skills(_: str = Depends(auth)):
+    return store.skills()
+
+
+@app.put("/api/skills/{d}")
+def skill_put(d: str, body: dict = Body(...), _: str = Depends(auth)):
+    files = {k: v for k, v in store.skill_files(d).items() if k != "SKILL.md"}
+    import base64
+    files["SKILL.md"] = base64.b64encode(body["text"].encode()).decode()
+    return {"dir": store.put_skill(d, files, body.get("enabled", True))}
+
+
+@app.put("/api/skills/{d}/enabled")
+def skill_enable(d: str, body: dict = Body(...), _: str = Depends(auth)):
+    store.set_skill_enabled(d, bool(body.get("enabled")))
+    return {"ok": True}
+
+
+@app.get("/api/market/plugins")
+async def market_plugins(q: str = "", source: str = "", refresh: bool = False, _: str = Depends(auth)):
+    from .market import MarketError
+    from .tools import market_of
+    m = market_of(store)
+    try:
+        ps = await m.plugins(source, refresh) if source else await m.search(q)
+    except MarketError as e:
+        raise HTTPException(400, str(e))
+    if source and q:
+        ws = q.lower().split()
+        ps = [p for p in ps if all(w in (p["name"] + " " + p["description"]).lower() for w in ws)]
+    return {"sources": m.sources(), "plugins": ps}
+
+
+@app.get("/api/market/skills")
+async def market_skills(plugin: str, source: str = "", _: str = Depends(auth)):
+    from .market import MarketError
+    from .tools import market_of
+    m = market_of(store)
+    try:
+        return {"skills": await m.skills(await m.find_plugin(plugin, source))}
+    except MarketError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.post("/api/market/install")
+async def market_install(body: dict = Body(...), _: str = Depends(auth)):
+    from .market import MarketError
+    from .tools import market_of
+    m = market_of(store)
+    try:
+        sk = await m.skills(await m.find_plugin(body["plugin"], body.get("source") or ""))
+        pick = [x for x in sk if not body.get("skill") or x["name"] == body["skill"] or x["dir"] == body["skill"]]
+        if not pick:
+            raise MarketError("Навык не найден")
+        return {"installed": [await m.install(x) for x in pick]}
+    except MarketError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.delete("/api/skills/{d}")
+def skill_del(d: str, _: str = Depends(auth)):
+    store.delete_skill(d)
+    return {"ok": True}
+
+
+@app.get("/api/usage")
+def usage_get(_: str = Depends(auth)):
+    return store.usage()
+
+
+@app.get("/api/settings")
+def settings_get(_: str = Depends(auth)):
+    return store.settings()
+
+
+@app.put("/api/settings")
+def settings_put(body: dict = Body(...), _: str = Depends(auth)):
+    store.save_settings(body)
+    return store.settings()
+
+
+@app.get("/api/llm/models")
+async def llm_models(_: str = Depends(admin)):
+    groups = await llm.list_models(store.settings())
+    main = groups[0]
+    return {"ok": "error" not in main, "error": main.get("error"), "models": main["models"], "groups": groups}
+
+
+@app.post("/api/llm/check")
+async def llm_check(body: dict = Body(...), _: str = Depends(admin)):
+    """Tries an endpoint before it is saved: its model list, or why it cannot be reached."""
+    url = str(body.get("baseUrl") or "").strip().rstrip("/")
+    if not url.startswith(("http://", "https://")):
+        return {"ok": False, "error": "Адрес должен начинаться с http:// или https:// и обычно заканчивается на /v1", "models": []}
+    s = {**store.settings(), "baseUrl": url, "apiKey": str(body.get("apiKey") or "").strip(), "proxy": str(body.get("proxy") or "").strip(), "providers": []}
+    g = (await llm.list_models(s))[0]
+    if g.get("error"):
+        e = g["error"]
+        hint = " — проверьте API-ключ" if "401" in e or "403" in e else " — сервер не отвечает, проверьте адрес" if "connect" in e.lower() or "timed out" in e.lower() else ""
+        return {"ok": False, "error": e + hint, "models": []}
+    return {"ok": True, "models": g["models"]}
+
+
+@app.post("/api/onboarding/done")
+def onboarding_done(_: str = Depends(admin)):
+    store.mark_onboarded()
+    return {"ok": True}
+
+
+@app.put("/api/chats/{cid}/mode")
+def chat_mode(cid: str, body: dict = Body(...), _: str = Depends(auth)):
+    if store.chat(cid) is None:
+        raise HTTPException(404, "Нет чата")
+    upd = {}
+    if body.get("mode") in ("normal", "lite", "ultra"):
+        upd["mode"] = body["mode"]
+    if body.get("effort") in ("auto", "off", "low", "medium", "high"):
+        upd["effort"] = body["effort"]
+    return runner.update(cid, lambda x: x.update(upd))
+
+
+@app.get("/sites/{name}/{path:path}")
+def site_file(name: str, path: str = ""):
+    base = (store.root / "sites" / name).resolve()
+    f = (base / path).resolve()
+    if f.is_dir():
+        f = f / "index.html"
+    if not f.is_relative_to(base) or not f.is_file() or base.parent != (store.root / "sites").resolve():
+        raise HTTPException(404, "Нет такой страницы")
+    return FileResponse(f)
+
+
+@app.put("/api/chats/{cid}/model")
+def chat_model(cid: str, body: dict = Body(...), _: str = Depends(auth)):
+    if store.chat(cid) is None:
+        raise HTTPException(404, "Нет чата")
+    m = str(body.get("model") or "").strip()[:200]
+    return runner.update(cid, lambda x: x.update(model=m))
+
+
+@app.get("/api/mcp")
+def mcp_get(_: str = Depends(auth)):
+    return store.mcp()
+
+
+@app.put("/api/mcp")
+def mcp_put(body: list = Body(...), _: str = Depends(auth)):
+    store.save_mcp(body)
+    return store.mcp()
+
+
+# ---- synced files ----
+@app.get("/api/files")
+def folders(_: str = Depends(auth)):
+    for f in store.folders():
+        store.file_reindex(f)
+    return [{"name": f, "files": len([x for x in store.file_index(f) if not x["deleted"]])} for f in store.folders()]
+
+
+@app.get("/api/files/{folder}/index")
+def file_index(folder: str, since: int = 0, _: str = Depends(auth)):
+    store.folder_dir(folder)
+    store.file_reindex(folder)
+    return {"files": store.file_index(folder, since), "rev": int(store.meta("rev") or 0)}
+
+
+@app.get("/api/files/{folder}/content")
+def file_get(folder: str, path: str, _: str = Depends(auth)):
+    f = store.folder_dir(folder) / safe_rel(path)
+    if not f.is_file():
+        raise HTTPException(404, "Нет файла")
+    return FileResponse(f)
+
+
+@app.put("/api/files/{folder}/content")
+async def file_put(folder: str, path: str, request: Request, mtime: int | None = None, _: str = Depends(auth)):
+    try:
+        return store.file_put(folder, path, await request.body(), mtime)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.delete("/api/files/{folder}/content")
+def file_del(folder: str, path: str, mtime: int | None = None, _: str = Depends(auth)):
+    store.file_delete(folder, path, mtime)
+    return {"ok": True}
+
+
+@app.get("/api/events")
+def events(after: int = 0, _: str = Depends(auth)):
+    return store.events(after)
+
+
+app.mount("/static", StaticFiles(directory=STATIC), name="static")
+
+
+@app.get("/", response_class=HTMLResponse)
+def index():
+    return (STATIC / "index.html").read_text("utf-8")
