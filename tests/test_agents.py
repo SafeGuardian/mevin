@@ -116,3 +116,28 @@ def test_drain_stops_between_steps_and_keeps_run_for_resume(client, monkeypatch)
     tool = [m for m in main.store.chat(cid)["messages"] if m["role"] == "tool"]
     assert tool and tool[-1]["toolStatus"] == "DONE"  # the step in progress finished, the next one did not start
     assert {cid, oid} <= set(json.loads(active.read_text()))
+
+
+def test_drain_lets_run_with_callback_finish(client, monkeypatch):  # noqa: F811
+    calls = []
+
+    async def fake(settings, messages, tools, on_delta=None, reasoning_effort=None, temperature=None):
+        calls.append(1)
+        if len(calls) == 1:
+            main.runner.drain(limit=30)
+            return {"content": "", "reasoning": "", "tool_calls": [{"id": "c1", "name": "fs_list", "arguments": "{}"}]}
+        return {"content": "готово", "reasoning": "", "tool_calls": []}
+
+    monkeypatch.setattr(llm, "chat", fake)
+    done = []
+
+    async def go():
+        c = main.store.create_chat()
+        main.runner.send(c["id"], "посмотри файлы", on_done=lambda st, fin: done.append((st, fin)))  # Telegram, a schedule
+        await main.runner.tasks[c["id"]]
+
+    try:
+        asyncio.run(go())
+    finally:
+        main.runner.draining = False
+    assert done == [("ok", "готово")]  # not drained: the callback cannot survive a restart

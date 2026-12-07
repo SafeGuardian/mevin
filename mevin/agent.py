@@ -341,6 +341,7 @@ class Runner:
         self.asked: set[str] = set()
         self.shutting_down = False
         self.draining = False  # an update is waiting: runs stop at the next step and continue after the restart
+        self.callbacks: set = set()  # chats whose run reports to someone (Telegram, a schedule): a drain lets them finish
         self._gate: asyncio.Semaphore | None = None
         self._gate_n = 0
 
@@ -490,15 +491,15 @@ class Runner:
     def start(self, chat_id: str, task_title: str | None = None, on_done=None) -> bool:
         if chat_id in self.running():
             return False
-        if self.draining:
-            self._active(chat_id, task_title or "")  # resume() starts it on the new version
-            return True
         old = self.pending.pop(chat_id, None)
         if old and on_done is None:
             # A paused scheduled run (waiting for the user or asleep) continues with its title and completion callback.
             task_title, on_done = task_title or old[0], old[1]
         elif old and old[1]:
             old[1]("superseded", "")
+        if self.draining and not on_done:
+            self._active(chat_id, task_title or "")  # resume() starts it on the new version
+            return True
         self.asked.discard(chat_id)
         self.tasks[chat_id] = asyncio.get_running_loop().create_task(self._run(chat_id, task_title, on_done))
         self._active(chat_id, task_title or "")
@@ -648,6 +649,8 @@ class Runner:
 
     async def _run(self, chat_id, task_title, on_done):
         status, final = "ok", ""
+        if on_done:
+            self.callbacks.add(chat_id)  # the callback cannot survive a restart
         try:
             final = await (self._group(chat_id, task_title) if (self.store.chat(chat_id) or {}).get("members") else self._loop(chat_id, task_title))
         except Drained:
@@ -662,6 +665,7 @@ class Runner:
             log.exception("run failed")
             self.update(chat_id, lambda c: ([m.update(streaming=False) for m in c["messages"] if m.get("streaming")], c["messages"].append(msg("error", final))))
         finally:
+            self.callbacks.discard(chat_id)
             if self.shutting_down or status == "drained":
                 return status  # stays in active.json: resume() continues it after the restart
             self._active(chat_id, None)
@@ -922,7 +926,7 @@ class Runner:
                 await self._plan_first(chat_id, s)
             deadline = time.time() + 60 * float(s.get("maxRunMinutes") or 0) if s.get("maxRunMinutes") else None
             for _ in range(int(s.get("maxSteps", 30)) if not task_title else max(int(s.get("maxSteps", 30)), 60)):
-                if self.draining and depth == 0:
+                if self.draining and depth == 0 and chat_id not in self.callbacks:
                     raise Drained()  # between steps: nothing half-done is lost
                 if deadline and time.time() > deadline:
                     raise RunLimit(f"Достигнут лимит времени запуска ({s.get('maxRunMinutes')} мин). Напишите «продолжай».")
@@ -1044,10 +1048,11 @@ class Runner:
                         self.set_msg(chat_id, a["id"], notice="Проверяю результат…")
                         ms = self.store.chat(chat_id)["messages"]
                         start = run_start - 1 if run_start and ms[run_start - 1]["role"] == "user" else run_start
-                        v = smart.checks_verdict(self.store.chat(chat_id).get("task")) or await smart.verify(
+                        cv = smart.checks_verdict(self.store.chat(chat_id).get("task"))
+                        v = cv or await smart.verify(
                             s, ms[start:], self.store.chat(chat_id).get("plan"), r["content"],
                             task=smart.task_with_checks((ms[start].get("content") or "")[:6000] if start < run_start else "", self.store.chat(chat_id).get("task")))
-                        if v["status"] == smart.UNVERIFIED and not unverified:
+                        if v["status"] == smart.UNVERIFIED and not unverified and not cv:
                             unverified = True  # one more try: a flaky judge call should not leave the result unchecked
                             v = await smart.verify(s, ms[start:], self.store.chat(chat_id).get("plan"), r["content"],
                                                    task=smart.task_with_checks((ms[start].get("content") or "")[:6000] if start < run_start else "", self.store.chat(chat_id).get("task")))
