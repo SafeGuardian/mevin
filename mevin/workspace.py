@@ -84,17 +84,20 @@ async def create(store, repo: str, title: str) -> dict:
 
 async def finish(store, w: dict, title: str) -> str:
     """Commits what the sub-agent left in its worktree; returns a one-line summary for the main agent."""
-    wt, root = w["path"], w["root"]
+    wt, root, repo, wrel = w["path"], w["root"], rel_of(store, w["root"]), rel_of(store, w["path"])
     async with _lock(root):
-        await git(store, wt, "add -A")
-        code, _ = await git(store, wt, "diff --cached --quiet")
+        code, out = await git(store, wt, "add -A")
         if code:
-            await git(store, wt, f"commit -q --no-verify -m {shlex.quote('mevin: ' + (title or 'subtask'))}")
+            return f"[Workspace] Ошибка: git add в {wrel}: {out[:400]}. Изменения не закоммичены."
+        code, out = await git(store, wt, "diff --cached --quiet")
+        if code == 1:
+            code, out = await git(store, wt, f"commit -q --no-verify -m {shlex.quote('mevin: ' + (title or 'subtask'))}")
+        if code:
+            return f"[Workspace] Ошибка: git commit в {wrel}: {out[:400]}. Изменения не закоммичены."
         _, stat = await git(store, wt, f"diff --shortstat {w['base']} HEAD")
-    repo = rel_of(store, root)
     if not stat:
         return f"[Workspace] ветка {w['branch']}: изменений нет. Удалить: workspace_drop(repo=\"{repo}\", branch=\"{w['branch']}\")"
-    return (f"[Workspace] ветка {w['branch']} ({rel_of(store, wt)}): {stat}. "
+    return (f"[Workspace] ветка {w['branch']} ({wrel}): {stat}. "
             f"Слить с проверками: workspace_merge(repo=\"{repo}\", branches=[\"{w['branch']}\"])")
 
 
@@ -126,7 +129,7 @@ def workspace_tools(store, run_checks=None) -> list:
         branches = [b for b in (a.get("branches") or []) if isinstance(b, str) and b.strip()]
         if not branches:
             return "Укажи branches=[…]: ветки mevin/… из workspace_list"
-        async with _lock(root):
+        async with _lock(root):  # held through the checks: nothing else moves the branch until it is kept or rolled back
             _, dirty = await git(store, root, "status --porcelain --untracked-files=no")
             if dirty:
                 return "Ошибка: в репозитории есть незакоммиченные изменения, слияние не начато:\n" + dirty[:1500]
@@ -137,16 +140,21 @@ def workspace_tools(store, run_checks=None) -> list:
                 if code:
                     _, conf = await git(store, root, "diff --name-only --diff-filter=U")
                     await git(store, root, "merge --abort")
-                    head = f"Слито: {', '.join(done)}. " if done else ""
-                    return (f"Ошибка: конфликт при слиянии {b}, слияние этой ветки отменено. {head}\n"
+                    await git(store, root, f"reset -q --hard {before}")
+                    undone = f" Уже слитые в этом вызове ({', '.join(done)}) тоже откачены: ветка как до вызова." if done else ""
+                    return (f"Ошибка: конфликт при слиянии {b}, слияние отменено.{undone}\n"
                             + (f"Файлы с конфликтом:\n{conf}\n" if conf else out[-1500:] + "\n")
-                            + f"Разреши конфликт в worktree этой ветки (влей в неё текущую ветку и поправь файлы) и повтори workspace_merge.")
+                            + "Разреши конфликт в worktree этой ветки (влей в неё текущую ветку и поправь файлы) и повтори workspace_merge.")
                 done.append(b)
             _, stat = await git(store, root, f"diff --shortstat {before} HEAD")
-        rep = f"Слито: {', '.join(done)} ({stat or 'без изменений'}). Откатить всё слияние: git reset --hard {before[:12]} в {rel_of(store, root)}."
-        if a.get("check", True) is not False and run_checks is not None:
-            res = await run_checks.run({"path": rel_of(store, root), "scope": "full"})
-            rep += "\n\nИнтеграционная проверка (run_checks на результате слияния):\n" + res
+            rep = f"Слито: {', '.join(done)} ({stat or 'без изменений'}). Откатить всё слияние: git reset --hard {before[:12]} в {rel_of(store, root)}."
+            if a.get("check", True) is not False and run_checks is not None:
+                res = await run_checks.run({"path": rel_of(store, root), "scope": "full"})
+                if res.lstrip().startswith("run_checks: FAILED"):
+                    await git(store, root, f"reset -q --hard {before}")
+                    return (f"Ошибка: интеграционные проверки после слияния {', '.join(done)} не прошли, слияние откачено: ветка как до вызова. "
+                            "Исправь ошибки в ветках субагентов и повтори workspace_merge.\n\n" + res)
+                rep += "\n\nИнтеграционная проверка (run_checks на результате слияния):\n" + res
         return rep
 
     async def drop(a):

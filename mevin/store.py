@@ -77,6 +77,21 @@ def render_skill(name: str, description: str, body: str) -> str:
     return f"---\nname: {name}\ndescription: {description}\n---\n\n{body.strip()}\n"
 
 
+class Jail:
+    """A sub-agent's view of the store: its workspace is one folder (its git worktree) and connected folders are hidden.
+    Commands it runs see only that folder too: the VM mounts store.workspace as /workspace."""
+    jail = True
+
+    def __init__(self, store, root):
+        self._store, self.workspace = store, Path(root)
+
+    def folders(self) -> list:
+        return []
+
+    def __getattr__(self, k):
+        return getattr(self._store, k)
+
+
 class Store:
     def __init__(self, root: Path | None = None):
         self.root = Path(root or config.DATA)

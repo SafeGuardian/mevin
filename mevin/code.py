@@ -723,6 +723,8 @@ def code_tools(store, remote=None, shell: bool = True) -> list:
         from .vm import vm_command, vm_guard, vm_ready
         env, command = shell_env(store), cmd
         ws = store.workspace.resolve()
+        if getattr(store, "jail", False) and not vm_ready(store):
+            return 1, "Ошибка: команды субагента в worktree выполняются только в машине (VM), а её на этом сервере нет"
         if ws in (root, *root.parents) and vm_ready(store):
             await vm_guard(store)
             command, extra = vm_command(store, cmd, root.relative_to(ws).as_posix())

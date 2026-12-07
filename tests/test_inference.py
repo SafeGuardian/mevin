@@ -18,7 +18,8 @@ def test_step_budget():
     bad = [{"role": "assistant"}, {"role": "tool", "toolName": "shell_exec", "content": "boom\n[код выхода 1]"}]
     assert inference.step(bad, False, s) == ("high", None)
     for quiet in ("Патч не применён, ни один файл не изменён", "Фрагмент old не найден в файле", "Компьютер «pc» не на связи",
-                  "run_checks: FAILED\n{}", "Traceback (most recent call last):\n  x"):
+                  "run_checks: FAILED\n{}", "Traceback (most recent call last):\n  x",
+                  "exit 2\npython3: can't open file 'nonexistent.py'"):
         m = [{"role": "assistant"}, {"role": "tool", "toolName": "fs_read", "content": quiet}]
         assert inference.step(m, False, s) == ("high", None), quiet
     denied = [{"role": "assistant"}, {"role": "tool", "toolName": "fs_read", "toolStatus": "DENIED", "content": "нет"}]

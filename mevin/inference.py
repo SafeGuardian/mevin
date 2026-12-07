@@ -16,7 +16,7 @@ def enabled(s: dict) -> bool:
 # Tools report many failures as plain text with status DONE, so the text is read too.
 FAIL_START = ("Ошибка", "Error", "ERROR", "Патч не применён", "Патч откатан", "Фрагмент old", "Нет папки", "Файла ", "Таймаут",
               "Не уложилось", "Неизвестный инструмент", "Укажи ", "Нужно ", "Чат не найден", "Не удалось", "Отказано")
-FAIL_IN = re.compile(r"\[код выхода (?!0\])-?\d+\]|Traceback \(most recent call last\)|не на связи|не ответил|Permission denied|command not found")
+FAIL_IN = re.compile(r"\Aexit (?!0\b)-?\d+\b|\[код выхода (?!0\])-?\d+\]|Traceback \(most recent call last\)|не на связи|не ответил|Permission denied|command not found")
 
 
 def failed(m: dict) -> bool:

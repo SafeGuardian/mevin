@@ -12,7 +12,7 @@ from pathlib import Path
 import httpx
 
 from . import bots, llm, mcp_tools
-from .store import Store, new_id, now_ms
+from .store import Jail, Store, new_id, now_ms
 from .browser import Browser, browser_tools
 from .scheduler import task_tools
 from .vault import Vault, redact, vault_tools
@@ -805,7 +805,7 @@ class Runner:
         return True
 
     async def subagent(self, task: str, title: str, parent: str | None = None, call_id: str | None = None, agent_name: str | None = None,
-                       repo: str = "") -> str:
+                       repo: str = "", outcome: dict | None = None, root: str = "") -> str:
         """Runs a subtask in its own chat (shown inside the parent chat) and returns its final reply.
         repo: the sub-agent works in its own git worktree of that repo, on branch mevin/…, and its changes are committed there."""
         if not task.strip():
@@ -813,12 +813,16 @@ class Runner:
         if repo.strip():
             from . import workspace
             w = await workspace.create(self.store, repo.strip(), title or task.strip().splitlines()[0][:40])
-            wrel = workspace.rel_of(self.store, w["path"])
-            task = (f"[Рабочая папка: {wrel} — отдельный git worktree репозитория {workspace.rel_of(self.store, w['root'])} на ветке {w['branch']}. "
-                    f"Читай и меняй файлы только в ней (пути {wrel}/…, cwd команд — она же), сам репозиторий не трогай. "
-                    "Коммитить не нужно: изменения закоммитятся автоматически.]\n\n" + task)
-            res = await self.subagent(task, title, parent, call_id, agent_name)
-            return f"{res}\n\n{await workspace.finish(self.store, w, title or task.splitlines()[0][:40])}"
+            wrel, name = workspace.rel_of(self.store, w["path"]), title or task.strip().splitlines()[0][:40]
+            task = (f"[Твой workspace — отдельный git worktree репозитория {workspace.rel_of(self.store, w['root'])} на ветке {w['branch']}: "
+                    "пути workspace/… и команды работают в нём, другие папки сервера тебе недоступны. "
+                    "Коммитить не нужно: изменения закоммитятся автоматически, если задача выполнена.]\n\n" + task)
+            out: dict = {}
+            res = await self.subagent(task, title, parent, call_id, agent_name, outcome=out, root=str(w["path"]))
+            if not out.get("ok"):
+                return (f"{res}\n\n[Workspace] Субагент не выполнил задачу, поэтому изменения в {wrel} (ветка {w['branch']}) не закоммичены. "
+                        f"Посмотри их или удали: workspace_drop(repo=\"{workspace.rel_of(self.store, w['root'])}\", branch=\"{w['branch']}\").")
+            return f"{res}\n\n{await workspace.finish(self.store, w, name)}"
         s = self.store.settings()
         prof = find_agent(s, agent_name) if agent_name else None
         if agent_name and not prof:
@@ -826,7 +830,7 @@ class Runner:
         title = title or task.strip().splitlines()[0][:40]
         child = self.store.create_chat(title)
         cid = child["id"]
-        self.update(cid, lambda c: (c.update(parentId=parent, parentCallId=call_id, agentId=prof["id"] if prof else None), c["messages"].append(msg("user", SUB_PREFIX + task))))
+        self.update(cid, lambda c: (c.update(parentId=parent, parentCallId=call_id, agentId=prof["id"] if prof else None, **({"workspaceRoot": root} if root else {})), c["messages"].append(msg("user", SUB_PREFIX + task))))
         t = asyncio.get_running_loop().create_task(self._loop(cid, None, depth=1))
         self.tasks[cid] = t
         try:
@@ -844,6 +848,9 @@ class Runner:
             self.update(cid, lambda c: ([m.update(streaming=False) for m in c["messages"] if m.get("streaming")], c["messages"].append(msg("error", err))))
             return f"Субагент «{title}» завершился с ошибкой: {err}"
         res = t.result() or "Субагент не дал текстового итога."
+        if outcome is not None:
+            last = next((m for m in reversed((self.store.chat(cid) or {}).get("messages") or []) if m["role"] == "assistant"), {})
+            outcome["ok"] = bool(t.result()) and last.get("verification") != "FAILED"
         return smart.clip(res, 3000) + (f"\n[полный отчёт: chat_read(chat_id=\"{cid}\")]" if len(res) > 3000 else "")
 
     def deliver(self, chat_id: str) -> bool:
@@ -882,8 +889,10 @@ class Runner:
             s = {**s, "model": self.store.chat(chat_id)["model"].strip()}
         s = smart.apply_mode(s, (self.store.chat(chat_id) or {}) if not speaker else {})
         s = {**s, "contextChars": fit_context(s["contextChars"], await llm.model_ctx(s))}
+        jroot = (self.store.chat(chat_id) or {}).get("workspaceRoot")
+        st = Jail(self.store, jroot) if jroot else self.store  # a sub-agent in a worktree sees only that folder
         async with AsyncExitStack() as stack:
-            tools = build_tools(self.store)
+            tools = build_tools(st)
             if prof:
                 tools.append(agent_memory_tool(self.store, prof["id"]))
             vault = bots.ScopedVault(self.vault, prof.get("secrets")) if prof and prof.get("bot") else self.vault
@@ -891,7 +900,7 @@ class Runner:
             tools += mtools
             if s.get("browserTool", True):
                 tools += browser_tools(self.browser, chat_id, vault)
-            if s.get("sshTool", True):
+            if s.get("sshTool", True) and not jroot:
                 tools += vault_tools(vault, self.store)
                 from .remote import remote_tools
                 from .remote import pcs
@@ -904,9 +913,9 @@ class Runner:
                             "Результат придёт сообщением в этот чат после его решения. Не повторяй команду и не обходи подтверждение.")
                 tools += remote_tools(self.remote, self.redact, lambda: pcs(self.store), confirm)
             from .code import code_tools
-            ct = code_tools(self.store, self.remote if s.get("sshTool", True) else None, shell=s.get("shellTool", True))
+            ct = code_tools(st, self.remote if s.get("sshTool", True) and not jroot else None, shell=s.get("shellTool", True))
             tools += ct
-            if s.get("shellTool", True):
+            if s.get("shellTool", True) and not jroot:
                 from .workspace import workspace_tools
                 tools += workspace_tools(self.store, next((t for t in ct if t.name == "run_checks"), None))
             if s.get("subagents") and depth == 0:
@@ -915,7 +924,7 @@ class Runner:
                 tools.append(AskUser())
                 tools += bots.bot_tools(self.store, self.sched, prof, chat_id)
             if s.get("sessionTools", True):
-                tools += session_tools(self, chat_id, depth, shell=s.get("shellTool", True))
+                tools += session_tools(self, chat_id, depth, shell=s.get("shellTool", True) and not jroot)
             if self.sched and s.get("scheduleTool", True) and depth == 0:
                 tools += task_tools(self.sched, s.get("agents") or [], prof)
             by = {t.name: t for t in tools}

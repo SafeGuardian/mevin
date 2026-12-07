@@ -388,6 +388,15 @@ def _code_state(t: dict, name: str, d: dict, text: str):
     """Code Engine part of the task state: the last check result, edits not checked yet, existing tests the agent changed."""
     from .checks import is_test
     from .code import lang_of
+    if name == "workspace_merge":  # the integration check inside the merge counts like a run_checks
+        m = re.search(r"(?m)^run_checks: (\w+) \((\w+)", text or "")
+        if text.startswith("Слито"):
+            t["dirty"] = True
+        if m:
+            t["checks"] = {"status": m[1], "scope": m[2], "summary": "workspace_merge → " + m[0][:280]}
+            if m[1] == "PASSED" and m[2] == "full":
+                t["dirty"] = False
+        return
     paths = []
     if name == "apply_patch" and text.startswith("Патч применён"):
         for old, new in re.findall(r"(?m)^--- (\S+)[^\n]*\n\+\+\+ (\S+)", d.get("patch") or ""):

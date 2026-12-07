@@ -459,7 +459,7 @@ def build_tools(store: Store) -> list:
         line = t[:t.find(old)].count("\n") + 1
         from .code import note_change
         note_change(f)
-        return f"Изменено: {a['path']}, строка {line} ({n if a.get('replace_all') else 1} замен)" + await check_file(f, s.get("autoTest", True))
+        return f"Изменено: {a['path']}, строка {line} ({n if a.get('replace_all') else 1} замен)" + await check_file(f, s.get("autoTest", True) and not getattr(store, "jail", False))
 
     async def workspace_usage(a):
         rows = sorted(((_size(e) if e.is_dir() else e.stat().st_size, e.name) for e in store.workspace.iterdir()), reverse=True)
@@ -479,6 +479,8 @@ def build_tools(store: Store) -> list:
         return f"Удалено {total}:\n{lst}\nПроекты, git-репозитории, чаты и база знаний не тронуты."
 
     async def blueprint_apply(a):
+        if getattr(store, "jail", False):
+            return "Ошибка: blueprint_apply недоступен субагенту в worktree"
         bp = store.read_kb("blueprint.md") or ""
         blocks = re.findall(r"```(?:bash|sh)\n(.*?)```", bp, re.S)
         if not blocks:
@@ -581,7 +583,7 @@ def build_tools(store: Store) -> list:
             store.file_put(folder, rest, data.encode())
         from .code import note_change
         note_change(f)
-        return f"Записано: {a['path']} ({len(data)} символов)" + await check_file(f, s.get("autoTest", True))
+        return f"Записано: {a['path']} ({len(data)} символов)" + await check_file(f, s.get("autoTest", True) and not getattr(store, "jail", False))
 
     async def fs_mkdir(a):
         folder, base, rest = fpath(a["path"])
@@ -635,6 +637,10 @@ def build_tools(store: Store) -> list:
         vault = Vault(store.root)
         env = {**shell_env(store), **secret_env(vault, a.get("secrets"))}
         command = a["command"]
+        if getattr(store, "jail", False):  # a sub-agent in a worktree: only inside the VM, where nothing else is mounted
+            if not vm_ready(store):
+                return "Ошибка: команды субагента в worktree выполняются только в машине (VM), а её на этом сервере нет"
+            a = {**a, "vm": True}
         if a.get("vm", vm_ready(store)):
             from .vm import vm_command, vm_guard
             await vm_guard(store)
