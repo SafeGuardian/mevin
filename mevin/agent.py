@@ -863,6 +863,8 @@ class Runner:
                     return (f"Команда может удалить или перезапустить что-то на реальной машине, поэтому отправлена пользователю на подтверждение (id {it['id']} в «Нужно вам»). "
                             "Результат придёт сообщением в этот чат после его решения. Не повторяй команду и не обходи подтверждение.")
                 tools += remote_tools(self.remote, self.redact, lambda: pcs(self.store), confirm)
+            from .code import code_tools
+            tools += code_tools(self.store, self.remote if s.get("sshTool", True) else None)
             if s.get("subagents") and depth == 0:
                 tools.append(Delegate(self))
             if depth == 0:

@@ -1,0 +1,455 @@
+"""Code Engine, symbol part: an index of definitions, references and imports per project, kept in SQLite and updated
+only for files whose size or mtime changed. Python is parsed with ast; other languages with Tree-sitter when
+mevin[code] is installed, otherwise with regular expressions (definitions only, references by word)."""
+import ast
+import asyncio
+import os
+import re
+import sqlite3
+import threading
+from pathlib import Path
+
+SKIP_DIRS = {".git", ".venv", "venv", "node_modules", "__pycache__", ".mypy_cache", ".pytest_cache", "build", "dist", ".idea",
+             ".gradle", "target", ".next", ".tox", "vendor", ".mevin-trash"}
+MAX_FILE = 1_000_000
+LANGS = {".py": "python", ".js": "javascript", ".jsx": "javascript", ".mjs": "javascript", ".cjs": "javascript", ".ts": "typescript",
+         ".tsx": "tsx", ".go": "go", ".rs": "rust", ".java": "java", ".kt": "kotlin", ".kts": "kotlin", ".c": "c", ".h": "c",
+         ".cc": "cpp", ".cpp": "cpp", ".cxx": "cpp", ".hpp": "cpp", ".hh": "cpp", ".cs": "csharp", ".rb": "ruby", ".php": "php",
+         ".swift": "swift", ".scala": "scala", ".lua": "lua", ".sh": "bash"}
+DEF_NODES = {
+    "function_definition": "function", "function_declaration": "function", "function_item": "function", "method_declaration": "method",
+    "method_definition": "method", "method": "method", "singleton_method": "method", "constructor_declaration": "method",
+    "class_definition": "class", "class_declaration": "class", "class_specifier": "class", "class": "class", "module": "module",
+    "struct_item": "struct", "struct_specifier": "struct", "enum_item": "enum", "enum_declaration": "enum", "enum_specifier": "enum",
+    "trait_item": "trait", "impl_item": "impl", "interface_declaration": "interface", "type_spec": "type", "type_alias_declaration": "type",
+    "object_declaration": "object", "protocol_declaration": "interface", "namespace_definition": "namespace", "mod_item": "module",
+}
+IMPORT_NODES = {"import_statement", "import_from_statement", "import_declaration", "import_spec", "use_declaration", "preproc_include",
+                "import_header", "using_directive", "namespace_use_declaration"}
+IDENT_NODES = {"identifier", "field_identifier", "type_identifier", "property_identifier", "simple_identifier", "constant",
+               "shorthand_property_identifier", "namespace_identifier", "package_identifier"}
+RX_DEF = re.compile(r"^\s*(?:export\s+)?(?:default\s+)?(?:pub(?:\([^)]*\))?\s+)?(?:public\s+|private\s+|protected\s+|static\s+|final\s+|abstract\s+|async\s+|open\s+|override\s+|inline\s+)*"
+                    r"(def|class|function|fun|func|fn|interface|object|struct|enum|trait|type|impl)\s+(?:\([^)]*\)\s*)?([A-Za-z_]\w*)", re.M)
+RX_IMPORT = re.compile(r"^\s*(?:import\s+(?:[\w*{}\s,]+\s+from\s+)?['\"]([^'\"]+)['\"]|(?:const|let|var)\s+\w+\s*=\s*require\(['\"]([^'\"]+)['\"]\)|"
+                       r"import\s+([\w.]+)|from\s+([\w.]+)\s+import|use\s+([\w:]+)|#include\s+[<\"]([^>\"]+)[>\"])", re.M)
+WORD = re.compile(r"[A-Za-z_]\w*")
+_lock = threading.Lock()
+
+
+def lang_of(p: Path) -> str | None:
+    return LANGS.get(p.suffix.lower())
+
+
+_parsers: dict = {}
+
+
+def ts_parser(lang: str):
+    """Tree-sitter parser for a language, or None without mevin[code]."""
+    if lang not in _parsers:
+        try:
+            from tree_sitter_language_pack import get_parser
+            _parsers[lang] = get_parser(lang)
+        except Exception:
+            _parsers[lang] = None
+    return _parsers[lang]
+
+
+def tree_sitter_ready() -> bool:
+    return ts_parser("python") is not None
+
+
+def _py(src: str):
+    tree = ast.parse(src)
+    defs, refs, imps = [], [], []
+    lines = src.split("\n")
+
+    def walk(nodes, parent):
+        for n in nodes:
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                kind = "class" if isinstance(n, ast.ClassDef) else ("method" if parent and parent[1] == "class" else "function")
+                q = f"{parent[0]}.{n.name}" if parent else n.name
+                defs.append((n.name, q, kind, n.lineno, getattr(n, "end_lineno", n.lineno), lines[n.lineno - 1].strip()[:200]))
+                walk(n.body, (q, kind))
+            elif isinstance(n, (ast.If, ast.Try, ast.With, ast.AsyncWith)) and not parent:
+                walk([x for f in ("body", "orelse", "finalbody") for x in getattr(n, f, [])], parent)
+            elif isinstance(n, ast.Assign) and not parent:
+                for t in n.targets:
+                    if isinstance(t, ast.Name) and t.id.isupper():
+                        defs.append((t.id, t.id, "constant", n.lineno, n.lineno, lines[n.lineno - 1].strip()[:200]))
+    walk(tree.body, None)
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Name):
+            refs.append((n.id, n.lineno))
+        elif isinstance(n, ast.Attribute):
+            refs.append((n.attr, getattr(n, "end_lineno", n.lineno)))
+        elif isinstance(n, ast.Import):
+            imps += [(a.name, n.lineno) for a in n.names]
+        elif isinstance(n, ast.ImportFrom):
+            mod = "." * n.level + (n.module or "")
+            imps.append((mod, n.lineno))
+            refs += [(a.name, n.lineno) for a in n.names]
+    return defs, refs, imps
+
+
+def _name(node):
+    n = node.child_by_field_name("name")
+    if n is None:
+        d = node.child_by_field_name("declarator")
+        while d is not None and d.type not in IDENT_NODES and d.type not in ("qualified_identifier", "destructor_name", "operator_name"):
+            d = d.child_by_field_name("declarator") or next((c for c in d.named_children if c.type in IDENT_NODES), None)
+        n = d
+    if n is None and node.type in ("impl_item",):
+        n = node.child_by_field_name("type")
+    if n is None:
+        n = next((c for c in node.named_children if c.type in IDENT_NODES), None)
+    return n
+
+
+def _ts(src: str, lang: str):
+    p = ts_parser(lang)
+    b = src.encode()
+    tree = p.parse(b)
+    defs, refs, imps, def_ids = [], [], [], set()
+    lines = src.split("\n")
+    stack = [(tree.root_node, None)]
+    while stack:
+        node, parent = stack.pop()
+        t = node.type
+        if t in DEF_NODES:
+            nm = _name(node)
+            if nm is not None:
+                name = b[nm.start_byte:nm.end_byte].decode(errors="replace").split("::")[-1]
+                kind = DEF_NODES[t]
+                if kind == "function" and parent and parent[1] in ("class", "struct", "impl", "trait", "interface", "object"):
+                    kind = "method"
+                q = f"{parent[0]}.{name}" if parent else name
+                ln = node.start_point[0] + 1
+                defs.append((name, q, kind, ln, node.end_point[0] + 1, lines[ln - 1].strip()[:200]))
+                def_ids.add((nm.start_byte, nm.end_byte))
+                parent = (q, kind)
+        elif t in ("lexical_declaration", "variable_declaration") and node.parent is not None and node.parent.type in ("program", "export_statement"):
+            for d in node.named_children:
+                v, nm = d.child_by_field_name("value"), d.child_by_field_name("name")
+                if v is not None and nm is not None and v.type in ("arrow_function", "function", "function_expression", "class"):
+                    name, ln = b[nm.start_byte:nm.end_byte].decode(errors="replace"), node.start_point[0] + 1
+                    defs.append((name, name, "function", ln, node.end_point[0] + 1, lines[ln - 1].strip()[:200]))
+                    def_ids.add((nm.start_byte, nm.end_byte))
+        elif t in IMPORT_NODES:
+            s = next((c for c in _walk(node) if c.type in ("string", "string_literal", "interpreted_string_literal", "system_lib_string",
+                                                             "string_content", "dotted_name", "scoped_identifier", "identifier")), None)
+            if s is not None:
+                imps.append((b[s.start_byte:s.end_byte].decode(errors="replace").strip("'\"<>"), node.start_point[0] + 1))
+            if t == "import_spec" or t == "import_declaration" and lang == "go":
+                pass
+        if t in IDENT_NODES and (node.start_byte, node.end_byte) not in def_ids:
+            refs.append((b[node.start_byte:node.end_byte].decode(errors="replace"), node.start_point[0] + 1))
+        stack += [(c, parent) for c in reversed(node.children)]
+    return defs, refs, imps
+
+
+def _walk(node):
+    st = [node]
+    while st:
+        n = st.pop(0)
+        yield n
+        st += n.children
+
+
+def _rx(src: str):
+    defs, refs = [], []
+    lines = src.split("\n")
+    for m in RX_DEF.finditer(src):
+        ln = src.count("\n", 0, m.start()) + 1
+        kind = {"def": "function", "fun": "function", "func": "function", "fn": "function"}.get(m.group(1), m.group(1))
+        defs.append((m.group(2), m.group(2), kind, ln, ln, lines[ln - 1].strip()[:200]))
+    for i, line in enumerate(lines, 1):
+        refs += [(w, i) for w in set(WORD.findall(line))]
+    imps = [(next(g for g in m.groups() if g), src.count("\n", 0, m.start()) + 1) for m in RX_IMPORT.finditer(src)]
+    return defs, refs, imps
+
+
+def parse(src: str, lang: str):
+    """(defs, refs, imports): defs are (name, qualified name, kind, line, end line, first line)."""
+    if lang == "python":
+        try:
+            return _py(src)
+        except SyntaxError:
+            pass
+    if ts_parser(lang) is not None:
+        try:
+            return _ts(src, lang)
+        except Exception:
+            pass
+    return _rx(src)
+
+
+class Index:
+    """One SQLite file per Mevin data folder; rows are keyed by the project root."""
+
+    def __init__(self, db_path: Path):
+        self.db = sqlite3.connect(str(db_path), check_same_thread=False, isolation_level=None)
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.executescript("""
+            CREATE TABLE IF NOT EXISTS cfiles(root TEXT, path TEXT, mtime INTEGER, size INTEGER, lang TEXT, PRIMARY KEY(root, path));
+            CREATE TABLE IF NOT EXISTS csyms(root TEXT, path TEXT, name TEXT, qname TEXT, kind TEXT, line INTEGER, end_line INTEGER, sig TEXT);
+            CREATE INDEX IF NOT EXISTS csyms_name ON csyms(root, name);
+            CREATE TABLE IF NOT EXISTS crefs(root TEXT, path TEXT, name TEXT, line INTEGER);
+            CREATE INDEX IF NOT EXISTS crefs_name ON crefs(root, name);
+            CREATE TABLE IF NOT EXISTS cimps(root TEXT, path TEXT, module TEXT, line INTEGER);
+        """)
+
+    def update(self, root: Path) -> dict:
+        """Reindex changed files; returns {"files", "changed", "removed"}."""
+        root = root.resolve()
+        r = str(root)
+        with _lock:
+            known = {p: (m, s) for p, m, s in self.db.execute("SELECT path, mtime, size FROM cfiles WHERE root=?", (r,))}
+            seen, changed = set(), 0
+            for d, dirs, files in os.walk(root):
+                dirs[:] = sorted(x for x in dirs if x not in SKIP_DIRS and not x.startswith(".") and not os.path.islink(os.path.join(d, x)))
+                for n in sorted(files):
+                    f = Path(d) / n
+                    lang = lang_of(f)
+                    if not lang:
+                        continue
+                    try:
+                        st = f.stat()
+                    except OSError:
+                        continue
+                    if st.st_size > MAX_FILE:
+                        continue
+                    rel = f.relative_to(root).as_posix()
+                    seen.add(rel)
+                    if known.get(rel) == (st.st_mtime_ns, st.st_size):
+                        continue
+                    src = f.read_text("utf-8", errors="replace")
+                    defs, refs, imps = parse(src, lang)
+                    self._drop(r, rel)
+                    self.db.execute("INSERT OR REPLACE INTO cfiles VALUES(?,?,?,?,?)", (r, rel, st.st_mtime_ns, st.st_size, lang))
+                    self.db.executemany("INSERT INTO csyms VALUES(?,?,?,?,?,?,?,?)", [(r, rel, *x) for x in defs])
+                    self.db.executemany("INSERT INTO crefs VALUES(?,?,?,?)", [(r, rel, n_, ln) for n_, ln in set(refs)])
+                    self.db.executemany("INSERT INTO cimps VALUES(?,?,?,?)", [(r, rel, m, ln) for m, ln in dict.fromkeys(imps)])
+                    changed += 1
+            gone = set(known) - seen
+            for rel in gone:
+                self._drop(r, rel)
+                self.db.execute("DELETE FROM cfiles WHERE root=? AND path=?", (r, rel))
+        return {"files": len(seen), "changed": changed, "removed": len(gone)}
+
+    def _drop(self, r, rel):
+        for t in ("csyms", "crefs", "cimps"):
+            self.db.execute(f"DELETE FROM {t} WHERE root=? AND path=?", (r, rel))
+
+    def symbols(self, root: Path, path: str = "", query: str = "", limit: int = 300) -> list:
+        sql, args = "SELECT path, name, qname, kind, line, end_line, sig FROM csyms WHERE root=?", [str(root.resolve())]
+        if path:
+            sql += " AND (path=? OR path LIKE ?)"
+            args += [path, path.rstrip("/") + "/%"]
+        if query:
+            sql += " AND (name LIKE ? OR qname LIKE ?)"
+            args += [f"%{query}%"] * 2
+        return self.db.execute(sql + " ORDER BY path, line LIMIT ?", (*args, limit)).fetchall()
+
+    def defs(self, root: Path, name: str) -> list:
+        short = name.split(".")[-1].split("::")[-1]
+        rows = self.db.execute("SELECT path, name, qname, kind, line, end_line, sig FROM csyms WHERE root=? AND name=? ORDER BY path, line",
+                               (str(root.resolve()), short)).fetchall()
+        if "." in name or "::" in name:
+            exact = [x for x in rows if x[2].endswith(name.replace("::", "."))]
+            rows = exact or rows
+        return rows
+
+    def refs(self, root: Path, name: str, limit: int = 200) -> list:
+        short = name.split(".")[-1].split("::")[-1]
+        r = str(root.resolve())
+        defs = {(p, ln) for p, ln in self.db.execute("SELECT path, line FROM csyms WHERE root=? AND name=?", (r, short))}
+        rows = self.db.execute("SELECT path, line FROM crefs WHERE root=? AND name=? ORDER BY path, line", (r, short)).fetchall()
+        return [x for x in rows if x not in defs][:limit]
+
+    def imports(self, root: Path) -> dict:
+        out: dict = {}
+        for p, m in self.db.execute("SELECT path, module FROM cimps WHERE root=?", (str(root.resolve()),)):
+            out.setdefault(p, []).append(m)
+        return out
+
+    def files(self, root: Path) -> set:
+        return {p for (p,) in self.db.execute("SELECT path FROM cfiles WHERE root=?", (str(root.resolve()),))}
+
+
+def resolve_import(module: str, frm: str, files: set) -> str | None:
+    """Project file an import points to, or None for a library."""
+    base = Path(frm).parent
+    cands = []
+    if module.startswith("."):
+        if "/" in module:  # JS/TS relative path
+            p = os.path.normpath((base / module).as_posix())
+            cands = [p, *(p + e for e in (".ts", ".tsx", ".js", ".jsx", ".mjs", "/index.ts", "/index.tsx", "/index.js"))]
+        else:  # Python relative import
+            lvl = len(module) - len(module.lstrip("."))
+            b = base
+            for _ in range(lvl - 1):
+                b = b.parent
+            rest = module.lstrip(".").replace(".", "/")
+            p = (b / rest).as_posix() if rest else b.as_posix()
+            cands = [p + ".py", p + "/__init__.py"]
+    else:
+        mod = module.replace("::", "/").replace(".", "/")
+        if mod.startswith("crate/"):
+            mod = mod[6:]
+        for pre in ("", "src/", "lib/", "app/"):
+            p = pre + mod
+            cands += [p + ".py", p + "/__init__.py", p + ".go", p + ".rs", p + "/mod.rs", p + ".ts", p + ".js", p + ".java", p + ".kt", p, p + ".h"]
+        # Go: an import path ends with the package folder
+        tail = module.rsplit("/", 1)[-1]
+        cands += sorted(f for f in files if f.endswith(".go") and Path(f).parent.name == tail and module.endswith(Path(f).parent.as_posix()))[:1]
+        # C includes relative to the including file
+        cands.append(os.path.normpath((base / module).as_posix()))
+    return next((c for c in cands if c in files), None)
+
+
+def snippet(root: Path, path: str, start: int, end: int, cap: int = 60) -> str:
+    try:
+        lines = (root / path).read_text("utf-8", errors="replace").split("\n")
+    except OSError:
+        return ""
+    stop = min(end, start + cap - 1, len(lines))
+    body = "\n".join(f"{i:5}| {lines[i - 1]}" for i in range(start, stop + 1))
+    return body + (f"\n    …ещё {end - stop} строк, читай fs_read" if end > stop else "")
+
+
+# ---- tools ----
+import time  # noqa: E402
+
+from .store import safe_rel  # noqa: E402
+from .tools import P, make_tool  # noqa: E402
+
+_indexes: dict = {}
+_synced: dict = {}
+
+
+def index_of(store) -> Index:
+    k = str(store.root)
+    if k not in _indexes:
+        _indexes[k] = Index(store.root / "code-index.db")
+    return _indexes[k]
+
+
+def machine_folder(store, machine: str):
+    """Workspace subfolder synced with that PC: "" for the whole workspace, None when the PC syncs nothing."""
+    from .remote import pcs
+    ms = pcs(store)
+    if machine not in ms:
+        raise ValueError(f"Компьютер «{machine}» не подключён. Подключённые: {', '.join(ms) or 'нет'}")
+    return ms[machine].get("folder")
+
+
+async def project_dir(store, path: str, machine: str = "", remote=None) -> Path:
+    """Project folder on this server. With machine= the path is inside that PC's workspace, which is synced here,
+    so the index and the edits work on the same files the PC builds."""
+    rel = safe_rel(path or "")
+    if machine:
+        folder = machine_folder(store, machine)
+        if folder is None:
+            raise ValueError(f"На «{machine}» не включена синхронизация workspace (mevin_pc.py --workspace). Без неё работай через pc_exec.")
+        if remote is not None and machine in remote.online() and time.time() - _synced.get(machine, 0) > 20:
+            try:
+                await remote.run(machine, "", "", 600, kind="sync")
+                _synced[machine] = time.time()
+            except Exception:
+                pass
+        rel = rel[len("workspace/"):] if rel.startswith("workspace/") else rel
+        base = store.workspace / folder if folder else store.workspace
+        d = base / rel
+    else:
+        head, _, rest = rel.partition("/")
+        if head == "workspace" or not head:
+            d = store.workspace / rest
+        elif head in store.folders():
+            d = store.folder_dir(head) / rest
+        else:
+            d = store.workspace / rel
+    d = d.resolve()
+    if d.is_file():
+        d = d.parent
+    if not d.is_dir():
+        raise ValueError(f"Нет папки {path}" + (f" в workspace компьютера «{machine}»" if machine else ""))
+    return d
+
+
+def code_tools(store, remote=None) -> list:
+    ix = index_of(store)
+
+    async def prep(a):
+        root = await project_dir(store, a.get("path") or "", a.get("machine") or "", remote)
+        st = await asyncio.to_thread(ix.update, root)
+        return root, st
+
+    def where(a):
+        return f" (ПК {a['machine']})" if a.get("machine") else ""
+
+    async def code_symbols(a):
+        root, st = await prep(a)
+        rows = ix.symbols(root, safe_rel(a.get("file") or ""), a.get("query") or "")
+        if not rows:
+            return f"Символов не найдено{where(a)}. В индексе {st['files']} файлов кода."
+        out, cur = [], None
+        for p, name, q, kind, ln, end, sig in rows:
+            if p != cur:
+                out.append(p)
+                cur = p
+            out.append(f"  {ln}-{end} {kind} {q}" + (f"  {sig}" if kind in ("function", "method") else ""))
+        return "\n".join(out)[:20000]
+
+    async def code_def(a):
+        root, _ = await prep(a)
+        rows = ix.defs(root, a["name"])
+        if not rows:
+            return f"Определение «{a['name']}» не найдено{where(a)}. Проверь имя через code_symbols query=… или grep."
+        out = [f"{p}:{ln} {kind} {q}\n{snippet(root, p, ln, end, int(a.get('max_lines') or 60))}" for p, _, q, kind, ln, end, _ in rows[:5]]
+        more = f"\n…ещё {len(rows) - 5} определений с этим именем" if len(rows) > 5 else ""
+        return "\n\n".join(out) + more
+
+    async def code_refs(a):
+        root, _ = await prep(a)
+        rows = ix.refs(root, a["name"])
+        if not rows:
+            return f"Использований «{a['name']}» не найдено{where(a)}."
+        cache, out = {}, []
+        for p, ln in rows:
+            if p not in cache:
+                try:
+                    cache[p] = (root / p).read_text("utf-8", errors="replace").split("\n")
+                except OSError:
+                    cache[p] = []
+            text = cache[p][ln - 1].strip()[:160] if ln <= len(cache[p]) else ""
+            out.append(f"{p}:{ln}: {text}")
+        return f"{len(rows)} мест:\n" + "\n".join(out)
+
+    async def code_deps(a):
+        root, _ = await prep(a)
+        files, imps = ix.files(root), ix.imports(root)
+        graph = {p: sorted({x for x in (resolve_import(m, p, files) for m in ms) if x and x != p}) for p, ms in imps.items()}
+        f = safe_rel(a.get("file") or "")
+        if f:
+            if f not in files:
+                return f"Файла {f} нет в индексе (пути — относительно папки проекта)"
+            libs = sorted({m for m in imps.get(f, []) if not resolve_import(m, f, files)})
+            users = sorted(p for p, ds in graph.items() if f in ds)
+            return (f"{f}\nИмпортирует из проекта: {', '.join(graph.get(f, [])) or 'ничего'}\nБиблиотеки: {', '.join(libs) or 'нет'}\n"
+                    f"Его импортируют: {', '.join(users) or 'никто'}")
+        lines = [f"{p} → {', '.join(ds)}" for p, ds in sorted(graph.items()) if ds]
+        return ("Связи между файлами проекта (файл → что импортирует):\n" + "\n".join(lines))[:20000] if lines else "Внутренних импортов не найдено"
+
+    mp = {"machine": P("string", "Компьютер пользователя из pc_list, если проект у него (путь — внутри его workspace)")}
+    base = {"path": P("string", "Папка проекта, например workspace/proj"), **mp}
+    return [
+        make_tool("code_symbols", "Индекс кода проекта: классы, функции, методы с номерами строк (Python, JS/TS, Go, Rust, Java, Kotlin, C/C++ и др.). "
+                  "Фильтры: file — один файл или папка, query — часть имени. Индекс обновляется сам по изменённым файлам.",
+                  {**base, "file": P("string", "Файл или папка внутри проекта"), "query": P("string", "Часть имени символа")}, ["path"], code_symbols),
+        make_tool("code_def", "Где определён класс/функция/метод и его код (до 60 строк). Имя можно с классом: Engine.run. Читает только нужный кусок вместо всего файла.",
+                  {**base, "name": P("string", "Имя символа"), "max_lines": P("integer", "Сколько строк кода показать")}, ["path", "name"], code_def),
+        make_tool("code_refs", "Где используется символ: файл:строка: текст, без мест определения. Перед переименованием или изменением сигнатуры.",
+                  {**base, "name": P("string", "Имя символа")}, ["path", "name"], code_refs),
+        make_tool("code_deps", "Граф импортов проекта: что импортирует файл, кто импортирует его, какие библиотеки. Без file — все связи между файлами.",
+                  {**base, "file": P("string", "Файл внутри проекта")}, ["path"], code_deps),
+    ]

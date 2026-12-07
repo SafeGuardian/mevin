@@ -713,3 +713,43 @@ def test_task_state_rerun_failure_and_json_retry():
     assert not t["facts"] and len(t["failed"]) == 1
     t = smart.task_state(t, "shell_exec", '{ "cmd" : "make" }', "DONE", "exit 0\nok")
     assert not t["failed"] and len(t["facts"]) == 1
+
+
+def test_code_engine_index_and_tools(tmp_path):
+    import asyncio
+    from mevin import code
+    from mevin.store import Store
+    store = Store(tmp_path / "data")
+    proj = store.workspace / "proj" / "pkg"
+    proj.mkdir(parents=True)
+    (proj / "__init__.py").write_text("")
+    (proj / "util.py").write_text("def helper(x):\n    return x * 2\n")
+    (proj / "core.py").write_text("from .util import helper\n\nclass Engine:\n    def run(self, x):\n        return helper(x)\n")
+    tools = {t.name: t for t in code.code_tools(store)}
+    run = lambda n, **a: asyncio.run(tools[n].run(a))
+    assert "Engine.run" in run("code_symbols", path="workspace/proj")
+    d = run("code_def", path="workspace/proj", name="Engine.run")
+    assert "pkg/core.py:4" in d and "return helper(x)" in d
+    r = run("code_refs", path="proj", name="helper")
+    assert "pkg/core.py:1" in r and "pkg/core.py:5" in r and "util.py:1" not in r
+    assert "pkg/util.py" in run("code_deps", path="proj", file="pkg/core.py")
+    (proj / "util.py").write_text("def helper2(x):\n    return x\n")
+    assert "не найдено" in run("code_def", path="proj", name="helper")
+    (proj / "core.py").unlink()
+    assert "Engine" not in run("code_symbols", path="proj")
+
+
+def test_code_engine_machine_folder(tmp_path):
+    import asyncio
+    import pytest
+    from mevin import code, remote
+    from mevin.store import Store
+    store = Store(tmp_path / "data")
+    remote.init_db(store)
+    store.db.execute("INSERT INTO pcs(id, name, token_hash, folder) VALUES('1', 'ai-agent-server', 'h', 'pc')")
+    (store.workspace / "pc" / "app").mkdir(parents=True)
+    (store.workspace / "pc" / "app" / "m.go").write_text("package main\nfunc Add(a, b int) int { return a + b }\n")
+    t = {x.name: x for x in code.code_tools(store)}
+    assert "m.go" in asyncio.run(t["code_symbols"].run({"path": "app", "machine": "ai-agent-server"}))
+    with pytest.raises(ValueError):
+        asyncio.run(t["code_symbols"].run({"path": "app", "machine": "other"}))

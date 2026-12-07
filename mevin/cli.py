@@ -146,7 +146,8 @@ def cmd_doctor(a) -> int:
     print(f"Mevin {__version__}, Python {sys.version.split()[0]}, настройки: {ENV_FILE if ENV_FILE.is_file() else 'нет (mevin setup)'}")
     for extra, mod in EXTRAS.items():
         ok = importlib.util.find_spec(mod) is not None
-        print(f"  {'+' if ok else '-'} {extra:8} {'есть' if ok else f'нет  (pip install \"mevin[{extra}]\")'}")
+        hint = f'нет  (pip install "mevin[{extra}]")'
+        print(f"  {'+' if ok else '-'} {extra:8} {'есть' if ok else hint}")
     for tool in ("git", "gigacode", "unshare"):
         print(f"  {'+' if shutil.which(tool) else '-'} {tool}")
     return 0

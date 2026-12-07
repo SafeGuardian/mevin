@@ -19,6 +19,8 @@ HINTS = {  # Russian task words → tool name fragments they usually need
     "напомин": "task", "расписан": "task", "кажд": "task", "плейбук": "playbook", "сценари": "playbook", "памят": "memory",
     "переимен": "fs_rename", "перемест": "fs_rename", "удали": "fs_delete", "папк": "fs_mkdir", "найди": "fs_search", "интернет": "web_fetch",
     "ссылк": "web_fetch", "url": "web_fetch", "http": "web_fetch", "прошл": "chat_", "вспомни": "chat_", "навык": "skill",
+    "функци": "code_", "класс": "code_", "метод": "code_", "определ": "code_", "использ": "code_", "импорт": "code_", "рефактор": "code_",
+    "код": "code_", "проект": "code_",
 }
 
 PC_WORDS = re.compile(r"(?<![\wа-яё])(пк|pc|компьютер\w*|ноутбук\w*|ноут\w*|десктоп\w*|ai-agent-server)(?![\wа-яё])", re.I)
