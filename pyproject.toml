@@ -16,7 +16,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-mcp = ["mcp>=1.9"]
+mcp = ["mcp>=1.9,<2"]
 cron = ["croniter>=2"]
 vault = ["cryptography>=42"]
 ssh = ["asyncssh>=2.14", "cryptography>=42"]

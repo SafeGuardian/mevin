@@ -74,7 +74,7 @@ def cmd_serve(a) -> int:
     _ensure_config()
     if a.data:
         os.environ["MEVIN_DATA"] = a.data
-    os.environ.setdefault("MEVIN_DATA", str(Path.home() / ".local" / "share" / "mevin"))
+    os.environ.setdefault("MEVIN_DATA", os.environ.get("MIRAGE_DATA") or str(Path.home() / ".local" / "share" / "mevin"))
     Path(os.environ["MEVIN_DATA"]).mkdir(parents=True, exist_ok=True)
     os.environ["MEVIN_UPSTREAM"] = f"http://127.0.0.1:{a.api_port}"
     import asyncio
