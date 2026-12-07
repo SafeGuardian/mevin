@@ -1113,3 +1113,36 @@ def test_run_checks_nested_suites_sync_and_worktree(tmp_path, monkeypatch):
     wt.mkdir()
     (wt / ".git").write_text(f"gitdir: {main_git / 'worktrees' / 'w'}\n")
     assert code.git_rev(wt) == "c0ffee"
+
+
+def test_checks_order_nested_keys_and_nested_edits(tmp_path):
+    from mevin import checks, code
+    from mevin.store import Store
+    r = tmp_path / "r"
+    (r / "go").mkdir(parents=True)
+    (r / "pyproject.toml").write_text("[tool.pytest.ini_options]\n")
+    (r / "go.mod").write_text("module x\n")
+    (r / "go" / "go.mod").write_text("module y\n")
+    st = checks.detect(r)["steps"]
+    assert st["test:go"] == "go test ./..." and checks.detect(r)["cwd"]["test:go/"] == "go"  # the root Go suite is not replaced
+    w = tmp_path / "w"
+    (w / "a").mkdir(parents=True)
+    (w / "go.work").write_text("go 1.22\nuse ./a\n")
+    (w / "a" / "go.mod").write_text("module a\n")
+    assert checks.detect(w)["steps"].get("test:a") == "go test ./..."
+    store = Store(tmp_path / "data")
+    p = store.workspace / "proj"
+    (p / "tests").mkdir(parents=True)
+    (p / "Makefile").write_text("all:\n\ttouch built\n")
+    (p / "pyproject.toml").write_text("[tool.pytest.ini_options]\n")
+    (p / "tests" / "test_b.py").write_text("import os\ndef test_built():\n    assert os.path.exists('built')\n")
+    t = {x.name: x for x in code.code_tools(store)}
+    out = asyncio.run(t["run_checks"].run({"path": "proj", "steps": ["build", "test"]}))
+    assert out.startswith("run_checks: PASSED") and out.index("build") < out.index("test"), out
+    m = store.workspace / "mono"
+    (m / "svc" / "tests").mkdir(parents=True)
+    (m / "svc" / "pyproject.toml").write_text("[project]\nname='b'\n")
+    (m / "svc" / "tests" / "test_b.py").write_text("def test_b():\n    assert False\n")
+    code.note_change(m / "svc" / "tests" / "test_b.py")  # an edit filed under the nested project
+    first = asyncio.run(t["run_checks"].run({"path": "mono", "steps": ["test"]}))
+    assert first.startswith("run_checks: FAILED") and "первый прогон" not in first, first

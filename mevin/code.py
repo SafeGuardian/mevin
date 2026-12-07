@@ -346,6 +346,23 @@ _changed: dict = {}  # project root -> files changed since the last full green r
 BASELINE_TTL = 7 * 86400
 
 
+def changed_in(root: Path) -> set:
+    """Files changed under root since the last full green run_checks, including edits filed under a nested project."""
+    r, out = Path(root).resolve(), set()
+    for k, fs in _changed.items():
+        d = Path(k)
+        if d == r or d.is_relative_to(r):
+            pre = d.relative_to(r).as_posix()
+            out |= {f"{pre}/{f}" if pre != "." else f for f in fs}
+    return out
+
+
+def forget_changes(root: Path):
+    r = Path(root).resolve()
+    for k in [k for k in _changed if Path(k) == r or Path(k).is_relative_to(r)]:
+        _changed.pop(k)
+
+
 def git_rev(root: Path) -> str:
     """The commit the project is at, read from .git without running git; "" outside a repository."""
     for d in (root, *root.parents):
@@ -600,7 +617,7 @@ def code_tools(store, remote=None, shell: bool = True) -> list:
     async def code_diagnostics(a):
         from . import lsp
         root, _ = await prep(a)
-        files = [safe_rel(x) for x in (a.get("files") or [])] or sorted(_changed.get(str(root), set()))
+        files = [safe_rel(x) for x in (a.get("files") or [])] or sorted(changed_in(root))
         if not files:
             return "Укажи files=[…]: какие файлы проверить сервером языка (изменённых с последнего полного run_checks нет)."
         res = await lsp.file_diagnostics(root, files[:20], 30)
@@ -741,13 +758,14 @@ def code_tools(store, remote=None, shell: bool = True) -> list:
             return f"run_checks: UNVERIFIED — {note.lstrip('⚠ ')} Проверка на ПК шла бы по старой копии, поэтому не запускалась."
         info = checks.detect(root)
         want = [x for x in (a.get("steps") or ["build", "lint", "test"]) if x in ("build", "lint", "test")]
-        steps = {k: v for k, v in info["steps"].items() if k.split(":")[0] in want}
+        order = {"build": 0, "lint": 1, "test": 2}  # tests must see the binary this run builds
+        steps = dict(sorted(((k, v) for k, v in info["steps"].items() if k.split(":")[0] in want), key=lambda kv: order[kv[0].split(":")[0]]))
         dirs = dict(info.get("cwd") or {})
         scope = "full"
         if a.get("command"):
             steps, dirs, scope = {"custom": a["command"]}, {}, "custom"  # may run one test: says nothing about the rest
         if a.get("scope") == "related":
-            changed = list(a.get("files") or _changed.get(str(root), []))
+            changed = list(a.get("files") or changed_in(root))
             for k in [k for k in steps if k.split(":")[0] == "test"]:
                 sub = dirs.get(k, "")
                 mine = [c[len(sub) + 1:] for c in changed if c.startswith(sub + "/")] if sub else changed
@@ -768,10 +786,11 @@ def code_tools(store, remote=None, shell: bool = True) -> list:
         if not steps:
             return ("run_checks: UNVERIFIED — не нашёл, как собирать и тестировать проект (нет pyproject/go.mod/package.json/Cargo.toml/pom.xml/CMakeLists/Makefile). "
                     "Передай command=… с командой проверки.")
-        results, timeout, broken = [], max(10, min(int(a.get("timeout") or 600), 1800)), set()
+        results, timeout, broken, skipped = [], max(10, min(int(a.get("timeout") or 600), 1800)), set(), set()
         for key, cmd in steps.items():
             kind, sub = ("test" if key == "custom" else key.split(":")[0]), dirs.get(key, "")
             if sub in broken:
+                skipped.add(sub)
                 continue  # tests of a project that does not build only repeat its errors
             t0 = checks.now()
             code, out = await run_step(root / sub, m, cmd, timeout)
@@ -781,18 +800,24 @@ def code_tools(store, remote=None, shell: bool = True) -> list:
             if kind == "build" and r["status"] != "PASSED":
                 broken.add(sub)
         known = baselines.get(root)
+        edited = bool(changed_in(root))
+        nested = [d for d in set(dirs.values()) if d]
+
+        def unrun(t):  # a known failure of a suite this run skipped keeps its place on the baseline
+            d = next((d for d in nested if t.startswith(d + "/")), "")
+            return d in skipped
         tests = [r for r in results if r["kind"] == "test"]
         failed_all = {(dirs.get(r["step"], ""), t) for r in tests for t in r.get("failed_tests") or []}
         failed_all = {f"{d}/{t}" if d else t for d, t in failed_all}
         red = [r for r in tests if r["status"] == "FAILED" and r.get("failed_tests")]
-        if red and known is None and not _changed.get(str(root)):
+        if red and known is None and not edited:
             known = failed_all
             baselines.put(root, known)  # no edits yet: these failures are the project's own
             for r in red:
                 r["baseline"] = "первый прогон до правок: эти падения были до тебя, их исправление не обязательно"
         elif red and known is not None:
             if scope == "full":
-                baselines.put(root, known & failed_all)  # fixed ones are no longer exempt
+                baselines.put(root, (known & failed_all) | {t for t in known if unrun(t)})  # fixed ones are no longer exempt
             for r in red:
                 d = dirs.get(r["step"], "")
                 mine = {f"{d}/{t}" if d else t for t in r["failed_tests"]}
@@ -801,12 +826,12 @@ def code_tools(store, remote=None, shell: bool = True) -> list:
                 if not r["new_failures"] and r["failed"] <= len(mine & known):
                     r["status"] = "PASSED"
                     r["note"] = "упали только тесты, которые падали до правок"
-        if scope == "full" and tests and (known is not None or not _changed.get(str(root))) and all(
+        if scope == "full" and tests and not skipped and (known is not None or not edited) and all(
                 r["status"] == "PASSED" and not r.get("failed") for r in tests):
             baselines.put(root, set())
         status = checks.overall(results)
         if status == "PASSED" and scope == "full" and set(want) >= {"build", "lint", "test"}:
-            _changed.pop(str(root), None)
+            forget_changes(root)
         parts = []
         for r in results:
             x = r["status"]
