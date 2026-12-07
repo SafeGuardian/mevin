@@ -22,6 +22,7 @@ HINTS = {  # Russian task words → tool name fragments they usually need
     "ссылк": "web_fetch", "url": "web_fetch", "http": "web_fetch", "прошл": "chat_", "вспомни": "chat_", "навык": "skill",
     "функци": "code_", "класс": "code_", "метод": "code_", "определ": "code_", "использ": "code_", "импорт": "code_", "рефактор": "code_",
     "код": "code_", "тип": "code_diagnostics", "lsp": "code_", "проект": "code_", "патч": "apply_patch", "diff": "apply_patch", "дифф": "apply_patch",
+    "ветк": "workspace_", "слей": "workspace_", "слия": "workspace_", "worktree": "workspace_", "мерж": "workspace_", "merge": "workspace_",
 }
 
 PC_WORDS = re.compile(r"(?<![\wа-яё])(пк|pc|компьютер\w*|ноутбук\w*|ноут\w*|десктоп\w*|ai-agent-server)(?![\wа-яё])", re.I)

@@ -39,6 +39,15 @@ All of these work on a project on this server and on a PC (`machine=`, through t
 | `project_info` | Languages and the build, lint and test commands of the project |
 | `run_checks` | Build, lint and tests with a structured result: exit code, passed and failed tests, `file:line` errors |
 
+| `workspace_list` | Sub-agent branches (`mevin/…`) of a repo and what is in them |
+| `workspace_merge` | Merges sub-agent branches one by one (`--no-ff`) and runs the full checks on the result; a conflict aborts that merge |
+| `workspace_drop` | Removes a sub-agent's worktree and branch |
+
+`delegate_task repo=workspace/app` gives the sub-agent its own git worktree under `workspace/.mevin-wt/` on a new
+branch `mevin/…`, so sub-agents that run in parallel never edit the same files. When it finishes, its changes are
+committed on that branch and the main agent merges them with `workspace_merge`. Git runs inside the server's machine
+(VM) when there is one, with hooks off. Worktrees stay on the server and are not synced to the PC.
+
 `run_checks scope=related` runs only the tests linked to the changed files. Before the final answer the agent runs the
 full check. Tests that failed before the agent's first edit are remembered and do not count against it. When the
 agent changes an existing test, the reviewer of its answer is told.

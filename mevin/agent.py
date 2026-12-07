@@ -804,10 +804,21 @@ class Runner:
         self.update(chat_id, lambda c: (c["messages"].insert(cut, sm), c.update(usedTools=sorted(gone | set(c.get("usedTools") or [])))))
         return True
 
-    async def subagent(self, task: str, title: str, parent: str | None = None, call_id: str | None = None, agent_name: str | None = None) -> str:
-        """Runs a subtask in its own chat (shown inside the parent chat) and returns its final reply."""
+    async def subagent(self, task: str, title: str, parent: str | None = None, call_id: str | None = None, agent_name: str | None = None,
+                       repo: str = "") -> str:
+        """Runs a subtask in its own chat (shown inside the parent chat) and returns its final reply.
+        repo: the sub-agent works in its own git worktree of that repo, on branch mevin/…, and its changes are committed there."""
         if not task.strip():
             raise ValueError("Не указан параметр 'task'")
+        if repo.strip():
+            from . import workspace
+            w = await workspace.create(self.store, repo.strip(), title or task.strip().splitlines()[0][:40])
+            wrel = workspace.rel_of(self.store, w["path"])
+            task = (f"[Рабочая папка: {wrel} — отдельный git worktree репозитория {workspace.rel_of(self.store, w['root'])} на ветке {w['branch']}. "
+                    f"Читай и меняй файлы только в ней (пути {wrel}/…, cwd команд — она же), сам репозиторий не трогай. "
+                    "Коммитить не нужно: изменения закоммитятся автоматически.]\n\n" + task)
+            res = await self.subagent(task, title, parent, call_id, agent_name)
+            return f"{res}\n\n{await workspace.finish(self.store, w, title or task.splitlines()[0][:40])}"
         s = self.store.settings()
         prof = find_agent(s, agent_name) if agent_name else None
         if agent_name and not prof:
@@ -893,7 +904,11 @@ class Runner:
                             "Результат придёт сообщением в этот чат после его решения. Не повторяй команду и не обходи подтверждение.")
                 tools += remote_tools(self.remote, self.redact, lambda: pcs(self.store), confirm)
             from .code import code_tools
-            tools += code_tools(self.store, self.remote if s.get("sshTool", True) else None, shell=s.get("shellTool", True))
+            ct = code_tools(self.store, self.remote if s.get("sshTool", True) else None, shell=s.get("shellTool", True))
+            tools += ct
+            if s.get("shellTool", True):
+                from .workspace import workspace_tools
+                tools += workspace_tools(self.store, next((t for t in ct if t.name == "run_checks"), None))
             if s.get("subagents") and depth == 0:
                 tools.append(Delegate(self))
             if depth == 0:
@@ -1086,7 +1101,7 @@ class Runner:
                         elif bad:
                             status, text = "ERROR", bad
                         else:
-                            text = await (self.subagent(args.get("task") or "", (args.get("title") or "").strip(), chat_id, call["id"], args.get("agent")) if call["name"] == DELEGATE else tool.run(args))
+                            text = await (self.subagent(args.get("task") or "", (args.get("title") or "").strip(), chat_id, call["id"], args.get("agent"), args.get("repo") or "") if call["name"] == DELEGATE else tool.run(args))
                     except asyncio.CancelledError:
                         self.set_msg(chat_id, tm["id"], toolStatus="DENIED", content="Остановлено пользователем")
                         raise
@@ -1198,11 +1213,13 @@ class Delegate(Tool):
                    "Субагент не видит этот разговор, поэтому формулируй задачу полно и самодостаточно, со всеми нужными путями и данными.")
     params = {"task": P("string", "Полная самодостаточная формулировка подзадачи и ожидаемого результата"),
               "title": P("string", "Короткое название подзадачи (3–6 слов)"),
-              "agent": P("string", "Имя агента из команды, которому поручить (необязательно)")}
+              "agent": P("string", "Имя агента из команды, которому поручить (необязательно)"),
+              "repo": P("string", "Git-репозиторий в workspace (например workspace/app): субагент работает в своём worktree на ветке mevin/…, "
+                                  "не мешая параллельным; потом слей ветки через workspace_merge (необязательно)")}
     required = ["task"]
 
     def __init__(self, runner):
         self.runner = runner
 
     async def run(self, args: dict) -> str:
-        return await self.runner.subagent(args.get("task") or "", (args.get("title") or "").strip())
+        return await self.runner.subagent(args.get("task") or "", (args.get("title") or "").strip(), repo=args.get("repo") or "")

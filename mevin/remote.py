@@ -78,7 +78,7 @@ def dangerous(command: str) -> bool:
 
 
 # ---- workspace sync (server side of mevin_pc.py --workspace) ----
-EXCLUDE = ["node_modules", ".venv", "venv", "__pycache__", ".mevin-trash", ".mevin-sync.json", ".gradle", ".cache", "*.pyc", ".DS_Store",
+EXCLUDE = ["node_modules", ".venv", "venv", "__pycache__", ".mevin-trash", ".mevin-sync.json", ".mevin-wt", ".gradle", ".cache", "*.pyc", ".DS_Store",
            ".npm", ".pnpm-store", ".yarn-cache", ".bun", ".cargo", ".rustup", ".m2", ".nuget", ".tools", "go/pkg", "*.mevin-tmp"]
 MAX_FILE = 50 << 20
 HASHES: dict = {}
