@@ -440,6 +440,34 @@ def code_tools(store, remote=None) -> list:
         lines = [f"{p} → {', '.join(ds)}" for p, ds in sorted(graph.items()) if ds]
         return ("Связи между файлами проекта (файл → что импортирует):\n" + "\n".join(lines))[:20000] if lines else "Внутренних импортов не найдено"
 
+    async def apply_patch(a):
+        from . import patch
+        from .tools import checkpoint
+        m = a.get("machine") or ""
+        root = await project_dir(store, a.get("path") or "", m, remote)
+        if not m and store.workspace.resolve() not in (root, *root.parents):
+            return "apply_patch работает с проектами в workspace сервера или на ПК (machine=). Папки телефона правь через fs_edit."
+        await checkpoint(root / "x")
+        try:
+            r = await asyncio.to_thread(patch.apply, root, a.get("patch") or "")
+        except patch.PatchError as e:
+            return f"Патч не применён, ни один файл не изменён{where(a)}. {e}"
+        if r["errors"]:
+            return (f"Патч откатан, файлы как были{where(a)}: после применения синтаксис сломан — "
+                    + "; ".join(f"{p}: {e}" for p, e in r["errors"].items()) + ". Исправь патч и примени снова.")
+        sync = ""
+        if m and remote is not None and m in remote.online():
+            try:
+                await remote.run(m, "", "", 600, kind="sync")
+                _synced[m] = time.time()
+                sync = f"\nСинхронизировано с ПК {m}."
+            except Exception as e:
+                sync = f"\n⚠ Синхронизация с ПК {m} не прошла ({e}): на ПК изменения появятся при следующей синхронизации (pc_sync)."
+        elif m:
+            sync = f"\n⚠ ПК {m} сейчас не в сети: изменения уйдут на него при подключении."
+        rows = "\n".join(f"  {p}: {kind} +{plus} −{minus}" for p, plus, minus, kind in r["files"])
+        return f"Патч применён{where(a)}, синтаксис проверен:\n{rows}{sync}"
+
     mp = {"machine": P("string", "Компьютер пользователя из pc_list, если проект у него (путь — внутри его workspace)")}
     base = {"path": P("string", "Папка проекта, например workspace/proj"), **mp}
     return [
@@ -450,6 +478,11 @@ def code_tools(store, remote=None) -> list:
                   {**base, "name": P("string", "Имя символа"), "max_lines": P("integer", "Сколько строк кода показать")}, ["path", "name"], code_def),
         make_tool("code_refs", "Где используется символ: файл:строка: текст, без мест определения. Перед переименованием или изменением сигнатуры.",
                   {**base, "name": P("string", "Имя символа")}, ["path", "name"], code_refs),
+        make_tool("apply_patch", "Применить unified diff сразу к нескольким файлам проекта: всё или ничего. Пути в патче — от папки проекта "
+                  "(--- a/src/x.py, +++ b/src/x.py; новый файл: --- /dev/null; удалить: +++ /dev/null). Блок @@ должен совпадать с текущим файлом, "
+                  "иначе конфликт и ничего не пишется. После записи проверяется синтаксис, при ошибке все файлы откатываются. "
+                  "Одну небольшую замену проще сделать через fs_edit.",
+                  {**base, "patch": P("string", "Текст unified diff")}, ["path", "patch"], apply_patch),
         make_tool("code_deps", "Граф импортов проекта: что импортирует файл, кто импортирует его, какие библиотеки. Без file — все связи между файлами.",
                   {**base, "file": P("string", "Файл внутри проекта")}, ["path"], code_deps),
     ]

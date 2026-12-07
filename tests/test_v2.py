@@ -753,3 +753,50 @@ def test_code_engine_machine_folder(tmp_path):
     assert "m.go" in asyncio.run(t["code_symbols"].run({"path": "app", "machine": "ai-agent-server"}))
     with pytest.raises(ValueError):
         asyncio.run(t["code_symbols"].run({"path": "app", "machine": "other"}))
+
+
+def test_apply_patch_atomic_conflict_rollback(tmp_path):
+    import asyncio
+    from mevin import code
+    from mevin.store import Store
+    store = Store(tmp_path / "data")
+    p = store.workspace / "proj"
+    p.mkdir()
+    (p / "a.py").write_text("def f():\n    return 1\n\n\ndef g():\n    return 2\n")
+    (p / "b.py").write_text("X = 1\n")
+    t = {x.name: x for x in code.code_tools(store)}
+    run = lambda d: asyncio.run(t["apply_patch"].run({"path": "workspace/proj", "patch": d}))
+    ok = """--- a/a.py
++++ b/a.py
+@@ -5,2 +5,2 @@
+ def g():
+-    return 2
++    return 3
+--- a/b.py
++++ b/b.py
+@@ -1 +1 @@
+-X = 1
++X = 2
+--- /dev/null
++++ b/c.py
+@@ -0,0 +1,1 @@
++Y = 3
+"""
+    r = run(ok)
+    assert "применён" in r, r
+    assert "return 3" in (p / "a.py").read_text() and (p / "b.py").read_text() == "X = 2\n" and (p / "c.py").read_text() == "Y = 3\n"
+    before = {f: (p / f).read_text() for f in ("a.py", "b.py")}
+    conflict = "--- a/b.py\n+++ b/b.py\n@@ -1 +1 @@\n-X = 2\n+X = 5\n--- a/a.py\n+++ b/a.py\n@@ -1,2 +1,2 @@\n def f():\n-    return 9\n+    return 0\n"
+    assert "не применён" in run(conflict)
+    broken = "--- a/b.py\n+++ b/b.py\n@@ -1 +1 @@\n-X = 2\n+X = 5\n--- a/a.py\n+++ b/a.py\n@@ -1,2 +1,2 @@\n def f():\n-    return 1\n+    return (\n"
+    assert "откатан" in run(broken)
+    assert {f: (p / f).read_text() for f in ("a.py", "b.py")} == before
+
+
+def test_task_state_keeps_pc_target():
+    from mevin import smart
+    t = smart.task_state({}, "pc_exec", '{"machine": "ai-agent-server", "command": "go build", "cwd": "app"}', "DONE", "exit 0")
+    assert t["where"] == {"machine": "ai-agent-server", "path": "app"}
+    t = smart.task_state(t, "code_def", '{"machine": "ai-agent-server", "name": "main"}', "DONE", "ok")
+    assert t["where"]["path"] == "app"
+    assert "ai-agent-server" in smart.state_note(None, "", 0, 1000, task=t)

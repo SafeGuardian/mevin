@@ -893,7 +893,7 @@ class Runner:
                     if ms0[-1].get("answer") and t.get("goal"):
                         c["task"] = {**t, "updates": ((t.get("updates") or []) + [goal[:500]])[-3:]}
                     else:
-                        c["task"] = {"goal": goal[:1500]}
+                        c["task"] = {"goal": goal[:1500], **({"where": t["where"]} if t.get("where") else {})}  # the project stays on that PC
                 self.update(chat_id, set_goal, touch=False)
             top = depth == 0 and not speaker
             if top and (s.get("plannerModel") or "").strip():

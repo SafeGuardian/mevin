@@ -20,7 +20,7 @@ HINTS = {  # Russian task words → tool name fragments they usually need
     "переимен": "fs_rename", "перемест": "fs_rename", "удали": "fs_delete", "папк": "fs_mkdir", "найди": "fs_search", "интернет": "web_fetch",
     "ссылк": "web_fetch", "url": "web_fetch", "http": "web_fetch", "прошл": "chat_", "вспомни": "chat_", "навык": "skill",
     "функци": "code_", "класс": "code_", "метод": "code_", "определ": "code_", "использ": "code_", "импорт": "code_", "рефактор": "code_",
-    "код": "code_", "проект": "code_",
+    "код": "code_", "проект": "code_", "патч": "apply_patch", "diff": "apply_patch", "дифф": "apply_patch",
 }
 
 PC_WORDS = re.compile(r"(?<![\wа-яё])(пк|pc|компьютер\w*|ноутбук\w*|ноут\w*|десктоп\w*|ai-agent-server)(?![\wа-яё])", re.I)
@@ -191,7 +191,7 @@ def state_note(plan: list | None, tips: str, used: int, budget: int, extra: str 
     """Per-step state that changes often. It goes at the end of the last message, not into the system prompt,
     so the long prefix stays byte-identical between steps. Empty while there is nothing worth saying."""
     task = task or {}
-    if not plan and not extra and not task.get("facts") and not task.get("failed") and used < budget * 0.5:
+    if not plan and not extra and not task.get("facts") and not task.get("failed") and not task.get("where") and used < budget * 0.5:
         return ""
     out = ["[Состояние — служебная заметка, не от пользователя]", f"Сейчас {datetime.now().strftime('%H:%M')}. Контекст занят на {min(99, used * 100 // max(1, budget))}%"
            + (" — скоро будет сжатие: держи важное в плане (plan_update)." if used > budget * 0.7 else ".")]
@@ -203,6 +203,10 @@ def state_note(plan: list | None, tips: str, used: int, budget: int, extra: str 
         out += ["План:", "\n".join(f"- [{x.get('status')}] {x.get('title')}" for x in plan)]
         if tips:
             out.append(f"Советы планировщика: {tips}")
+    if task.get("where"):
+        w = task["where"]
+        out.append(f"Работа идёт на компьютере пользователя «{w['machine']}»" + (f", папка {w['path']}" if w.get("path") else "")
+                   + f": продолжай там (machine={w['machine']} в pc_exec, code_*, apply_patch), не начинай заново на сервере.")
     if task.get("facts"):
         out += ["Уже сделано и подтверждено инструментами (не повторяй без причины):", "\n".join(f"- {f}" for f in task["facts"])]
     if task.get("failed"):
@@ -325,6 +329,12 @@ def task_state(task: dict | None, name: str, args: str, status: str, text: str) 
     except (TypeError, ValueError):
         pass
     a = re.sub(r"\s+", " ", args or "")[:100]
+    try:
+        d = json.loads(args) if args else {}
+    except (TypeError, ValueError):
+        d = {}
+    if isinstance(d, dict) and d.get("machine") and status == "DONE":
+        t["where"] = {"machine": str(d["machine"])[:60], "path": str(d.get("path") or d.get("cwd") or (t.get("where") or {}).get("path") or "")[:200]}
     if status == "DONE" and re.match(r"exit (?!0\b)-?\d+", text or ""):
         status = "ERROR"  # shell_exec reports a failed command as a normal result starting with its exit code
     if status == "DONE" and name not in ("plan_update", "message_user", "wait", "ask_user"):
