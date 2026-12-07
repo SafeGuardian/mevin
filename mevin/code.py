@@ -209,37 +209,47 @@ class Index:
         root = root.resolve()
         r = str(root)
         with _lock:
-            known = {p: (m, s) for p, m, s in self.db.execute("SELECT path, mtime, size FROM cfiles WHERE root=?", (r,))}
-            seen, changed = set(), 0
-            for d, dirs, files in os.walk(root):
-                dirs[:] = sorted(x for x in dirs if x not in SKIP_DIRS and not x.startswith(".") and not os.path.islink(os.path.join(d, x)))
-                for n in sorted(files):
-                    f = Path(d) / n
-                    lang = lang_of(f)
-                    if not lang or f.is_symlink():
-                        continue  # a link may point outside the project
-                    try:
-                        st = f.stat()
-                    except OSError:
-                        continue
-                    if st.st_size > MAX_FILE:
-                        continue
-                    rel = f.relative_to(root).as_posix()
-                    seen.add(rel)
-                    if known.get(rel) == (st.st_mtime_ns, st.st_size):
-                        continue
-                    src = f.read_text("utf-8", errors="replace")
-                    defs, refs, imps = parse(src, lang)
-                    self._drop(r, rel)
-                    self.db.execute("INSERT OR REPLACE INTO cfiles VALUES(?,?,?,?,?)", (r, rel, st.st_mtime_ns, st.st_size, lang))
-                    self.db.executemany("INSERT INTO csyms VALUES(?,?,?,?,?,?,?,?)", [(r, rel, *x) for x in defs])
-                    self.db.executemany("INSERT INTO crefs VALUES(?,?,?,?)", [(r, rel, n_, ln) for n_, ln in set(refs)])
-                    self.db.executemany("INSERT INTO cimps VALUES(?,?,?,?)", [(r, rel, m, ln) for m, ln in dict.fromkeys(imps)])
-                    changed += 1
-            gone = set(known) - seen
-            for rel in gone:
+            self.db.execute("BEGIN")
+            try:
+                out = self._update(root, r)
+            except BaseException:
+                self.db.execute("ROLLBACK")
+                raise
+            self.db.execute("COMMIT")
+        return out
+
+    def _update(self, root: Path, r: str) -> dict:
+        known = {p: (m, s) for p, m, s in self.db.execute("SELECT path, mtime, size FROM cfiles WHERE root=?", (r,))}
+        seen, changed = set(), 0
+        for d, dirs, files in os.walk(root):
+            dirs[:] = sorted(x for x in dirs if x not in SKIP_DIRS and not x.startswith(".") and not os.path.islink(os.path.join(d, x)))
+            for n in sorted(files):
+                f = Path(d) / n
+                lang = lang_of(f)
+                if not lang or f.is_symlink():
+                    continue  # a link may point outside the project
+                try:
+                    st = f.stat()
+                except OSError:
+                    continue
+                if st.st_size > MAX_FILE:
+                    continue
+                rel = f.relative_to(root).as_posix()
+                seen.add(rel)
+                if known.get(rel) == (st.st_mtime_ns, st.st_size):
+                    continue
+                src = f.read_text("utf-8", errors="replace")
+                defs, refs, imps = parse(src, lang)
                 self._drop(r, rel)
-                self.db.execute("DELETE FROM cfiles WHERE root=? AND path=?", (r, rel))
+                self.db.execute("INSERT OR REPLACE INTO cfiles VALUES(?,?,?,?,?)", (r, rel, st.st_mtime_ns, st.st_size, lang))
+                self.db.executemany("INSERT INTO csyms VALUES(?,?,?,?,?,?,?,?)", [(r, rel, *x) for x in defs])
+                self.db.executemany("INSERT INTO crefs VALUES(?,?,?,?)", [(r, rel, n_, ln) for n_, ln in set(refs)])
+                self.db.executemany("INSERT INTO cimps VALUES(?,?,?,?)", [(r, rel, m, ln) for m, ln in dict.fromkeys(imps)])
+                changed += 1
+        gone = set(known) - seen
+        for rel in gone:
+            self._drop(r, rel)
+            self.db.execute("DELETE FROM cfiles WHERE root=? AND path=?", (r, rel))
         return {"files": len(seen), "changed": changed, "removed": len(gone)}
 
     def _drop(self, r, rel):
@@ -349,20 +359,22 @@ def machine_folder(store, machine: str):
     return ms[machine].get("folder")
 
 
-async def project_dir(store, path: str, machine: str = "", remote=None) -> Path:
+async def project_dir(store, path: str, machine: str = "", remote=None) -> tuple:
     """Project folder on this server. With machine= the path is inside that PC's workspace, which is synced here,
     so the index and the edits work on the same files the PC builds."""
-    rel = safe_rel(path or "")
+    rel, note = safe_rel(path or ""), ""
     if machine:
         folder = machine_folder(store, machine)
         if folder is None:
             raise ValueError(f"На «{machine}» не включена синхронизация workspace (mevin_pc.py --workspace). Без неё работай через pc_exec.")
-        if remote is not None and machine in remote.online() and time.time() - _synced.get(machine, 0) > 20:
+        if remote is not None and machine not in remote.online():
+            note = f"⚠ ПК «{machine}» не в сети: работаю с копией с последней синхронизации, на ПК файлы могут быть новее."
+        elif remote is not None and time.time() - _synced.get(machine, 0) > 20:
             try:
                 await remote.run(machine, "", "", 600, kind="sync")
                 _synced[machine] = time.time()
-            except Exception:
-                pass
+            except Exception as e:
+                note = f"⚠ Синхронизация с ПК «{machine}» не прошла ({e}): индекс и файлы могут быть устаревшими, проверь через pc_exec или pc_sync."
         rel = rel[len("workspace/"):] if rel.startswith("workspace/") else rel
         base = store.workspace / folder if folder else store.workspace
         d = base / rel
@@ -379,16 +391,26 @@ async def project_dir(store, path: str, machine: str = "", remote=None) -> Path:
         d = d.parent
     if not d.is_dir():
         raise ValueError(f"Нет папки {path}" + (f" в workspace компьютера «{machine}»" if machine else ""))
-    return d
+    return d, note
 
 
 def code_tools(store, remote=None) -> list:
     ix = index_of(store)
 
+    notes: dict = {}
+
     async def prep(a):
-        root = await project_dir(store, a.get("path") or "", a.get("machine") or "", remote)
+        root, note = await project_dir(store, a.get("path") or "", a.get("machine") or "", remote)
+        notes["last"] = note
         st = await asyncio.to_thread(ix.update, root)
         return root, st
+
+    def warned(fn):
+        async def run(a):
+            notes["last"] = ""
+            out = await fn(a)
+            return f"{notes['last']}\n{out}" if notes["last"] else out
+        return run
 
     def where(a):
         return f" (ПК {a['machine']})" if a.get("machine") else ""
@@ -417,7 +439,15 @@ def code_tools(store, remote=None) -> list:
 
     async def code_refs(a):
         root, _ = await prep(a)
-        rows = ix.refs(root, a["name"])
+        rows, name = ix.refs(root, a["name"]), a["name"]
+        scope = ""
+        if "." in name or "::" in name:
+            homes = {p for p, *_ in ix.defs(root, name)}
+            if homes:
+                files = ix.files(root)
+                users = {p for p, ms in ix.imports(root).items() if any(resolve_import(m, p, files) in homes for m in ms)}
+                rows = [x for x in rows if x[0] in homes | users]
+                scope = f", только в файлах определения и тех, что их импортируют"
         if not rows:
             return f"Использований «{a['name']}» не найдено{where(a)}."
         cache, out = {}, []
@@ -429,7 +459,8 @@ def code_tools(store, remote=None) -> list:
                     cache[p] = []
             text = cache[p][ln - 1].strip()[:160] if ln <= len(cache[p]) else ""
             out.append(f"{p}:{ln}: {text}")
-        return f"{len(rows)} мест:\n" + "\n".join(out)
+        short = name.split(".")[-1].split("::")[-1]
+        return f"{len(rows)} мест (поиск по имени «{short}» без разбора типов{scope}; одноимённые символы тоже попадут):\n" + "\n".join(out)
 
     async def code_deps(a):
         root, _ = await prep(a)
@@ -451,7 +482,7 @@ def code_tools(store, remote=None) -> list:
         from . import patch
         from .tools import checkpoint
         m = a.get("machine") or ""
-        root = await project_dir(store, a.get("path") or "", m, remote)
+        root, notes["last"] = await project_dir(store, a.get("path") or "", m, remote)
         if not m and store.workspace.resolve() not in (root, *root.parents):
             return "apply_patch работает с проектами в workspace сервера или на ПК (machine=). Папки телефона правь через fs_edit."
         await checkpoint(root / "x")
@@ -480,16 +511,16 @@ def code_tools(store, remote=None) -> list:
     return [
         make_tool("code_symbols", "Индекс кода проекта: классы, функции, методы с номерами строк (Python, JS/TS, Go, Rust, Java, Kotlin, C/C++ и др.). "
                   "Фильтры: file — один файл или папка, query — часть имени. Индекс обновляется сам по изменённым файлам.",
-                  {**base, "file": P("string", "Файл или папка внутри проекта"), "query": P("string", "Часть имени символа")}, ["path"], code_symbols),
+                  {**base, "file": P("string", "Файл или папка внутри проекта"), "query": P("string", "Часть имени символа")}, ["path"], warned(code_symbols)),
         make_tool("code_def", "Где определён класс/функция/метод и его код (до 60 строк). Имя можно с классом: Engine.run. Читает только нужный кусок вместо всего файла.",
-                  {**base, "name": P("string", "Имя символа"), "max_lines": P("integer", "Сколько строк кода показать")}, ["path", "name"], code_def),
+                  {**base, "name": P("string", "Имя символа"), "max_lines": P("integer", "Сколько строк кода показать")}, ["path", "name"], warned(code_def)),
         make_tool("code_refs", "Где используется символ: файл:строка: текст, без мест определения. Перед переименованием или изменением сигнатуры.",
-                  {**base, "name": P("string", "Имя символа")}, ["path", "name"], code_refs),
+                  {**base, "name": P("string", "Имя символа")}, ["path", "name"], warned(code_refs)),
         make_tool("apply_patch", "Применить unified diff сразу к нескольким файлам проекта: всё или ничего. Пути в патче — от папки проекта "
                   "(--- a/src/x.py, +++ b/src/x.py; новый файл: --- /dev/null; удалить: +++ /dev/null). Блок @@ должен совпадать с текущим файлом, "
                   "иначе конфликт и ничего не пишется. После записи проверяется синтаксис, при ошибке все файлы откатываются. "
                   "Одну небольшую замену проще сделать через fs_edit.",
-                  {**base, "patch": P("string", "Текст unified diff")}, ["path", "patch"], apply_patch),
+                  {**base, "patch": P("string", "Текст unified diff")}, ["path", "patch"], warned(apply_patch)),
         make_tool("code_deps", "Граф импортов проекта: что импортирует файл, кто импортирует его, какие библиотеки. Без file — все связи между файлами.",
-                  {**base, "file": P("string", "Файл внутри проекта")}, ["path"], code_deps),
+                  {**base, "file": P("string", "Файл внутри проекта")}, ["path"], warned(code_deps)),
     ]

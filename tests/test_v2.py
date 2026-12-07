@@ -831,3 +831,30 @@ def test_code_deps_python_submodule_import(tmp_path):
     t = {x.name: x for x in code.code_tools(store)}
     r = asyncio.run(t["code_deps"].run({"path": "proj", "file": "pkg/main.py"}))
     assert "pkg/helper.py" in r and "Библиотеки: нет" in r, r
+
+
+def test_code_refs_qualified_and_pc_offline_note(tmp_path):
+    import asyncio
+    from mevin import code, remote
+    from mevin.store import Store
+    store = Store(tmp_path / "data")
+    p = store.workspace / "proj"
+    p.mkdir()
+    (p / "a.py").write_text("class Engine:\n    def run(self):\n        pass\n")
+    (p / "b.py").write_text("from a import Engine\nEngine().run()\n")
+    (p / "c.py").write_text("def run():\n    pass\nrun()\n")
+    t = {x.name: x for x in code.code_tools(store)}
+    r = asyncio.run(t["code_refs"].run({"path": "proj", "name": "Engine.run"}))
+    assert "b.py:2" in r and "c.py" not in r, r
+    assert "c.py:3" in asyncio.run(t["code_refs"].run({"path": "proj", "name": "run"}))
+    remote.init_db(store)
+    store.db.execute("INSERT INTO pcs(id, name, token_hash, folder) VALUES('1', 'ai-agent-server', 'h', 'pc')")
+    (store.workspace / "pc").mkdir()
+    (store.workspace / "pc" / "m.py").write_text("X = 1\n")
+
+    class Off:
+        def online(self):
+            return []
+    t = {x.name: x for x in code.code_tools(store, Off())}
+    out = asyncio.run(t["code_symbols"].run({"path": "", "machine": "ai-agent-server"}))
+    assert out.startswith("⚠ ПК") and "X" in out, out
