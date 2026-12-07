@@ -134,6 +134,9 @@ def plan(base: Path, diff: str) -> list:
             raise PatchError(f"{rel} встречается в патче дважды — объедини блоки")
         seen.add(rel)
         f = base / rel
+        for x in {rel, fp["old"] or rel}:
+            if not (base / x).resolve().is_relative_to(base.resolve()):
+                raise PatchError(f"{x} ведёт за пределы проекта (символическая ссылка)")
         if fp["old"] is None:
             if f.exists():
                 raise PatchError(f"{rel} уже существует, а патч создаёт его заново (--- /dev/null)")

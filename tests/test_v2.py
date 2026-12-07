@@ -800,3 +800,19 @@ def test_task_state_keeps_pc_target():
     t = smart.task_state(t, "code_def", '{"machine": "ai-agent-server", "name": "main"}', "DONE", "ok")
     assert t["where"]["path"] == "app"
     assert "ai-agent-server" in smart.state_note(None, "", 0, 1000, task=t)
+
+
+def test_code_index_and_patch_skip_symlinks_outside(tmp_path):
+    import asyncio
+    from mevin import code
+    from mevin.store import Store
+    store = Store(tmp_path / "data")
+    (tmp_path / "secret.py").write_text("TOKEN = 'x'\n")
+    p = store.workspace / "proj"
+    p.mkdir()
+    (p / "link.py").symlink_to(tmp_path / "secret.py")
+    (p / "ok.py").write_text("A = 1\n")
+    t = {x.name: x for x in code.code_tools(store)}
+    assert "TOKEN" not in asyncio.run(t["code_symbols"].run({"path": "proj"}))
+    r = asyncio.run(t["apply_patch"].run({"path": "proj", "patch": "--- a/link.py\n+++ b/link.py\n@@ -1 +1 @@\n-TOKEN = 'x'\n+TOKEN = 'y'\n"}))
+    assert "не применён" in r and (tmp_path / "secret.py").read_text() == "TOKEN = 'x'\n"

@@ -210,8 +210,8 @@ class Index:
                 for n in sorted(files):
                     f = Path(d) / n
                     lang = lang_of(f)
-                    if not lang:
-                        continue
+                    if not lang or f.is_symlink():
+                        continue  # a link may point outside the project
                     try:
                         st = f.stat()
                     except OSError:
