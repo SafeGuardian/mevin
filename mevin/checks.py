@@ -2,6 +2,7 @@
 and turns the output into structured results (passed/failed tests, file:line diagnostics) instead of raw terminal text."""
 import json
 import re
+import shlex
 import time
 from pathlib import Path
 
@@ -110,10 +111,10 @@ def related_tests(root: Path, info: dict, changed: list, index=None) -> str | No
             rel = t.relative_to(root).as_posix()
             if any(s and (t.stem == f"test_{s}" or re.search(rf"\b(?:import|from)\s+[\w.]*\b{re.escape(s)}\b", _read(t))) for s in stems):
                 tests.add(rel)
-        return f"{cmd} " + " ".join(sorted(tests)[:30]) if tests else None
+        return f"{cmd} " + " ".join(shlex.quote(x) for x in sorted(tests)[:30]) if tests else None
     if cmd.startswith("go test"):
         pkgs = sorted({"./" + (Path(c).parent.as_posix() if Path(c).parent.as_posix() != "." else "") for c in changed if c.endswith(".go")})
-        return "go test " + " ".join(p.rstrip("/") or "." for p in pkgs) if pkgs else None
+        return "go test " + " ".join(shlex.quote(p.rstrip("/") or ".") for p in pkgs) if pkgs else None
     return None
 
 
@@ -190,7 +191,7 @@ def test_counts(out: str) -> dict:
         p, f = p + int(m3[1]) - fails, f + fails
     go_ok = len(re.findall(r"(?m)^ok\s+\S+", out))
     names += re.findall(r"(?m)^FAILED (\S+)", out)  # pytest
-    names += re.findall(r"(?m)^\s*--- FAIL: (\S+)", out)  # go
+    names += _go_failures(out)
     names += re.findall(r"(?m)^test (\S+) \.\.\. FAILED", out)  # cargo
     names += re.findall(r"(?m)^\s*[✕×] (.+?)(?: \(\d+ ?ms\))?$", out)  # jest/vitest
     if not f and names:
@@ -198,6 +199,21 @@ def test_counts(out: str) -> dict:
     if not p and not f and go_ok:
         p = go_ok  # go reports packages, not tests, without -v
     return {"passed": p, "failed": f, "skipped": s, "failed_tests": names[:30]}
+
+
+def _go_failures(out: str) -> list:
+    """Failed Go tests as package.Test: the same test name in two packages is two different tests."""
+    names, pending = [], []
+    for line in out.splitlines():
+        m = re.match(r"\s*--- FAIL: (\S+)", line)
+        if m:
+            pending.append(m[1])
+            continue
+        m = re.match(r"FAIL\s+(\S+)\s+[\d.]+s$|FAIL\s+(\S+)\s+\[", line)
+        if m and pending:
+            names += [f"{m[1] or m[2]}.{t}" for t in pending]
+            pending = []
+    return names + pending
 
 
 def summarize(kind: str, cmd: str, code: int | None, out: str, secs: float, root: Path | None = None) -> dict:

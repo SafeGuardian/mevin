@@ -371,7 +371,7 @@ def machine_folder(store, machine: str):
     return ms[machine].get("folder")
 
 
-async def project_dir(store, path: str, machine: str = "", remote=None) -> tuple:
+async def project_dir(store, path: str, machine: str = "", remote=None, fresh: bool = False) -> tuple:
     """Project folder on this server. With machine= the path is inside that PC's workspace, which is synced here,
     so the index and the edits work on the same files the PC builds."""
     rel, note = safe_rel(path or ""), ""
@@ -381,7 +381,7 @@ async def project_dir(store, path: str, machine: str = "", remote=None) -> tuple
             raise ValueError(f"На «{machine}» не включена синхронизация workspace (mevin_pc.py --workspace). Без неё работай через pc_exec.")
         if remote is not None and machine not in remote.online():
             note = f"⚠ ПК «{machine}» не в сети: работаю с копией с последней синхронизации, на ПК файлы могут быть новее."
-        elif remote is not None and time.time() - _synced.get(machine, 0) > 20:
+        elif remote is not None and (fresh or time.time() - _synced.get(machine, 0) > 20):
             try:
                 await remote.run(machine, "", "", 600, kind="sync")
                 _synced[machine] = time.time()
@@ -406,13 +406,13 @@ async def project_dir(store, path: str, machine: str = "", remote=None) -> tuple
     return d, note
 
 
-def code_tools(store, remote=None) -> list:
+def code_tools(store, remote=None, shell: bool = True) -> list:
     ix = index_of(store)
 
     notes: dict = {}
 
-    async def prep(a):
-        root, note = await project_dir(store, a.get("path") or "", a.get("machine") or "", remote)
+    async def prep(a, fresh=False):
+        root, note = await project_dir(store, a.get("path") or "", a.get("machine") or "", remote, fresh)
         notes["last"] = note
         st = await asyncio.to_thread(ix.update, root)
         return root, st
@@ -558,7 +558,9 @@ def code_tools(store, remote=None) -> list:
         m = a.get("machine") or ""
         if m and (remote is None or m not in remote.online()):
             return f"run_checks: UNVERIFIED — ПК «{m}» не в сети, проверить на нём нельзя."
-        root, _ = await prep(a)
+        if not m and not shell:
+            return "run_checks: UNVERIFIED — терминал на сервере выключен в настройках, команды проверки здесь не запускаются."
+        root, _ = await prep(a, fresh=bool(m))  # the PC must build what was just edited here
         info = checks.detect(root)
         want = [x for x in (a.get("steps") or ["build", "lint", "test"]) if x in ("build", "lint", "test")]
         steps = {k: info["steps"][k] for k in want if k in info["steps"]}
@@ -569,6 +571,11 @@ def code_tools(store, remote=None) -> list:
             rel = checks.related_tests(root, info, list(a.get("files") or _changed.get(str(root), [])))
             if rel:
                 steps["test"], scope = rel, "related"
+        if m:
+            from .remote import dangerous
+            bad = [c for c in steps.values() if dangerous(c)]
+            if bad:
+                return f"run_checks: UNVERIFIED — команда «{bad[0][:200]}» опасна; на ПК её можно выполнить только через pc_exec с подтверждением владельца."
         if not steps:
             return ("run_checks: UNVERIFIED — не нашёл, как собирать и тестировать проект (нет pyproject/go.mod/package.json/Cargo.toml/pom.xml/CMakeLists/Makefile). "
                     "Передай command=… с командой проверки.")
@@ -587,12 +594,15 @@ def code_tools(store, remote=None) -> list:
                 _baseline[str(root)] = known = set(r["failed_tests"])  # no edits yet: these failures are the project's own
                 r["baseline"] = "первый прогон до правок: эти падения были до тебя, их исправление не обязательно"
             elif known is not None:
+                if scope == "full":
+                    _baseline[str(root)] = known & set(r["failed_tests"])  # fixed ones are no longer exempt
                 r["preexisting"] = sorted(set(r["failed_tests"]) & known)
                 r["new_failures"] = sorted(set(r["failed_tests"]) - known)
                 if not r["new_failures"] and r["failed"] <= len(known):
                     r["status"] = "PASSED"
                     r["note"] = "упали только тесты, которые падали до правок"
-        if known is None and not _changed.get(str(root)) and any(r["step"] == "test" and r["status"] == "PASSED" for r in results):
+        if scope == "full" and (known is not None or not _changed.get(str(root))) and any(
+                r["step"] == "test" and r["status"] == "PASSED" and not r.get("failed") for r in results):
             _baseline[str(root)] = set()
         status = checks.overall(results)
         if status == "PASSED" and scope == "full" and set(want) >= {"build", "lint", "test"}:

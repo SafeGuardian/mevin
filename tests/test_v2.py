@@ -897,7 +897,7 @@ def test_checks_detect_and_parse(tmp_path):
     assert checks.detect(a)["steps"]["test"] == "./gradlew -q testDebugUnitTest"
     out = "./main.go:5:2: undefined: foo\n--- FAIL: TestAdd (0.00s)\nFAIL\tx\t0.1s\n"
     r = checks.summarize("test", "go test ./...", 1, out, 0.2)
-    assert r["status"] == "FAILED" and r["failed_tests"] == ["TestAdd"] and r["diagnostics"][0]["file"] == "./main.go"
+    assert r["status"] == "FAILED" and r["failed_tests"] == ["x.TestAdd"] and r["diagnostics"][0]["file"] == "./main.go"
     rust = "error[E0425]: cannot find value `y`\n --> src/main.rs:3:5\n"
     assert checks.diagnostics(rust)[0] == {"file": "src/main.rs", "line": 3, "col": 5, "severity": "error", "message": "cannot find value `y`"}
     ts = "src/a.ts(3,5): error TS2304: Cannot find name 'x'.\n"
@@ -936,3 +936,32 @@ def test_run_checks_baseline_related_and_state(tmp_path):
     st = smart.task_state(st, "run_checks", '{"path": "proj"}', "DONE", "run_checks: PASSED (full) — test PASSED")
     assert not st["dirty"] and smart.checks_verdict(st) is None and not st["failed"]
     assert "тесты" in smart.state_note(None, "", 0, 1000, task=st)
+
+
+
+def test_run_checks_review_cases(tmp_path):
+    import asyncio
+    from mevin import checks, code
+    from mevin.store import Store
+    go = "--- FAIL: TestA (0s)\nFAIL\tpkg/one\t0.1s\n--- FAIL: TestA (0s)\nFAIL\tpkg/two\t0.2s\n"
+    assert checks.test_counts(go)["failed_tests"] == ["pkg/one.TestA", "pkg/two.TestA"]
+    p = tmp_path / "p"
+    p.mkdir()
+    (p / "pyproject.toml").write_text("[project]\nname='p'\n")
+    (p / "test_$(touch pwned).py").write_text("def test_x():\n    pass\n")
+    cmd = checks.related_tests(p, checks.detect(p), ["test_$(touch pwned).py"])
+    assert "'test_$(touch pwned).py'" in cmd
+    store = Store(tmp_path / "data")
+    (store.workspace / "q").mkdir(parents=True)
+    (store.workspace / "q" / "pyproject.toml").write_text("[project]\nname='q'\n")
+    off = {x.name: x for x in code.code_tools(store, shell=False)}
+    assert "терминал" in asyncio.run(off["run_checks"].run({"path": "q", "command": "echo hi"}))
+    q = store.workspace / "q"
+    (q / "test_q.py").write_text("import os\n\ndef test_flaky():\n    assert os.path.exists('ok')\n")
+    t = {x.name: x for x in code.code_tools(store)}
+    run = lambda: asyncio.run(t["run_checks"].run({"path": "q", "steps": ["test"]}))
+    assert run().startswith("run_checks: FAILED")  # baseline: test_flaky red
+    (q / "ok").write_text("")
+    assert run().startswith("run_checks: PASSED")  # fixed: leaves the baseline
+    (q / "ok").unlink()
+    assert run().startswith("run_checks: FAILED")  # regression is reported again
