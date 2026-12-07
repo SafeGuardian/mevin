@@ -28,7 +28,9 @@ id "$SUSER" >/dev/null 2>&1 || useradd --system --home "$DATA" --shell /bin/bash
 mkdir -p "$DATA" /var/backups
 if [ -n "$(ls -A "$DATA" 2>/dev/null)" ]; then
   B=/var/backups/mevin-$(date +%Y%m%d-%H%M%S).tgz
-  tar czf "$B" -C "$DATA" --exclude ./workspace --exclude ./vm . && echo "backup: $B"
+  rc=0; (umask 077; tar czf "$B" -C "$DATA" --exclude ./workspace --exclude ./vm .) || rc=$?
+  [ "$rc" -le 1 ] || { echo "backup failed (tar exit $rc), nothing changed" >&2; exit 1; }  # 1 = a live file changed while read
+  echo "backup: $B"
 fi
 mkdir -p "$PREFIX"; rm -rf "$PREFIX/src"; mv "$IN" "$PREFIX/src"; chmod 755 "$PREFIX/src"
 [ -x "$PREFIX/venv/bin/python" ] || python3 -m venv "$PREFIX/venv"
