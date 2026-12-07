@@ -35,7 +35,8 @@ mkdir -p "$PREFIX"; rm -rf "$PREFIX/src"; mv "$IN" "$PREFIX/src"; chmod 755 "$PR
 "$PREFIX/venv/bin/pip" install -q --upgrade -c "$PREFIX/src/deploy/constraints.txt" "$PREFIX/src[$EXTRAS]"
 if [ -x "$PREFIX/venv/bin/playwright" ]; then
   if [ -d "$PREFIX/browsers" ]; then dep=""; else dep="--with-deps"; fi
-  PLAYWRIGHT_BROWSERS_PATH="$PREFIX/browsers" "$PREFIX/venv/bin/playwright" install $dep chromium >/dev/null
+  PLAYWRIGHT_BROWSERS_PATH="$PREFIX/browsers" "$PREFIX/venv/bin/playwright" install $dep chromium >/dev/null 2>&1 \
+    || echo "warning: browser download failed; the browser tools stay off until 'playwright install chromium' succeeds"
 fi
 chown -R "$SUSER:$SUSER" "$DATA"
 cat > /etc/systemd/system/mevin.service <<UNIT
