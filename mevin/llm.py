@@ -370,6 +370,9 @@ async def gigacode_chat(s: dict, messages: list, tools: list, on_delta=None) -> 
         except asyncio.TimeoutError:
             p.kill()
             raise RuntimeError("GigaCode CLI не ответил вовремя") from None
+        except asyncio.CancelledError:
+            p.kill()
+            raise
     if p.returncode:
         raise RuntimeError(f"GigaCode CLI завершился с кодом {p.returncode}: {err.decode(errors='replace').strip()[-500:]}")
     content, usage = gigacode_parse(out.decode(errors="replace"))
