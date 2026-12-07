@@ -48,11 +48,28 @@ if [ -x "$S/venv/bin/playwright" ]; then
     || echo "warning: browser download failed; the browser tools stay off until 'playwright install chromium' succeeds"
 fi
 chown -R "$SUSER:$SUSER" "$DATA"
+# The ports belong to systemd, not to the process: during a restart connections wait in the queue, none is refused.
+for x in web:8031 api:8030; do
+cat > "/etc/systemd/system/mevin-${x%%:*}.socket" <<UNIT
+[Unit]
+Description=Mevin ${x%%:*} port (kept open while the service restarts)
+
+[Socket]
+ListenStream=127.0.0.1:${x#*:}
+FileDescriptorName=${x%%:*}
+Service=mevin.service
+Backlog=1024
+
+[Install]
+WantedBy=sockets.target
+UNIT
+done
 cat > /etc/systemd/system/mevin.service <<UNIT
 [Unit]
 Description=Mevin (web panel, API, phone and PC sync, background tasks)
-After=network-online.target
+After=network-online.target mevin-web.socket mevin-api.socket
 Wants=network-online.target
+Requires=mevin-web.socket mevin-api.socket
 
 [Service]
 User=$SUSER
@@ -79,9 +96,13 @@ fi
 ln -sfn "$S" "$PREFIX/current.new" && mv -T "$PREFIX/current.new" "$PREFIX/current"
 systemctl daemon-reload
 for u in $REPLACES; do systemctl disable -q --now "$u" 2>/dev/null || true; done
-systemctl enable -q mevin
+systemctl enable -q mevin mevin-web.socket mevin-api.socket
 T0=$(date +%s%N)
-systemctl restart mevin
+if systemctl is-active -q mevin-web.socket && systemctl is-active -q mevin-api.socket; then
+  systemctl restart mevin
+else  # first time: the running process still owns the ports
+  systemctl stop mevin; systemctl start mevin-web.socket mevin-api.socket; systemctl start mevin
+fi
 for i in $(seq 300); do curl -fs -o /dev/null http://127.0.0.1:8031/ && break; sleep 0.1; done
 echo "restart gap $(( ($(date +%s%N) - T0) / 1000000 )) ms"
 systemctl is-active mevin

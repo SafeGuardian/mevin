@@ -81,9 +81,21 @@ def cmd_serve(a) -> int:
 
     import uvicorn
 
+    # Sockets handed over by systemd (deploy/deploy-ssh.sh writes mevin-web.socket and mevin-api.socket): they stay
+    # open while the service restarts, so requests wait in the queue for the new version instead of failing.
+    fds = {}
+    if os.environ.get("LISTEN_PID") == str(os.getpid()):
+        names = os.environ.get("LISTEN_FDNAMES", "").split(":")
+        fds = {(names[i] if i < len(names) else str(i)): 3 + i for i in range(int(os.environ.get("LISTEN_FDS") or 0))}
+
+    def bind(name, host, port):
+        return {"fd": fds[name]} if name in fds else {"host": host, "port": port}
+
     async def main():
-        api = uvicorn.Server(uvicorn.Config("mevin.main:app", host="127.0.0.1" if not a.expose_api else a.host, port=a.api_port, proxy_headers=True, log_level=a.log_level, timeout_graceful_shutdown=3))
-        web = uvicorn.Server(uvicorn.Config("mevin.v2:app", host=a.host, port=a.port, proxy_headers=True, log_level=a.log_level, timeout_graceful_shutdown=3))
+        api = uvicorn.Server(uvicorn.Config("mevin.main:app", **bind("api", "127.0.0.1" if not a.expose_api else a.host, a.api_port),
+                                            proxy_headers=True, log_level=a.log_level, timeout_graceful_shutdown=3))
+        web = uvicorn.Server(uvicorn.Config("mevin.v2:app", **bind("web", a.host, a.port), proxy_headers=True, log_level=a.log_level,
+                                            timeout_graceful_shutdown=3))
         print(f"Mevin {__version__}: панель http://{a.host}:{a.port}  (данные: {os.environ['MEVIN_DATA']})", flush=True)
         await asyncio.gather(api.serve(), web.serve())
 
