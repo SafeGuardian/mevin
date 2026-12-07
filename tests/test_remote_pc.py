@@ -46,13 +46,13 @@ def test_pc_strict_machine_name():
     async def go():
         r = Remote()
         await r.poll("ai-agent-server", "Linux", wait=0.01)
-        for wrong in ("DESKTOP-123", "laptop", ""):
+        for wrong in ("DESKTOP-123", "laptop", "", "AI-Agent-Server"):
             try:
                 await r.run(wrong, "echo hi", timeout=1)
                 raise AssertionError("ran on another PC")
             except ValueError as e:
                 assert "не подставляется" in str(e)
-        t = asyncio.create_task(r.run("AI-Agent-Server", "echo hi", timeout=1))
+        t = asyncio.create_task(r.run("ai-agent-server", "echo hi", timeout=1))
         job = await r.poll("ai-agent-server", wait=1)
         assert not r.result(job["id"], "spoof", 0, machine="other-pc")
         assert r.result(job["id"], "hi", 0, machine="ai-agent-server")

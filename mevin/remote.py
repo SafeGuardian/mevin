@@ -43,12 +43,9 @@ class Remote:
 
     async def run(self, name: str, command: str, cwd: str = "", timeout: int = 120, kind: str = "exec") -> str:
         on = self.online()
-        if name not in on:
-            same = [n for n in on if n.casefold() == (name or "").strip().casefold()]
-            if len(same) != 1:
-                raise ValueError(f"Компьютер «{name}» не на связи. В сети: {', '.join(on) or 'никого'}. "
-                                 "Укажи machine точно как в pc_list: другой компьютер вместо него не подставляется.")
-            name = same[0]
+        if name not in on:  # exact name only: "PC" and "pc" may be two registered computers
+            raise ValueError(f"Компьютер «{name}» не на связи. В сети: {', '.join(on) or 'никого'}. "
+                             "Укажи machine точно как в pc_list: другой компьютер вместо него не подставляется.")
         jid = secrets.token_hex(16)
         f = asyncio.get_running_loop().create_future()
         self.waiters[jid] = (f, name)
