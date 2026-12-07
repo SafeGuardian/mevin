@@ -564,9 +564,9 @@ def code_tools(store, remote=None, shell: bool = True) -> list:
         info = checks.detect(root)
         want = [x for x in (a.get("steps") or ["build", "lint", "test"]) if x in ("build", "lint", "test")]
         steps = {k: info["steps"][k] for k in want if k in info["steps"]}
-        if a.get("command"):
-            steps = {"custom": a["command"]}
         scope = "full"
+        if a.get("command"):
+            steps, scope = {"custom": a["command"]}, "custom"  # may run one test: says nothing about the rest
         if a.get("scope") == "related" and "test" in steps:
             rel = checks.related_tests(root, info, list(a.get("files") or _changed.get(str(root), [])))
             if rel:

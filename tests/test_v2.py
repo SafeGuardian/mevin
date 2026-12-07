@@ -961,6 +961,8 @@ def test_run_checks_review_cases(tmp_path):
     t = {x.name: x for x in code.code_tools(store)}
     run = lambda: asyncio.run(t["run_checks"].run({"path": "q", "steps": ["test"]}))
     assert run().startswith("run_checks: FAILED")  # baseline: test_flaky red
+    assert asyncio.run(t["run_checks"].run({"path": "q", "command": "true"})).startswith("run_checks: PASSED (custom")
+    assert run().startswith("run_checks: PASSED")  # a targeted command keeps the baseline
     (q / "ok").write_text("")
     assert run().startswith("run_checks: PASSED")  # fixed: leaves the baseline
     (q / "ok").unlink()
