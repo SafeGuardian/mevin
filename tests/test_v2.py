@@ -1018,7 +1018,16 @@ def test_code_engine_gpt_findings(tmp_path, monkeypatch):
     # several languages: each one's tests run; within one language the first command wins
     (tmp_path / "pyproject.toml").write_text("[tool.pytest.ini_options]\n")
     (tmp_path / "go.mod").write_text("module x\n")
-    assert checks.detect(tmp_path)["steps"]["test"] == "python3 -m pytest -q -p no:cacheprovider && go test ./..."
+    st = checks.detect(tmp_path)["steps"]
+    assert st["test"] == "python3 -m pytest -q -p no:cacheprovider" and st["test:go"] == "go test ./..."
+    assert not any("&&" in c for c in st.values())  # PowerShell 5.1 on a Windows PC has no &&
+    (tmp_path / "web").mkdir()
+    (tmp_path / "web" / "package.json").write_text('{"scripts": {"test": "vitest run"}}')
+    (tmp_path / "web" / "node_modules" / "x").mkdir(parents=True)
+    (tmp_path / "web" / "node_modules" / "x" / "package.json").write_text("{}")
+    info = checks.detect(tmp_path)
+    assert info["steps"]["test:web"] == "npm run test --silent" and info["cwd"]["test:web"] == "web"
+    assert not any("node_modules" in k for k in info["steps"])
     # cargo's summary is not counted twice by the pytest rule
     assert checks.test_counts("test result: ok. 3 passed; 0 failed; 0 ignored\n")["passed"] == 3
     # edits after the last full check: never PASSED; nothing to check with: UNVERIFIED
@@ -1057,3 +1066,50 @@ def test_code_engine_gpt_findings(tmp_path, monkeypatch):
     assert code.Baselines(store.root / "code_baselines.json").get(p) == {"t::old"}
     (p / ".git" / "refs" / "heads" / "main").write_text("bbb\n")
     assert b.get(p) is None
+
+
+def test_run_checks_nested_suites_sync_and_worktree(tmp_path, monkeypatch):
+    from mevin import code, smart
+    from mevin.store import Store
+    store = Store(tmp_path / "data")
+    p = store.workspace / "mono"
+    (p / "api" / "tests").mkdir(parents=True)
+    (p / "api" / "pyproject.toml").write_text("[project]\nname='a'\n")
+    (p / "api" / "tests" / "test_a.py").write_text("def test_old():\n    assert False\n")
+    (p / "svc" / "tests").mkdir(parents=True)
+    (p / "svc" / "pyproject.toml").write_text("[project]\nname='b'\n")
+    (p / "svc" / "tests" / "test_b.py").write_text("def test_b():\n    assert True\n")
+    t = {x.name: x for x in code.code_tools(store)}
+    run = lambda **a: asyncio.run(t["run_checks"].run({"path": "mono", "steps": ["test"], **a}))
+    first = run()
+    assert '"test:api"' in first and '"test:svc"' in first and "первый прогон" in first, first
+    (p / "svc" / "tests" / "test_b.py").write_text("def test_b():\n    assert False\n")
+    again = run()
+    assert again.startswith("run_checks: FAILED") and "svc/tests/test_b.py::test_b" in again, again  # the later suite still ran
+    # only lint was asked for, a project with tests: not "nothing to check"
+    only = asyncio.run(t["run_checks"].run({"path": "mono", "steps": ["build"]}))
+    assert "команд нет" in only and "не нашёл" not in only
+    assert smart.task_state({"dirty": True}, "run_checks", "{}", "DONE", only)["dirty"]
+
+    # a failed sync with the PC: no check of the old copy
+    class R:
+        def online(self):
+            return ["pc"]
+
+        async def run(self, *a, **k):
+            return "Компьютер «pc» не ответил за 630 с"
+    monkeypatch.setattr(code, "machine_folder", lambda store, m: "")
+    t2 = {x.name: x for x in code.code_tools(store, R())}
+    r = asyncio.run(t2["run_checks"].run({"path": "mono", "machine": "pc"}))
+    assert r.startswith("run_checks: UNVERIFIED") and "старой копии" in r, r
+    # linked worktree: the branch lives in the main .git
+    main_git = tmp_path / "repo" / ".git"
+    (main_git / "worktrees" / "w").mkdir(parents=True)
+    (main_git / "refs" / "heads").mkdir(parents=True)
+    (main_git / "refs" / "heads" / "feat").write_text("c0ffee\n")
+    (main_git / "worktrees" / "w" / "HEAD").write_text("ref: refs/heads/feat\n")
+    (main_git / "worktrees" / "w" / "commondir").write_text("../..\n")
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    (wt / ".git").write_text(f"gitdir: {main_git / 'worktrees' / 'w'}\n")
+    assert code.git_rev(wt) == "c0ffee"

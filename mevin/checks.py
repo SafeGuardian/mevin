@@ -20,17 +20,21 @@ def _read(p: Path) -> str:
         return ""
 
 
-def detect(root: Path) -> dict:
-    """{"languages": [...], "steps": {"build"|"lint"|"test": command}, "why": {...}} from the project's own files."""
-    langs, steps, why = [], {}, {}
+def detect(root: Path, nested: bool = True) -> dict:
+    """{"languages": [...], "steps": {"build"|"lint"|"test"[":part"]: command}, "cwd": {step: subfolder}, "why": {...}}
+    from the project's own files. Each language and each nested project (backend/go.mod, frontend/package.json) gets
+    its own commands: one failing suite does not hide the others, and no shell has to chain them."""
+    langs, steps, why, cwd = [], {}, {}, {}
     seen, group = set(), [""]
 
-    def put(kind, cmd, reason):
-        # The first command of a kind wins within one language; a project in several languages checks each of them.
-        if (kind, group[0]) in seen or (group[0] == "make" and kind in steps):
+    def put(kind, cmd, reason, g=None):
+        # The first command of a kind wins within one language; another language adds its own step.
+        g = g or group[0]
+        if (kind, g) in seen or (g == "make" and any(k.split(":")[0] == kind for k in steps)):
             return
-        seen.add((kind, group[0]))
-        steps[kind], why[kind] = (steps[kind] + " && " + cmd, why[kind] + "; " + reason) if kind in steps else (cmd, reason)
+        seen.add((kind, g))
+        key = kind if kind not in steps else f"{kind}:{g}"
+        steps[key], why[key] = cmd, reason
 
     for f, lang in MARKERS:
         if (root / f).is_file() and lang not in langs:
@@ -41,12 +45,11 @@ def detect(root: Path) -> dict:
             langs.append("python")
         py = ".venv/bin/python" if (root / ".venv" / "bin" / "python").exists() else "python3"
         cfg = _read(root / "pyproject.toml") + _read(root / "setup.cfg")
-        lint = [f"{py} -m compileall -q -x '(^|/)(\\.venv|venv|node_modules|build)/' ."]
+        put("lint", f"{py} -m compileall -q -x '(^|/)(\\.venv|venv|node_modules|build)/' .", "синтаксис .py")
         if "ruff" in cfg or (root / "ruff.toml").exists() or (root / ".ruff.toml").exists():
-            lint.append("ruff check .")
+            put("lint", "ruff check .", "ruff", "ruff")
         if "mypy" in cfg or (root / "mypy.ini").exists():
-            lint.append(f"{py} -m mypy .")
-        put("lint", " && ".join(lint), "синтаксис .py" + (", ruff" if "ruff check" in lint[-1] or len(lint) > 2 else "") + (", mypy" if "mypy" in lint[-1] else ""))
+            put("lint", f"{py} -m mypy .", "mypy", "mypy")
         if (root / "tests").is_dir() or any(root.glob("test_*.py")) or "pytest" in cfg:
             put("test", f"{py} -m pytest -q -p no:cacheprovider", "pytest")
     if "go" in langs:
@@ -103,15 +106,55 @@ def detect(root: Path) -> dict:
         put("build", "make", "Makefile")
         if re.search(r"(?m)^test\s*:", mk):
             put("test", "make test", "цель test в Makefile")
-    return {"languages": langs, "steps": steps, "why": why}
+    if nested and not _one_build(root):
+        for sub in _subprojects(root):
+            rel = sub.relative_to(root).as_posix()
+            info = detect(sub, nested=False)
+            langs += [x for x in info["languages"] if x not in langs]
+            for k, cmd in info["steps"].items():
+                kind, _, part = k.partition(":")
+                key = f"{kind}:{rel}" + (f":{part}" if part else "")
+                steps[key], why[key], cwd[key] = cmd, f"{rel}: {info['why'][k]}", rel
+    return {"languages": langs, "steps": steps, "why": why, "cwd": cwd}
 
 
-def related_tests(root: Path, info: dict, changed: list, index=None) -> str | None:
+SKIP_DIRS = {"node_modules", "venv", ".venv", "build", "dist", "target", "vendor", "out", "__pycache__", "site-packages"}
+
+
+def _one_build(root: Path) -> bool:
+    """The root build already covers its modules: Gradle/Maven multi-module, npm/pnpm workspaces, Cargo or Go workspace."""
+    if (root / "settings.gradle").exists() or (root / "settings.gradle.kts").exists() or (root / "go.work").exists():
+        return True
+    if "<modules>" in _read(root / "pom.xml") or "[workspace]" in _read(root / "Cargo.toml") or (root / "pnpm-workspace.yaml").exists():
+        return True
+    try:
+        return bool(json.loads(_read(root / "package.json") or "{}").get("workspaces"))
+    except ValueError:
+        return False
+
+
+def _subprojects(root: Path, limit: int = 8) -> list:
+    """Folders one or two levels down with their own project file (Makefile alone does not count)."""
+    found = []
+    for d in sorted(root.iterdir()) if root.is_dir() else []:
+        if not d.is_dir() or d.is_symlink() or d.name.startswith(".") or d.name in SKIP_DIRS:
+            continue
+        if any((d / f).is_file() for f, lang in MARKERS if lang != "make"):
+            found.append(d)
+            continue
+        for e in sorted(d.iterdir()):
+            if e.is_dir() and not e.is_symlink() and not e.name.startswith(".") and e.name not in SKIP_DIRS \
+                    and any((e / f).is_file() for f, lang in MARKERS if lang != "make"):
+                found.append(e)
+    return found[:limit]
+
+
+def related_tests(root: Path, info: dict, changed: list, index=None, step: str = "test") -> str | None:
     """A narrower test command for the changed files, or None to run the full suite."""
     changed = [c for c in changed if c]
-    if not changed or "test" not in info["steps"]:
+    if not changed or step not in info["steps"]:
         return None
-    cmd = info["steps"]["test"]
+    cmd = info["steps"][step]
     if "pytest" in cmd:
         tests = set()
         stems = {Path(c).stem for c in changed if c.endswith(".py")}

@@ -359,15 +359,32 @@ def git_rev(root: Path) -> str:
                 if not head.startswith("ref: "):
                     return head
                 ref = head[5:]
-                if (g / ref).is_file():
-                    return (g / ref).read_text("utf-8").strip()
-                for line in (g / "packed-refs").read_text("utf-8").splitlines():
+                common = (g / (g / "commondir").read_text("utf-8").strip()).resolve() if (g / "commondir").is_file() else g
+                for base in dict.fromkeys((g, common)):  # a linked worktree keeps its branches in the main .git
+                    if (base / ref).is_file():
+                        return (base / ref).read_text("utf-8").strip()
+                for line in _read_text(common / "packed-refs").splitlines():
                     if line.endswith(" " + ref):
                         return line.split()[0]
             except OSError:
                 pass
             return ""
     return ""
+
+
+def _read_text(p: Path) -> str:
+    try:
+        return p.read_text("utf-8")
+    except OSError:
+        return ""
+
+
+async def sync_pc(remote, machine: str):
+    """Sync the PC's workspace now; raises when it did not happen (a timeout or a failed sync comes back as text)."""
+    out = await remote.run(machine, "", "", 600, kind="sync")
+    if not re.search(r"\[код выхода 0\]\s*$", out or ""):
+        raise RuntimeError((out or "нет ответа").strip()[-300:])
+    _synced[machine] = time.time()
 
 
 class Baselines:
@@ -444,10 +461,7 @@ async def project_dir(store, path: str, machine: str = "", remote=None, fresh: b
             note = f"⚠ ПК «{machine}» не в сети: работаю с копией с последней синхронизации, на ПК файлы могут быть новее."
         elif remote is not None and (fresh or time.time() - _synced.get(machine, 0) > 20):
             try:
-                out = await remote.run(machine, "", "", 600, kind="sync")
-                if not re.search(r"\[код выхода 0\]\s*$", out or ""):
-                    raise RuntimeError((out or "нет ответа").strip()[-300:])  # a timeout or a failed sync is text, not an error
-                _synced[machine] = time.time()
+                await sync_pc(remote, machine)
             except Exception as e:
                 note = f"⚠ Синхронизация с ПК «{machine}» не прошла ({e}): индекс и файлы могут быть устаревшими, проверь через pc_exec или pc_sync."
         rel = rel[len("workspace/"):] if rel.startswith("workspace/") else rel
@@ -659,8 +673,7 @@ def code_tools(store, remote=None, shell: bool = True) -> list:
         sync = ""
         if m and remote is not None and m in remote.online():
             try:
-                await remote.run(m, "", "", 600, kind="sync")
-                _synced[m] = time.time()
+                await sync_pc(remote, m)
                 sync = f"\nСинхронизировано с ПК {m}."
             except Exception as e:
                 sync = f"\n⚠ Синхронизация с ПК {m} не прошла ({e}): на ПК изменения появятся при следующей синхронизации (pc_sync)."
@@ -711,7 +724,7 @@ def code_tools(store, remote=None, shell: bool = True) -> list:
         info = checks.detect(root)
         st = ix.update(root)
         from . import lsp
-        body = {"languages": info["languages"], "language_servers": lsp.available(), "steps": info["steps"], "why": info["why"], "code_files": st["files"],
+        body = {"languages": info["languages"], "language_servers": lsp.available(), "steps": info["steps"], "cwd": info["cwd"], "why": info["why"], "code_files": st["files"],
                 "where": f"ПК {a['machine']}" if a.get("machine") else "сервер"}
         return json.dumps(body, ensure_ascii=False, indent=1)
 
@@ -723,49 +736,73 @@ def code_tools(store, remote=None, shell: bool = True) -> list:
         if not m and not shell:
             return "run_checks: UNVERIFIED — терминал на сервере выключен в настройках, команды проверки здесь не запускаются."
         root, _ = await prep(a, fresh=bool(m))  # the PC must build what was just edited here
+        if m and notes["last"]:
+            note, notes["last"] = notes["last"], ""
+            return f"run_checks: UNVERIFIED — {note.lstrip('⚠ ')} Проверка на ПК шла бы по старой копии, поэтому не запускалась."
         info = checks.detect(root)
         want = [x for x in (a.get("steps") or ["build", "lint", "test"]) if x in ("build", "lint", "test")]
-        steps = {k: info["steps"][k] for k in want if k in info["steps"]}
+        steps = {k: v for k, v in info["steps"].items() if k.split(":")[0] in want}
+        dirs = dict(info.get("cwd") or {})
         scope = "full"
         if a.get("command"):
-            steps, scope = {"custom": a["command"]}, "custom"  # may run one test: says nothing about the rest
-        if a.get("scope") == "related" and "test" in steps:
-            rel = checks.related_tests(root, info, list(a.get("files") or _changed.get(str(root), [])))
-            if rel:
-                steps["test"], scope = rel, "related"
+            steps, dirs, scope = {"custom": a["command"]}, {}, "custom"  # may run one test: says nothing about the rest
+        if a.get("scope") == "related":
+            changed = list(a.get("files") or _changed.get(str(root), []))
+            for k in [k for k in steps if k.split(":")[0] == "test"]:
+                sub = dirs.get(k, "")
+                mine = [c[len(sub) + 1:] for c in changed if c.startswith(sub + "/")] if sub else changed
+                rel = checks.related_tests(root / sub, info, mine, step=k) if mine else None
+                if rel:
+                    steps[k], scope = rel, "related"
+                elif sub and changed and not mine:
+                    steps.pop(k)  # nothing changed in that nested project
+                    scope = "related"
         if m:
             from .remote import dangerous
             bad = [c for c in steps.values() if dangerous(c)]
             if bad:
                 return f"run_checks: UNVERIFIED — команда «{bad[0][:200]}» опасна; на ПК её можно выполнить только через pc_exec с подтверждением владельца."
+        if not steps and info["steps"]:
+            return (f"run_checks: UNVERIFIED — для шагов {', '.join(want)} команд нет (есть: {', '.join(info['steps'])}). "
+                    "Запусти run_checks без steps= или передай command=….")
         if not steps:
             return ("run_checks: UNVERIFIED — не нашёл, как собирать и тестировать проект (нет pyproject/go.mod/package.json/Cargo.toml/pom.xml/CMakeLists/Makefile). "
                     "Передай command=… с командой проверки.")
-        results, timeout = [], max(10, min(int(a.get("timeout") or 600), 1800))
-        for kind, cmd in steps.items():
+        results, timeout, broken = [], max(10, min(int(a.get("timeout") or 600), 1800)), set()
+        for key, cmd in steps.items():
+            kind, sub = ("test" if key == "custom" else key.split(":")[0]), dirs.get(key, "")
+            if sub in broken:
+                continue  # tests of a project that does not build only repeat its errors
             t0 = checks.now()
-            code, out = await run_step(root, m, cmd, timeout)
-            results.append(checks.summarize("test" if kind == "custom" else kind, cmd, code, out, checks.now() - t0, root))
-            if kind == "build" and results[-1]["status"] != "PASSED":
-                break  # tests of a project that does not build only repeat its errors
+            code, out = await run_step(root / sub, m, cmd, timeout)
+            r = checks.summarize(kind, cmd, code, out, checks.now() - t0, root / sub)
+            r["kind"], r["step"] = kind, key
+            results.append(r)
+            if kind == "build" and r["status"] != "PASSED":
+                broken.add(sub)
         known = baselines.get(root)
-        for r in results:
-            if r["step"] != "test" or r["status"] != "FAILED" or not r.get("failed_tests"):
-                continue
-            if known is None and not _changed.get(str(root)):
-                known = set(r["failed_tests"])
-                baselines.put(root, known)  # no edits yet: these failures are the project's own
+        tests = [r for r in results if r["kind"] == "test"]
+        failed_all = {(dirs.get(r["step"], ""), t) for r in tests for t in r.get("failed_tests") or []}
+        failed_all = {f"{d}/{t}" if d else t for d, t in failed_all}
+        red = [r for r in tests if r["status"] == "FAILED" and r.get("failed_tests")]
+        if red and known is None and not _changed.get(str(root)):
+            known = failed_all
+            baselines.put(root, known)  # no edits yet: these failures are the project's own
+            for r in red:
                 r["baseline"] = "первый прогон до правок: эти падения были до тебя, их исправление не обязательно"
-            elif known is not None:
-                if scope == "full":
-                    baselines.put(root, known & set(r["failed_tests"]))  # fixed ones are no longer exempt
-                r["preexisting"] = sorted(set(r["failed_tests"]) & known)
-                r["new_failures"] = sorted(set(r["failed_tests"]) - known)
-                if not r["new_failures"] and r["failed"] <= len(known):
+        elif red and known is not None:
+            if scope == "full":
+                baselines.put(root, known & failed_all)  # fixed ones are no longer exempt
+            for r in red:
+                d = dirs.get(r["step"], "")
+                mine = {f"{d}/{t}" if d else t for t in r["failed_tests"]}
+                r["preexisting"] = sorted(mine & known)
+                r["new_failures"] = sorted(mine - known)
+                if not r["new_failures"] and r["failed"] <= len(mine & known):
                     r["status"] = "PASSED"
                     r["note"] = "упали только тесты, которые падали до правок"
-        if scope == "full" and (known is not None or not _changed.get(str(root))) and any(
-                r["step"] == "test" and r["status"] == "PASSED" and not r.get("failed") for r in results):
+        if scope == "full" and tests and (known is not None or not _changed.get(str(root))) and all(
+                r["status"] == "PASSED" and not r.get("failed") for r in tests):
             baselines.put(root, set())
         status = checks.overall(results)
         if status == "PASSED" and scope == "full" and set(want) >= {"build", "lint", "test"}:
@@ -773,7 +810,7 @@ def code_tools(store, remote=None, shell: bool = True) -> list:
         parts = []
         for r in results:
             x = r["status"]
-            if r["step"] == "test" and ("passed" in r):
+            if r["kind"] == "test" and ("passed" in r):
                 x += f" {r['passed']} ok/{r['failed']} упало"
             parts.append(f"{r['step']} {x}")
         head = f"run_checks: {status} ({scope}{where(a)}) — " + ", ".join(parts)
@@ -806,7 +843,7 @@ def code_tools(store, remote=None, shell: bool = True) -> list:
                   "сколько тестов прошло и упало, какие именно, и ошибки файл:строка: сообщение. scope=related — только тесты, связанные с изменёнными файлами "
                   "(после правки); перед итогом задачи — полный прогон. Работает на сервере и на ПК (machine=).",
                   {**base, "scope": P("string", "full (по умолчанию) или related"), "files": {"type": "array", "items": {"type": "string"}, "description": "Изменённые файлы для scope=related"},
-                   "steps": {"type": "array", "items": {"type": "string"}, "description": "Подмножество build, lint, test"},
+                   "steps": {"type": "array", "items": {"type": "string"}, "description": "Подмножество build, lint, test (с вложенными проектами)"},
                    "command": P("string", "Своя команда проверки вместо найденных"), "timeout": P("integer", "Секунд на шаг, до 1800")},
                   ["path"], warned(run_checks)),
         make_tool("code_deps", "Граф импортов проекта: что импортирует файл, кто импортирует его, какие библиотеки. Без file — все связи между файлами.",
