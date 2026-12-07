@@ -858,3 +858,28 @@ def test_code_refs_qualified_and_pc_offline_note(tmp_path):
     t = {x.name: x for x in code.code_tools(store, Off())}
     out = asyncio.run(t["code_symbols"].run({"path": "", "machine": "ai-agent-server"}))
     assert out.startswith("⚠ ПК") and "X" in out, out
+
+
+def test_apply_patch_review_cases(tmp_path):
+    import pytest
+    from mevin import patch
+    b = tmp_path
+    (b / "a.py").write_text("x = 1\n" + "\n".join(f"y{i} = {i}" for i in range(60)) + "\nx = 1\n")
+    with pytest.raises(patch.PatchError):  # identical block 60 lines away is not silently used
+        patch.apply(b, "--- a/a.py\n+++ b/a.py\n@@ -62,1 +62,1 @@\n-x = 2\n+x = 3\n")
+    with pytest.raises(patch.PatchError):
+        patch.apply(b, "--- a/a.py\n+++ b/a.py\n@@ -1,1 +1,1 @@\n-x = 9\n+x = 3\n")
+    r = patch.apply(b, "--- a/a.py\n+++ b/a.py\n@@ -3,1 +3,1 @@\n-x = 1\n+x = 3\n")  # wrong line, but within the fuzz window
+    assert not r["errors"] and (b / "a.py").read_text().startswith("x = 3\n")
+    (b / "d.py").write_text("A = 1\nB = 2\n")
+    with pytest.raises(patch.PatchError):  # stale deletion
+        patch.apply(b, "--- a/d.py\n+++ /dev/null\n@@ -1,1 +0,0 @@\n-A = 1\n")
+    assert (b / "d.py").exists()
+    with pytest.raises(patch.PatchError):  # truncated hunk
+        patch.apply(b, "--- a/d.py\n+++ b/d.py\n@@ -1,2 +1,2 @@\n-A = 1\n-B = 2\n+A = 5\n")
+    assert (b / "d.py").read_text() == "A = 1\nB = 2\n"
+    outside = tmp_path.parent / f"{tmp_path.name}-victim"
+    outside.write_text("keep")
+    (b / ".d.py.mevin-tmp").symlink_to(outside)
+    patch.apply(b, "--- a/d.py\n+++ b/d.py\n@@ -1,2 +1,2 @@\n-A = 1\n+A = 5\n B = 2\n")
+    assert outside.read_text() == "keep" and (b / "d.py").read_text() == "A = 5\nB = 2\n"

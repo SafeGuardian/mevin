@@ -7,12 +7,16 @@ import difflib
 import json
 import os
 import re
+import tempfile
 from pathlib import Path
 
 from . import code
 from .store import safe_rel
 
 HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+
+FUZZ = 30  # how far a hunk may sit from its @@ line, after the shift of earlier hunks
 
 
 class PatchError(ValueError):
@@ -47,6 +51,7 @@ def parse(diff: str) -> list:
                 raise PatchError("Нет заголовков --- a/файл и +++ b/файл перед @@")
             hunk = (int(m.group(1)), [])
             cur["hunks"].append(hunk)
+            cur.setdefault("counts", []).append((int(m.group(2) or 1), int(m.group(4) or 1)))
         elif hunk is not None and ln[:1] in (" ", "-", "+"):
             hunk[1].append((ln[0], ln[1:]))
         elif hunk is not None and ln == "":
@@ -59,6 +64,11 @@ def parse(diff: str) -> list:
             while body and body[-1][0] == "~":
                 body.pop()  # blank lines after a hunk separate files, they are not context
             f["hunks"][k] = (start, [(" " if op == "~" else op, t) for op, t in body])
+            want_old, want_new = f["counts"][k]
+            got_old, got_new = sum(op != "+" for op, _ in f["hunks"][k][1]), sum(op != "-" for op, _ in f["hunks"][k][1])
+            if got_old < want_old or got_new < want_new:
+                raise PatchError(f"{f['new'] or f['old']}: блок {k + 1} (@@ -{start}) обрезан — в заголовке {want_old}/{want_new} строк, "
+                                 f"в теле {got_old}/{got_new}. Пришли патч целиком.")
     if not files:
         raise PatchError("Не нашёл ни одного файла в патче: нужен unified diff с --- a/путь, +++ b/путь и блоками @@")
     return files
@@ -72,7 +82,11 @@ def _find(lines: list, block: list, hint: int) -> int:
     if not hits:
         strip = [x.rstrip() for x in block]
         hits = [j for j in range(len(lines) - len(block) + 1) if [x.rstrip() for x in lines[j:j + len(block)]] == strip]
-    return min(hits, key=lambda j: abs(j - hint)) if hits else -1
+    near = [j for j in hits if abs(j - hint) <= FUZZ]
+    if hits and not near:
+        raise PatchError(f"такой блок есть только в строке {hits[0] + 1}, а патч указывает на {hint + 1}: место изменилось или номер @@ неверный. "
+                         "Перечитай файл и пересобери патч")
+    return min(near, key=lambda j: abs(j - hint)) if near else -1
 
 
 def apply_hunks(text: str, hunks: list, path: str) -> str:
@@ -81,7 +95,10 @@ def apply_hunks(text: str, hunks: list, path: str) -> str:
     for n, (start, body) in enumerate(hunks, 1):
         old = [t for op, t in body if op != "+"]
         new = [t for op, t in body if op != "-"]
-        j = _find(lines, old, start - 1 + shift)
+        try:
+            j = _find(lines, old, start - 1 + shift)
+        except PatchError as e:
+            raise PatchError(f"{path}: блок {n} (@@ -{start}): {e}.") from None
         if j < 0:
             first = next((t for op, t in body if op != "+" and t.strip()), "")
             near = [k + 1 for k, x in enumerate(lines) if first and x.strip() == first.strip()][:3]
@@ -147,6 +164,8 @@ def plan(base: Path, diff: str) -> list:
             raise PatchError(f"Нет файла {fp['old']}")
         text = src.read_text("utf-8", errors="replace")
         if fp["new"] is None:
+            if fp["hunks"] and apply_hunks(text, fp["hunks"], rel).strip():
+                raise PatchError(f"{rel}: патч удаляет файл, но его содержимое не совпадает с текущим — файл изменился. Перечитай его.")
             out.append((fp["old"], text, None))
             continue
         new = apply_hunks(text, fp["hunks"], rel)
@@ -166,11 +185,16 @@ def _put(f: Path, text: str | None):
         f.unlink(missing_ok=True)
         return
     f.parent.mkdir(parents=True, exist_ok=True)
-    tmp = f.with_name(f".{f.name}.mevin-tmp")
-    tmp.write_text(text, "utf-8")
-    if f.exists():
-        os.chmod(tmp, f.stat().st_mode)
-    os.replace(tmp, f)
+    fd, tmp = tempfile.mkstemp(dir=f.parent, prefix=f".{f.name}.", suffix=".mevin")  # O_EXCL: a planted link cannot redirect it
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as h:
+            h.write(text)
+        if f.exists() and not f.is_symlink():
+            os.chmod(tmp, f.stat().st_mode & 0o7777)
+        os.replace(tmp, f)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
 
 
 def apply(base: Path, diff: str, check: bool = True) -> dict:
