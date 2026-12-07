@@ -457,6 +457,8 @@ def build_tools(store: Store) -> list:
         else:
             store.file_put(folder, rest, t2.encode())
         line = t[:t.find(old)].count("\n") + 1
+        from .code import note_change
+        note_change(f)
         return f"Изменено: {a['path']}, строка {line} ({n if a.get('replace_all') else 1} замен)" + await check_file(f, s.get("autoTest", True))
 
     async def workspace_usage(a):
@@ -577,6 +579,8 @@ def build_tools(store: Store) -> list:
             store._write(f, data)
         else:
             store.file_put(folder, rest, data.encode())
+        from .code import note_change
+        note_change(f)
         return f"Записано: {a['path']} ({len(data)} символов)" + await check_file(f, s.get("autoTest", True))
 
     async def fs_mkdir(a):

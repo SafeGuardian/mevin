@@ -883,3 +883,56 @@ def test_apply_patch_review_cases(tmp_path):
     (b / ".d.py.mevin-tmp").symlink_to(outside)
     patch.apply(b, "--- a/d.py\n+++ b/d.py\n@@ -1,2 +1,2 @@\n-A = 1\n+A = 5\n B = 2\n")
     assert outside.read_text() == "keep" and (b / "d.py").read_text() == "A = 5\nB = 2\n"
+
+
+def test_checks_detect_and_parse(tmp_path):
+    from mevin import checks
+    (tmp_path / "go.mod").write_text("module x\n")
+    info = checks.detect(tmp_path)
+    assert info["steps"]["test"] == "go test ./..." and "go" in info["languages"]
+    a = tmp_path / "app"
+    a.mkdir()
+    (a / "build.gradle").write_text("plugins { id 'com.android.application' }\n")
+    (a / "gradlew").write_text("")
+    assert checks.detect(a)["steps"]["test"] == "./gradlew -q testDebugUnitTest"
+    out = "./main.go:5:2: undefined: foo\n--- FAIL: TestAdd (0.00s)\nFAIL\tx\t0.1s\n"
+    r = checks.summarize("test", "go test ./...", 1, out, 0.2)
+    assert r["status"] == "FAILED" and r["failed_tests"] == ["TestAdd"] and r["diagnostics"][0]["file"] == "./main.go"
+    rust = "error[E0425]: cannot find value `y`\n --> src/main.rs:3:5\n"
+    assert checks.diagnostics(rust)[0] == {"file": "src/main.rs", "line": 3, "col": 5, "severity": "error", "message": "cannot find value `y`"}
+    ts = "src/a.ts(3,5): error TS2304: Cannot find name 'x'.\n"
+    assert checks.diagnostics(ts)[0]["line"] == 3
+    py = "FAILED tests/test_a.py::test_x - assert 1 == 2\n1 failed, 3 passed in 0.1s\n"
+    c = checks.test_counts(py)
+    assert c["passed"] == 3 and c["failed"] == 1 and c["failed_tests"] == ["tests/test_a.py::test_x"]
+    assert checks.overall([]) == "UNVERIFIED" and checks.is_test("pkg/foo_test.go") and not checks.is_test("pkg/foo.go")
+
+
+def test_run_checks_baseline_related_and_state(tmp_path):
+    import asyncio
+    from mevin import code, smart
+    from mevin.store import Store
+    store = Store(tmp_path / "data")
+    p = store.workspace / "proj"
+    (p / "tests").mkdir(parents=True)
+    (p / "pyproject.toml").write_text("[project]\nname='p'\n")
+    (p / "calc.py").write_text("def add(a, b):\n    return a + b\n")
+    (p / "other.py").write_text("def z():\n    return 0\n")
+    (p / "tests" / "test_calc.py").write_text("from calc import add\n\ndef test_add():\n    assert add(1, 2) == 3\n\ndef test_old():\n    assert False\n")
+    (p / "tests" / "test_other.py").write_text("from other import z\n\ndef test_z():\n    assert z() == 0\n")
+    t = {x.name: x for x in code.code_tools(store)}
+    run = lambda **a: asyncio.run(t["run_checks"].run({"path": "proj", "steps": ["test"], **a}))
+    first = run()
+    assert first.startswith("run_checks: FAILED") and "первый прогон" in first  # baseline: test_old was already red
+    r = asyncio.run(t["apply_patch"].run({"path": "proj", "patch": "--- a/calc.py\n+++ b/calc.py\n@@ -1,2 +1,2 @@\n def add(a, b):\n-    return a + b\n+    return b + a\n"}))
+    assert "применён" in r
+    rel = run(scope="related")
+    assert "(related" in rel and "test_other" not in rel.split("\n", 1)[1].split('"command"')[1].split("\n")[0]
+    assert rel.startswith("run_checks: PASSED"), rel  # only the pre-existing failure
+    st = smart.task_state({}, "apply_patch", '{"path": "proj", "patch": "--- a/tests/test_calc.py\\n+++ b/tests/test_calc.py\\n"}', "DONE", "Патч применён")
+    assert st["dirty"] and st["tests_touched"] == ["tests/test_calc.py"]
+    st = smart.task_state(st, "run_checks", '{"path": "proj"}', "DONE", "run_checks: FAILED (full) — test FAILED 1 ok/1 упало")
+    assert st["failed"] and smart.checks_verdict(st)["status"] == smart.FAILED
+    st = smart.task_state(st, "run_checks", '{"path": "proj"}', "DONE", "run_checks: PASSED (full) — test PASSED")
+    assert not st["dirty"] and smart.checks_verdict(st) is None and not st["failed"]
+    assert "тесты" in smart.state_note(None, "", 0, 1000, task=st)

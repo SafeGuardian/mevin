@@ -3,6 +3,7 @@ only for files whose size or mtime changed. Python is parsed with ast; other lan
 mevin[code] is installed, otherwise with regular expressions (definitions only, references by word)."""
 import ast
 import asyncio
+import json
 import os
 import re
 import sqlite3
@@ -341,6 +342,17 @@ from .tools import P, make_tool  # noqa: E402
 
 _indexes: dict = {}
 _synced: dict = {}
+_changed: dict = {}  # project root -> files changed since the last full green run_checks
+_baseline: dict = {}  # project root -> tests that already failed in the first run, before the agent's edits
+
+
+def note_change(f: Path):
+    """fs_edit/fs_write report edits here, so related tests and the baseline know about them."""
+    f = f.resolve()
+    for d in f.parents:
+        if str(d) in _changed or any((d / m).exists() for m in (".git", "pyproject.toml", "go.mod", "package.json", "Cargo.toml")):
+            _changed.setdefault(str(d), set()).add(f.relative_to(d).as_posix())
+            return
 
 
 def index_of(store) -> Index:
@@ -503,8 +515,96 @@ def code_tools(store, remote=None) -> list:
                 sync = f"\n⚠ Синхронизация с ПК {m} не прошла ({e}): на ПК изменения появятся при следующей синхронизации (pc_sync)."
         elif m:
             sync = f"\n⚠ ПК {m} сейчас не в сети: изменения уйдут на него при подключении."
+        _changed.setdefault(str(root), set()).update(p for p, *_ in r["files"])
         rows = "\n".join(f"  {p}: {kind} +{plus} −{minus}" for p, plus, minus, kind in r["files"])
-        return f"Патч применён{where(a)}, синтаксис проверен:\n{rows}{sync}"
+        return f"Патч применён{where(a)}, синтаксис проверен:\n{rows}{sync}\nТесты по изменённым файлам: run_checks scope=related; перед итогом — полный run_checks."
+
+    async def run_step(root: Path, machine: str, cmd: str, timeout: int) -> tuple:
+        """(exit code or None on timeout, output) for one command in the project folder, on the PC or this server's machine."""
+        if machine:
+            folder = machine_folder(store, machine) or ""
+            base = (store.workspace / folder).resolve() if folder else store.workspace.resolve()
+            cwd = root.relative_to(base).as_posix() if root != base else ""
+            out = await remote.run(machine, cmd, cwd, timeout)
+            m = re.search(r"\n\[код выхода (-?\d+)\]$", out)
+            return (int(m[1]) if m else None), (out[:m.start()] if m else out)
+        from .shells import shell_env
+        from .vm import vm_command, vm_guard, vm_ready
+        env, command = shell_env(store), cmd
+        ws = store.workspace.resolve()
+        if ws in (root, *root.parents) and vm_ready(store):
+            await vm_guard(store)
+            command, extra = vm_command(store, cmd, root.relative_to(ws).as_posix())
+            env.update(extra)
+        p = await asyncio.create_subprocess_shell(command, cwd=root, env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+        try:
+            out, _ = await asyncio.wait_for(p.communicate(), timeout)
+        except asyncio.TimeoutError:
+            p.kill()
+            return None, f"Не уложилось в {timeout} с"
+        return p.returncode, out.decode(errors="replace")
+
+    async def project_info(a):
+        from . import checks
+        root, _ = await prep(a)
+        info = checks.detect(root)
+        st = ix.update(root)
+        body = {"languages": info["languages"], "steps": info["steps"], "why": info["why"], "code_files": st["files"],
+                "where": f"ПК {a['machine']}" if a.get("machine") else "сервер"}
+        return json.dumps(body, ensure_ascii=False, indent=1)
+
+    async def run_checks(a):
+        from . import checks
+        m = a.get("machine") or ""
+        if m and (remote is None or m not in remote.online()):
+            return f"run_checks: UNVERIFIED — ПК «{m}» не в сети, проверить на нём нельзя."
+        root, _ = await prep(a)
+        info = checks.detect(root)
+        want = [x for x in (a.get("steps") or ["build", "lint", "test"]) if x in ("build", "lint", "test")]
+        steps = {k: info["steps"][k] for k in want if k in info["steps"]}
+        if a.get("command"):
+            steps = {"custom": a["command"]}
+        scope = "full"
+        if a.get("scope") == "related" and "test" in steps:
+            rel = checks.related_tests(root, info, list(a.get("files") or _changed.get(str(root), [])))
+            if rel:
+                steps["test"], scope = rel, "related"
+        if not steps:
+            return ("run_checks: UNVERIFIED — не нашёл, как собирать и тестировать проект (нет pyproject/go.mod/package.json/Cargo.toml/pom.xml/CMakeLists/Makefile). "
+                    "Передай command=… с командой проверки.")
+        results, timeout = [], max(10, min(int(a.get("timeout") or 600), 1800))
+        for kind, cmd in steps.items():
+            t0 = checks.now()
+            code, out = await run_step(root, m, cmd, timeout)
+            results.append(checks.summarize("test" if kind == "custom" else kind, cmd, code, out, checks.now() - t0, root))
+            if kind == "build" and results[-1]["status"] != "PASSED":
+                break  # tests of a project that does not build only repeat its errors
+        known = _baseline.get(str(root))
+        for r in results:
+            if r["step"] != "test" or r["status"] != "FAILED" or not r.get("failed_tests"):
+                continue
+            if known is None and not _changed.get(str(root)):
+                _baseline[str(root)] = known = set(r["failed_tests"])  # no edits yet: these failures are the project's own
+                r["baseline"] = "первый прогон до правок: эти падения были до тебя, их исправление не обязательно"
+            elif known is not None:
+                r["preexisting"] = sorted(set(r["failed_tests"]) & known)
+                r["new_failures"] = sorted(set(r["failed_tests"]) - known)
+                if not r["new_failures"] and r["failed"] <= len(known):
+                    r["status"] = "PASSED"
+                    r["note"] = "упали только тесты, которые падали до правок"
+        if known is None and not _changed.get(str(root)) and any(r["step"] == "test" and r["status"] == "PASSED" for r in results):
+            _baseline[str(root)] = set()
+        status = checks.overall(results)
+        if status == "PASSED" and scope == "full" and set(want) >= {"build", "lint", "test"}:
+            _changed.pop(str(root), None)
+        parts = []
+        for r in results:
+            x = r["status"]
+            if r["step"] == "test" and ("passed" in r):
+                x += f" {r['passed']} ok/{r['failed']} упало"
+            parts.append(f"{r['step']} {x}")
+        head = f"run_checks: {status} ({scope}{where(a)}) — " + ", ".join(parts)
+        return head + "\n" + json.dumps({"status": status, "scope": scope, "results": results}, ensure_ascii=False, indent=1)
 
     mp = {"machine": P("string", "Компьютер пользователя из pc_list, если проект у него (путь — внутри его workspace)")}
     base = {"path": P("string", "Папка проекта, например workspace/proj"), **mp}
@@ -521,6 +621,15 @@ def code_tools(store, remote=None) -> list:
                   "иначе конфликт и ничего не пишется. После записи проверяется синтаксис, при ошибке все файлы откатываются. "
                   "Одну небольшую замену проще сделать через fs_edit.",
                   {**base, "patch": P("string", "Текст unified diff")}, ["path", "patch"], warned(apply_patch)),
+        make_tool("project_info", "Что за проект: языки и команды сборки, линтера и тестов, найденные по его файлам (pyproject, go.mod, package.json, Cargo.toml, pom.xml, Gradle, CMake, Makefile).",
+                  base, ["path"], warned(project_info)),
+        make_tool("run_checks", "Собрать, проверить линтером и протестировать проект; ответ — статус PASSED/FAILED/UNVERIFIED и JSON: код выхода, время, "
+                  "сколько тестов прошло и упало, какие именно, и ошибки файл:строка: сообщение. scope=related — только тесты, связанные с изменёнными файлами "
+                  "(после правки); перед итогом задачи — полный прогон. Работает на сервере и на ПК (machine=).",
+                  {**base, "scope": P("string", "full (по умолчанию) или related"), "files": {"type": "array", "items": {"type": "string"}, "description": "Изменённые файлы для scope=related"},
+                   "steps": {"type": "array", "items": {"type": "string"}, "description": "Подмножество build, lint, test"},
+                   "command": P("string", "Своя команда проверки вместо найденных"), "timeout": P("integer", "Секунд на шаг, до 1800")},
+                  ["path"], warned(run_checks)),
         make_tool("code_deps", "Граф импортов проекта: что импортирует файл, кто импортирует его, какие библиотеки. Без file — все связи между файлами.",
                   {**base, "file": P("string", "Файл внутри проекта")}, ["path"], warned(code_deps)),
     ]

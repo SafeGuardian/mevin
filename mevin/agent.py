@@ -1020,12 +1020,13 @@ class Runner:
                         self.set_msg(chat_id, a["id"], notice="Проверяю результат…")
                         ms = self.store.chat(chat_id)["messages"]
                         start = run_start - 1 if run_start and ms[run_start - 1]["role"] == "user" else run_start
-                        v = await smart.verify(s, ms[start:], self.store.chat(chat_id).get("plan"), r["content"],
-                                               task=(ms[start].get("content") or "")[:6000] if start < run_start else "")
+                        v = smart.checks_verdict(self.store.chat(chat_id).get("task")) or await smart.verify(
+                            s, ms[start:], self.store.chat(chat_id).get("plan"), r["content"],
+                            task=smart.task_with_checks((ms[start].get("content") or "")[:6000] if start < run_start else "", self.store.chat(chat_id).get("task")))
                         if v["status"] == smart.UNVERIFIED and not unverified:
                             unverified = True  # one more try: a flaky judge call should not leave the result unchecked
                             v = await smart.verify(s, ms[start:], self.store.chat(chat_id).get("plan"), r["content"],
-                                                   task=(ms[start].get("content") or "")[:6000] if start < run_start else "")
+                                                   task=smart.task_with_checks((ms[start].get("content") or "")[:6000] if start < run_start else "", self.store.chat(chat_id).get("task")))
                         missing = v["missing"] if v["status"] == smart.FAILED else []
                         self.set_msg(chat_id, a["id"], notice="", verification=v["status"], **({"verifyNote": v["reason"]} if v.get("reason") else {}))
                         if missing:

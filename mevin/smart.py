@@ -3,6 +3,7 @@ loop detection, a critic before "done", an optional bigger planner model and a p
 import json
 import logging
 import re
+from pathlib import Path
 from datetime import datetime
 
 log = logging.getLogger("mirage.smart")
@@ -191,7 +192,7 @@ def state_note(plan: list | None, tips: str, used: int, budget: int, extra: str 
     """Per-step state that changes often. It goes at the end of the last message, not into the system prompt,
     so the long prefix stays byte-identical between steps. Empty while there is nothing worth saying."""
     task = task or {}
-    if not plan and not extra and not task.get("facts") and not task.get("failed") and not task.get("where") and used < budget * 0.5:
+    if not plan and not extra and not any(task.get(k) for k in ("facts", "failed", "where", "checks", "dirty", "tests_touched")) and used < budget * 0.5:
         return ""
     out = ["[Состояние — служебная заметка, не от пользователя]", f"Сейчас {datetime.now().strftime('%H:%M')}. Контекст занят на {min(99, used * 100 // max(1, budget))}%"
            + (" — скоро будет сжатие: держи важное в плане (plan_update)." if used > budget * 0.7 else ".")]
@@ -207,6 +208,12 @@ def state_note(plan: list | None, tips: str, used: int, budget: int, extra: str 
         w = task["where"]
         out.append(f"Работа идёт на компьютере пользователя «{w['machine']}»" + (f", папка {w['path']}" if w.get("path") else "")
                    + f": продолжай там (machine={w['machine']} в pc_exec, code_*, apply_patch), не начинай заново на сервере.")
+    if task.get("checks"):
+        out.append(f"Последняя проверка: {task['checks']['summary']}")
+    if task.get("dirty"):
+        out.append("Код менялся после последней полной проверки: перед итогом запусти run_checks (без scope) и исправь новые падения.")
+    if task.get("tests_touched"):
+        out.append("Ты менял существующие тесты: " + ", ".join(task["tests_touched"]) + ". Не ослабляй и не удаляй проверки, чтобы тесты прошли; объясни каждое изменение в итоге.")
     if task.get("facts"):
         out += ["Уже сделано и подтверждено инструментами (не повторяй без причины):", "\n".join(f"- {f}" for f in task["facts"])]
     if task.get("failed"):
@@ -314,6 +321,26 @@ async def verify(s: dict, messages: list, plan: list | None, final: str, task: s
     return {"status": FAILED, "missing": missing or ["Проверяющий считает задачу невыполненной, но не уточнил, что именно: перепроверь результат."]}
 
 
+def checks_verdict(task: dict | None) -> dict | None:
+    """A failed run_checks decides the verdict without asking the critic: the build or tests are red."""
+    c = (task or {}).get("checks") or {}
+    if c.get("status") == FAILED:
+        return {"status": FAILED, "missing": [f"Проверки не проходят: {c.get('summary', '')}. Исправь ошибки и запусти run_checks снова."]}
+    return None
+
+
+def task_with_checks(task: str, state: dict | None) -> str:
+    """The task for the critic plus what the Code Engine knows: check status, unchecked edits, changed tests."""
+    st, extra = state or {}, []
+    if st.get("checks"):
+        extra.append(f"Последний run_checks: {st['checks']['summary']}")
+    if st.get("dirty"):
+        extra.append("После последних правок кода полная проверка (run_checks) не запускалась.")
+    if st.get("tests_touched"):
+        extra.append("Агент изменил существующие тесты: " + ", ".join(st["tests_touched"]) + " — проверь, что проверки не ослаблены.")
+    return task + ("\n\n[Данные Code Engine]\n" + "\n".join(extra) if extra else "")
+
+
 async def critic(s: dict, messages: list, plan: list | None, final: str, task: str = "") -> list:
     """What is still missing; empty when PASSED or UNVERIFIED (use verify() to tell those apart)."""
     return (await verify(s, messages, plan, final, task))["missing"]
@@ -335,6 +362,10 @@ def task_state(task: dict | None, name: str, args: str, status: str, text: str) 
         d = {}
     if isinstance(d, dict) and d.get("machine") and status == "DONE":
         t["where"] = {"machine": str(d["machine"])[:60], "path": str(d.get("path") or d.get("cwd") or (t.get("where") or {}).get("path") or "")[:200]}
+    if isinstance(d, dict) and status == "DONE":
+        _code_state(t, name, d, text or "")
+    if name == "run_checks" and status == "DONE" and re.match(r"run_checks: FAILED", text or ""):
+        status = "ERROR"
     if status == "DONE" and re.match(r"exit (?!0\b)-?\d+", text or ""):
         status = "ERROR"  # shell_exec reports a failed command as a normal result starting with its exit code
     if status == "DONE" and name not in ("plan_update", "message_user", "wait", "ask_user"):
@@ -346,6 +377,34 @@ def task_state(task: dict | None, name: str, args: str, status: str, text: str) 
         t["facts"] = [f for f in t.get("facts") or [] if not f.startswith(f"{name}({a})")]
         t["failed"] = ([f for f in t.get("failed") or [] if not f.startswith(f"{name}({a})")] + [f"{name}({a}) → {head}"])[-4:]
     return t
+
+
+def _code_state(t: dict, name: str, d: dict, text: str):
+    """Code Engine part of the task state: the last check result, edits not checked yet, existing tests the agent changed."""
+    from .checks import is_test
+    from .code import lang_of
+    paths = []
+    if name == "apply_patch" and text.startswith("Патч применён"):
+        for old, new in re.findall(r"(?m)^--- (\S+)[^\n]*\n\+\+\+ (\S+)", d.get("patch") or ""):
+            if old != "/dev/null":
+                paths.append(re.sub(r"^[ab]/", "", new if new != "/dev/null" else old))
+    elif name in ("fs_edit", "fs_delete") or (name == "fs_write" and d.get("append")):
+        paths.append(str(d.get("path") or ""))
+    elif name == "fs_write":
+        if lang_of(Path(str(d.get("path") or ""))):
+            t["dirty"] = True
+        return
+    if any(lang_of(Path(x)) for x in paths):
+        t["dirty"] = True
+    touched = [x for x in paths if is_test(x)]
+    if touched:
+        t["tests_touched"] = list(dict.fromkeys((t.get("tests_touched") or []) + touched))[-10:]
+    if name == "run_checks":
+        m = re.match(r"run_checks: (\w+) \((\w+)", text)
+        if m:
+            t["checks"] = {"status": m[1], "scope": m[2], "summary": text.split("\n")[0][:300]}
+            if m[1] == "PASSED" and m[2] == "full" and not d.get("steps") and not d.get("command"):
+                t["dirty"] = False
 
 
 async def plan_with(s: dict, task: str) -> dict | None:
