@@ -343,7 +343,60 @@ from .tools import P, make_tool  # noqa: E402
 _indexes: dict = {}
 _synced: dict = {}
 _changed: dict = {}  # project root -> files changed since the last full green run_checks
-_baseline: dict = {}  # project root -> tests that already failed in the first run, before the agent's edits
+BASELINE_TTL = 7 * 86400
+
+
+def git_rev(root: Path) -> str:
+    """The commit the project is at, read from .git without running git; "" outside a repository."""
+    for d in (root, *root.parents):
+        g = d / ".git"
+        if g.is_file():  # worktree or submodule: "gitdir: …"
+            m = re.match(r"gitdir: (.+)", g.read_text("utf-8", errors="replace").strip())
+            g = (d / m[1]).resolve() if m else g
+        if g.is_dir():
+            try:
+                head = (g / "HEAD").read_text("utf-8").strip()
+                if not head.startswith("ref: "):
+                    return head
+                ref = head[5:]
+                if (g / ref).is_file():
+                    return (g / ref).read_text("utf-8").strip()
+                for line in (g / "packed-refs").read_text("utf-8").splitlines():
+                    if line.endswith(" " + ref):
+                        return line.split()[0]
+            except OSError:
+                pass
+            return ""
+    return ""
+
+
+class Baselines:
+    """Tests that already failed in the first run, before the agent's edits, per project folder and commit. On disk, so a
+    restart keeps them; a new commit starts a new baseline, so old failures do not stay exempt forever."""
+
+    def __init__(self, path: Path):
+        self.path = path
+
+    def _all(self) -> dict:
+        try:
+            d = json.loads(self.path.read_text("utf-8"))
+        except (OSError, ValueError):
+            return {}
+        return {k: v for k, v in d.items() if time.time() - v.get("at", 0) < BASELINE_TTL}
+
+    def key(self, root: Path) -> str:
+        return f"{root}@{git_rev(root)}"
+
+    def get(self, root: Path) -> set | None:
+        v = self._all().get(self.key(root))
+        return None if v is None else set(v["failed"])
+
+    def put(self, root: Path, failed: set):
+        d = self._all()
+        d[self.key(root)] = {"failed": sorted(failed), "at": int(time.time())}
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(d, ensure_ascii=False), "utf-8")
+        tmp.replace(self.path)
 
 
 def snippet_line(root: Path, path: str, line: int) -> str:
@@ -391,7 +444,9 @@ async def project_dir(store, path: str, machine: str = "", remote=None, fresh: b
             note = f"⚠ ПК «{machine}» не в сети: работаю с копией с последней синхронизации, на ПК файлы могут быть новее."
         elif remote is not None and (fresh or time.time() - _synced.get(machine, 0) > 20):
             try:
-                await remote.run(machine, "", "", 600, kind="sync")
+                out = await remote.run(machine, "", "", 600, kind="sync")
+                if not re.search(r"\[код выхода 0\]\s*$", out or ""):
+                    raise RuntimeError((out or "нет ответа").strip()[-300:])  # a timeout or a failed sync is text, not an error
                 _synced[machine] = time.time()
             except Exception as e:
                 note = f"⚠ Синхронизация с ПК «{machine}» не прошла ({e}): индекс и файлы могут быть устаревшими, проверь через pc_exec или pc_sync."
@@ -401,12 +456,15 @@ async def project_dir(store, path: str, machine: str = "", remote=None, fresh: b
     else:
         head, _, rest = rel.partition("/")
         if head == "workspace" or not head:
-            d = store.workspace / rest
+            base, d = store.workspace, store.workspace / rest
         elif head in store.folders():
-            d = store.folder_dir(head) / rest
+            base = store.folder_dir(head)
+            d = base / rest
         else:
-            d = store.workspace / rel
+            base, d = store.workspace, store.workspace / rel
     d = d.resolve()
+    if not d.is_relative_to(Path(base).resolve()):
+        raise ValueError(f"Папка {path} — ссылка за пределы {'workspace' if base == store.workspace else 'папки'} ({d}): с ней Code Engine не работает.")
     if d.is_file():
         d = d.parent
     if not d.is_dir():
@@ -416,6 +474,7 @@ async def project_dir(store, path: str, machine: str = "", remote=None, fresh: b
 
 def code_tools(store, remote=None, shell: bool = True) -> list:
     ix = index_of(store)
+    baselines = Baselines(store.root / "code_baselines.json")
 
     notes: dict = {}
 
@@ -491,6 +550,7 @@ def code_tools(store, remote=None, shell: bool = True) -> list:
             line = snippet_line(root, p, ln)
             try:
                 async with c.lock:
+                    await c.refresh(root)
                     for q in sorted({x for x, _ in ix.refs(root, short, 2000)} - {p})[:60]:  # servers search open files sooner than the disk
                         await c.sync(root / q)
                     locs = await c.locations("textDocument/references", root / p, ln, lsp.name_col(line, short), 60)
@@ -688,16 +748,17 @@ def code_tools(store, remote=None, shell: bool = True) -> list:
             results.append(checks.summarize("test" if kind == "custom" else kind, cmd, code, out, checks.now() - t0, root))
             if kind == "build" and results[-1]["status"] != "PASSED":
                 break  # tests of a project that does not build only repeat its errors
-        known = _baseline.get(str(root))
+        known = baselines.get(root)
         for r in results:
             if r["step"] != "test" or r["status"] != "FAILED" or not r.get("failed_tests"):
                 continue
             if known is None and not _changed.get(str(root)):
-                _baseline[str(root)] = known = set(r["failed_tests"])  # no edits yet: these failures are the project's own
+                known = set(r["failed_tests"])
+                baselines.put(root, known)  # no edits yet: these failures are the project's own
                 r["baseline"] = "первый прогон до правок: эти падения были до тебя, их исправление не обязательно"
             elif known is not None:
                 if scope == "full":
-                    _baseline[str(root)] = known & set(r["failed_tests"])  # fixed ones are no longer exempt
+                    baselines.put(root, known & set(r["failed_tests"]))  # fixed ones are no longer exempt
                 r["preexisting"] = sorted(set(r["failed_tests"]) & known)
                 r["new_failures"] = sorted(set(r["failed_tests"]) - known)
                 if not r["new_failures"] and r["failed"] <= len(known):
@@ -705,7 +766,7 @@ def code_tools(store, remote=None, shell: bool = True) -> list:
                     r["note"] = "упали только тесты, которые падали до правок"
         if scope == "full" and (known is not None or not _changed.get(str(root))) and any(
                 r["step"] == "test" and r["status"] == "PASSED" and not r.get("failed") for r in results):
-            _baseline[str(root)] = set()
+            baselines.put(root, set())
         status = checks.overall(results)
         if status == "PASSED" and scope == "full" and set(want) >= {"build", "lint", "test"}:
             _changed.pop(str(root), None)

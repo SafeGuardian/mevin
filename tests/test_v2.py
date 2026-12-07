@@ -2,6 +2,7 @@ import os
 import asyncio
 import json
 import time
+import pytest
 
 from mevin import agent, llm, main
 from test_api import client  # noqa: F401
@@ -984,12 +985,16 @@ def test_lsp_refs_def_and_diagnostics(tmp_path):
     (p / "pyproject.toml").write_text("[project]\nname='p'\n")
     (p / "a.py").write_text("class A:\n    def run(self):\n        return 1\n\n\nclass B:\n    def run(self):\n        return 2\n")
     (p / "use.py").write_text("from a import A, B\n\n\ndef go():\n    A().run()\n    B().run()\n    return B().run()\n")
+    (p / "use2.py").write_text("from a import B\n\nB().run()\n")
     t = {x.name: x for x in code.code_tools(store)}
 
     async def main():
         try:
             refs = await t["code_refs"].run({"path": "proj", "name": "B.run"})
             assert "точно" in refs and "use.py:6" in refs and "use.py:7" in refs and "use.py:5" not in refs, refs
+            (p / "use2.py").write_text("from a import B\n")  # the last reference in this file is gone
+            refs = await t["code_refs"].run({"path": "proj", "name": "B.run"})
+            assert "use.py:6" in refs and "use2.py" not in refs, refs
             d = await t["code_def"].run({"path": "proj", "file": "use.py", "line": 5, "name": "run"})
             assert d.startswith("a.py:2"), d
             r = await t["apply_patch"].run({"path": "proj", "patch": "--- a/use.py\n+++ b/use.py\n@@ -6,2 +6,2 @@\n     B().run()\n-    return B().run()\n+    return B().walk()\n"})
@@ -1004,3 +1009,51 @@ def test_lsp_refs_def_and_diagnostics(tmp_path):
         asyncio.run(asyncio.wait_for(main(), 150))
     finally:
         os.environ["MEVIN_LSP"] = "0"
+
+
+def test_code_engine_gpt_findings(tmp_path, monkeypatch):
+    import os
+    from mevin import checks, code, smart
+    from mevin.store import Store
+    # several languages: each one's tests run; within one language the first command wins
+    (tmp_path / "pyproject.toml").write_text("[tool.pytest.ini_options]\n")
+    (tmp_path / "go.mod").write_text("module x\n")
+    assert checks.detect(tmp_path)["steps"]["test"] == "python3 -m pytest -q -p no:cacheprovider && go test ./..."
+    # cargo's summary is not counted twice by the pytest rule
+    assert checks.test_counts("test result: ok. 3 passed; 0 failed; 0 ignored\n")["passed"] == 3
+    # edits after the last full check: never PASSED; nothing to check with: UNVERIFIED
+    st = smart.task_state({}, "fs_edit", '{"path": "a.py"}', "DONE", "ok")
+    assert smart.checks_verdict(st)["status"] == smart.FAILED
+    st2 = smart.task_state(dict(st), "run_checks", "{}", "DONE", "run_checks: UNVERIFIED — ПК «pc» не в сети, проверить на нём нельзя.")
+    assert st2["dirty"] and smart.checks_verdict(st2)["status"] == smart.UNVERIFIED
+    st3 = smart.task_state(dict(st), "run_checks", "{}", "DONE", "run_checks: UNVERIFIED — не нашёл, как собирать и тестировать проект")
+    assert not st3["dirty"]
+    # a project folder that is a link out of the workspace
+    store = Store(tmp_path / "data")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    os.symlink(outside, store.workspace / "evil")
+    with pytest.raises(ValueError, match="за пределы"):
+        asyncio.run(code.project_dir(store, "evil"))
+
+    # a sync that timed out is text, not an exception: it must not count as synced
+    class R:
+        def online(self):
+            return ["pc"]
+
+        async def run(self, *a, **k):
+            return "Компьютер «pc» не ответил за 630 с"
+    code._synced.clear()
+    monkeypatch.setattr(code, "machine_folder", lambda store, m: "")
+    d, note = asyncio.run(code.project_dir(store, "", "pc", R()))
+    assert "не прошла" in note and "pc" not in code._synced
+    # baseline survives a restart (new tools instance) and belongs to the commit
+    p = store.workspace / "proj"
+    (p / ".git" / "refs" / "heads").mkdir(parents=True)
+    (p / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
+    (p / ".git" / "refs" / "heads" / "main").write_text("aaa\n")
+    b = code.Baselines(store.root / "code_baselines.json")
+    b.put(p, {"t::old"})
+    assert code.Baselines(store.root / "code_baselines.json").get(p) == {"t::old"}
+    (p / ".git" / "refs" / "heads" / "main").write_text("bbb\n")
+    assert b.get(p) is None

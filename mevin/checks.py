@@ -23,15 +23,20 @@ def _read(p: Path) -> str:
 def detect(root: Path) -> dict:
     """{"languages": [...], "steps": {"build"|"lint"|"test": command}, "why": {...}} from the project's own files."""
     langs, steps, why = [], {}, {}
+    seen, group = set(), [""]
 
     def put(kind, cmd, reason):
-        if kind not in steps:
-            steps[kind], why[kind] = cmd, reason
+        # The first command of a kind wins within one language; a project in several languages checks each of them.
+        if (kind, group[0]) in seen or (group[0] == "make" and kind in steps):
+            return
+        seen.add((kind, group[0]))
+        steps[kind], why[kind] = (steps[kind] + " && " + cmd, why[kind] + "; " + reason) if kind in steps else (cmd, reason)
 
     for f, lang in MARKERS:
         if (root / f).is_file() and lang not in langs:
             langs.append(lang)
     if "python" in langs or any(root.glob("*.py")):
+        group[0] = "python"
         if "python" not in langs:
             langs.append("python")
         py = ".venv/bin/python" if (root / ".venv" / "bin" / "python").exists() else "python3"
@@ -45,10 +50,12 @@ def detect(root: Path) -> dict:
         if (root / "tests").is_dir() or any(root.glob("test_*.py")) or "pytest" in cfg:
             put("test", f"{py} -m pytest -q -p no:cacheprovider", "pytest")
     if "go" in langs:
+        group[0] = "go"
         put("build", "go build ./...", "go.mod")
         put("lint", "go vet ./...", "go.mod")
         put("test", "go test ./...", "go.mod")
     if "javascript" in langs:
+        group[0] = "js"
         try:
             scripts = json.loads(_read(root / "package.json") or "{}").get("scripts") or {}
         except ValueError:
@@ -67,10 +74,12 @@ def detect(root: Path) -> dict:
         if any(root.glob("vitest.config.*")):
             put("test", "npx --no-install vitest run", "vitest.config")
     if "rust" in langs:
+        group[0] = "rust"
         put("build", "cargo check --quiet", "Cargo.toml (быстрее полной сборки)")
         put("lint", "cargo clippy --quiet", "Cargo.toml")
         put("test", "cargo test --quiet", "Cargo.toml")
     if "java" in langs or "kotlin" in langs:
+        group[0] = "jvm"
         if (root / "pom.xml").exists():
             put("test", "mvn -q -B test", "pom.xml")
             put("build", "mvn -q -B -DskipTests package", "pom.xml")
@@ -85,9 +94,11 @@ def detect(root: Path) -> dict:
             put("build", f"{g} -q assemble", "Gradle")
             put("test", f"{g} -q test", "Gradle")
     if "cpp" in langs:
+        group[0] = "cpp"
         put("build", "cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug >/dev/null && cmake --build build -j", "CMakeLists.txt")
         put("test", "ctest --test-dir build --output-on-failure", "CMakeLists.txt")
     if "make" in langs:
+        group[0] = "make"
         mk = _read(root / "Makefile")
         put("build", "make", "Makefile")
         if re.search(r"(?m)^test\s*:", mk):
@@ -170,7 +181,8 @@ def test_counts(out: str) -> dict:
     """passed / failed / skipped and failing test names, from pytest, go test, cargo, jest/vitest, maven, ctest, unittest."""
     p = f = s = 0
     names = []
-    m = re.findall(r"(\d+) (passed|failed|errors?|skipped)", out)  # pytest, jest "Tests: 1 failed, 3 passed"
+    gen = re.sub(r"test result: .*", "", out)  # cargo's "3 passed; 0 failed" is counted below
+    m = re.findall(r"(\d+) (passed|failed|errors?|skipped)", gen)  # pytest, jest "Tests: 1 failed, 3 passed"
     for n, k in m:
         if k == "passed":
             p += int(n)

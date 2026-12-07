@@ -326,6 +326,10 @@ def checks_verdict(task: dict | None) -> dict | None:
     c = (task or {}).get("checks") or {}
     if c.get("status") == FAILED:
         return {"status": FAILED, "missing": [f"Проверки не проходят: {c.get('summary', '')}. Исправь ошибки и запусти run_checks снова."]}
+    if (task or {}).get("dirty"):
+        if c.get("status") == UNVERIFIED and c.get("scope") == "none":
+            return {"status": UNVERIFIED, "missing": [], "reason": c.get("summary", "")}  # could not check: not a pass either
+        return {"status": FAILED, "missing": ["Код менялся после последней полной проверки: запусти run_checks (без scope=related) и исправь, что упадёт."]}
     return None
 
 
@@ -401,6 +405,10 @@ def _code_state(t: dict, name: str, d: dict, text: str):
         t["tests_touched"] = list(dict.fromkeys((t.get("tests_touched") or []) + touched))[-10:]
     if name == "run_checks":
         m = re.match(r"run_checks: (\w+) \((\w+)", text)
+        if not m and text.startswith("run_checks: UNVERIFIED"):
+            t["checks"] = {"status": UNVERIFIED, "scope": "none", "summary": text.split("\n")[0][:300]}
+            if "не нашёл, как собирать" in text:
+                t["dirty"] = False  # nothing to run: the critic judges the result
         if m:
             t["checks"] = {"status": m[1], "scope": m[2], "summary": text.split("\n")[0][:300]}
             if m[1] == "PASSED" and m[2] == "full" and not d.get("steps") and not d.get("command"):

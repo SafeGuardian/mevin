@@ -10,6 +10,7 @@ import shutil
 import sys
 import time
 from pathlib import Path
+from urllib.parse import unquote, urlparse
 
 log = logging.getLogger("mevin.lsp")
 SERVERS = {
@@ -140,9 +141,23 @@ class Client:
                 if not f.done():
                     f.set_exception(RuntimeError("сервер языка завершился"))
 
+    async def refresh(self, root: Path):
+        """Re-send the open files of this project that changed or were deleted on disk, so the server does not answer
+        from an old buffer (a reference an edit removed)."""
+        for u in list(self.opened):
+            f = Path(unquote(urlparse(u).path))
+            if f.is_relative_to(root):
+                await self.sync(f)
+
     async def sync(self, f: Path) -> str:
-        """Open the file, or send its new text when it changed on disk since."""
-        u, text = uri(f), f.read_text("utf-8", errors="replace")
+        """Open the file, or send its new text when it changed on disk since; close it when it is gone."""
+        u = uri(f)
+        if not f.is_file():
+            if self.opened.pop(u, None) is not None:
+                self.notify("textDocument/didClose", {"textDocument": {"uri": u}})
+                await self.proc.stdin.drain()
+            return u
+        text = f.read_text("utf-8", errors="replace")
         v, old = self.opened.get(u, (0, None))
         if old == text:
             return u

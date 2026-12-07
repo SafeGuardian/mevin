@@ -82,8 +82,8 @@ def cmd_serve(a) -> int:
     import uvicorn
 
     async def main():
-        api = uvicorn.Server(uvicorn.Config("mevin.main:app", host="127.0.0.1" if not a.expose_api else a.host, port=a.api_port, proxy_headers=True, log_level=a.log_level))
-        web = uvicorn.Server(uvicorn.Config("mevin.v2:app", host=a.host, port=a.port, proxy_headers=True, log_level=a.log_level))
+        api = uvicorn.Server(uvicorn.Config("mevin.main:app", host="127.0.0.1" if not a.expose_api else a.host, port=a.api_port, proxy_headers=True, log_level=a.log_level, timeout_graceful_shutdown=3))
+        web = uvicorn.Server(uvicorn.Config("mevin.v2:app", host=a.host, port=a.port, proxy_headers=True, log_level=a.log_level, timeout_graceful_shutdown=3))
         print(f"Mevin {__version__}: панель http://{a.host}:{a.port}  (данные: {os.environ['MEVIN_DATA']})", flush=True)
         await asyncio.gather(api.serve(), web.serve())
 
