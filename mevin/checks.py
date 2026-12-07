@@ -114,6 +114,8 @@ def detect(root: Path, nested: bool = True) -> dict:
             for k, cmd in info["steps"].items():
                 kind, _, part = k.partition(":")
                 key = f"{kind}:{rel}" + (f":{part}" if part else "")
+                if key in steps:
+                    key = f"{kind}:{rel}/" + (f":{part}" if part else "")  # a folder named like a root language group (go/, web/)
                 steps[key], why[key], cwd[key] = cmd, f"{rel}: {info['why'][k]}", rel
     return {"languages": langs, "steps": steps, "why": why, "cwd": cwd}
 
@@ -123,7 +125,8 @@ SKIP_DIRS = {"node_modules", "venv", ".venv", "build", "dist", "target", "vendor
 
 def _one_build(root: Path) -> bool:
     """The root build already covers its modules: Gradle/Maven multi-module, npm/pnpm workspaces, Cargo or Go workspace."""
-    if (root / "settings.gradle").exists() or (root / "settings.gradle.kts").exists() or (root / "go.work").exists():
+    # go.work is not here: "./..." never crosses into another module, so each module is checked on its own.
+    if (root / "settings.gradle").exists() or (root / "settings.gradle.kts").exists():
         return True
     if "<modules>" in _read(root / "pom.xml") or "[workspace]" in _read(root / "Cargo.toml") or (root / "pnpm-workspace.yaml").exists():
         return True
