@@ -11,6 +11,7 @@ from pathlib import Path
 
 SKIP_DIRS = {".git", ".venv", "venv", "node_modules", "__pycache__", ".mypy_cache", ".pytest_cache", "build", "dist", ".idea",
              ".gradle", "target", ".next", ".tox", "vendor", ".mevin-trash"}
+SCHEMA = 2  # bump when parse() output changes
 MAX_FILE = 1_000_000
 LANGS = {".py": "python", ".js": "javascript", ".jsx": "javascript", ".mjs": "javascript", ".cjs": "javascript", ".ts": "typescript",
          ".tsx": "tsx", ".go": "go", ".rs": "rust", ".java": "java", ".kt": "kotlin", ".kts": "kotlin", ".c": "c", ".h": "c",
@@ -87,6 +88,8 @@ def _py(src: str):
         elif isinstance(n, ast.ImportFrom):
             mod = "." * n.level + (n.module or "")
             imps.append((mod, n.lineno))
+            sep = "" if mod.endswith(".") else "."
+            imps += [(mod + sep + a.name, n.lineno) for a in n.names if a.name != "*"]  # from pkg import submodule
             refs += [(a.name, n.lineno) for a in n.names]
     return defs, refs, imps
 
@@ -197,6 +200,9 @@ class Index:
             CREATE INDEX IF NOT EXISTS crefs_name ON crefs(root, name);
             CREATE TABLE IF NOT EXISTS cimps(root TEXT, path TEXT, module TEXT, line INTEGER);
         """)
+        if self.db.execute("PRAGMA user_version").fetchone()[0] < SCHEMA:
+            self.db.executescript("DELETE FROM cfiles; DELETE FROM csyms; DELETE FROM crefs; DELETE FROM cimps;")
+            self.db.execute(f"PRAGMA user_version={SCHEMA}")  # parser output changed: reindex everything
 
     def update(self, root: Path) -> dict:
         """Reindex changed files; returns {"files", "changed", "removed"}."""
@@ -433,7 +439,8 @@ def code_tools(store, remote=None) -> list:
         if f:
             if f not in files:
                 return f"Файла {f} нет в индексе (пути — относительно папки проекта)"
-            libs = sorted({m for m in imps.get(f, []) if not resolve_import(m, f, files)})
+            libs = sorted({m for m in imps.get(f, []) if not resolve_import(m, f, files)
+                           and not ("." in m.strip(".") and resolve_import(m.rsplit(".", 1)[0], f, files))})
             users = sorted(p for p, ds in graph.items() if f in ds)
             return (f"{f}\nИмпортирует из проекта: {', '.join(graph.get(f, [])) or 'ничего'}\nБиблиотеки: {', '.join(libs) or 'нет'}\n"
                     f"Его импортируют: {', '.join(users) or 'никто'}")

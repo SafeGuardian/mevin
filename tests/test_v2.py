@@ -816,3 +816,18 @@ def test_code_index_and_patch_skip_symlinks_outside(tmp_path):
     assert "TOKEN" not in asyncio.run(t["code_symbols"].run({"path": "proj"}))
     r = asyncio.run(t["apply_patch"].run({"path": "proj", "patch": "--- a/link.py\n+++ b/link.py\n@@ -1 +1 @@\n-TOKEN = 'x'\n+TOKEN = 'y'\n"}))
     assert "не применён" in r and (tmp_path / "secret.py").read_text() == "TOKEN = 'x'\n"
+
+
+def test_code_deps_python_submodule_import(tmp_path):
+    import asyncio
+    from mevin import code
+    from mevin.store import Store
+    store = Store(tmp_path / "data")
+    p = store.workspace / "proj" / "pkg"
+    p.mkdir(parents=True)
+    (p / "__init__.py").write_text("")
+    (p / "helper.py").write_text("def h():\n    pass\n")
+    (p / "main.py").write_text("from . import helper\nfrom .helper import h\n")
+    t = {x.name: x for x in code.code_tools(store)}
+    r = asyncio.run(t["code_deps"].run({"path": "proj", "file": "pkg/main.py"}))
+    assert "pkg/helper.py" in r and "Библиотеки: нет" in r, r
