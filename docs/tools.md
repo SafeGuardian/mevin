@@ -46,7 +46,12 @@ All of these work on a project on this server and on a PC (`machine=`, through t
 `delegate_task repo=workspace/app` gives the sub-agent its own git worktree under `workspace/.mevin-wt/` on a new
 branch `mevin/…`, so sub-agents that run in parallel never edit the same files. When it finishes, its changes are
 committed on that branch and the main agent merges them with `workspace_merge`. Git runs inside the server's machine
-(VM) when there is one, with hooks off. Worktrees stay on the server and are not synced to the PC.
+(VM) when there is one, with hooks off. A sub-agent is jailed in its worktree: file and code tools see only it
+(symlinks out are refused), its commands run in the VM with that worktree as `/workspace`, the shared Debian read-only and
+its own `/tmp`, `/var/tmp` and `HOME`; PC, vault and session tools are off. With `run_checks machine=` it builds and tests
+its worktree's synced copy on the PC (detected checks only, no `command=`). A change is committed only when the sub-agent
+finished with PASSED, or UNVERIFIED with no code changed after its last full check. `workspace_merge` keeps the merge only
+when the integration check is PASSED: a conflict, FAILED, UNVERIFIED or a crash resets the branch to where it was.
 
 `run_checks scope=related` runs only the tests linked to the changed files. Before the final answer the agent runs the
 full check. Tests that failed before the agent's first edit are remembered and do not count against it. When the

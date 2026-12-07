@@ -82,8 +82,8 @@ class Jail:
     Commands it runs see only that folder too: the VM mounts store.workspace as /workspace."""
     jail = True
 
-    def __init__(self, store, root):
-        self._store, self.workspace = store, Path(root)
+    def __init__(self, store, root, layer=None):
+        self._store, self.workspace, self.layer = store, Path(root), Path(layer) if layer else None  # layer: its own /tmp, /var/tmp, HOME in the VM
 
     def folders(self) -> list:
         return []

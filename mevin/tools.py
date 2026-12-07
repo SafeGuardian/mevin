@@ -255,9 +255,15 @@ def build_tools(store: Store) -> list:
         if not rel:
             return None, None, ""
         folder, _, rest = rel.partition("/")
-        if folder == WS:
-            return WS, store.workspace, rest
-        return folder, store.folder_dir(folder), rest
+        if folder != WS and folder not in store.folders():
+            raise ValueError(unknown(folder))
+        base = store.workspace if folder == WS else store.folder_dir(folder)
+        if rest and not (base / rest).resolve().is_relative_to(Path(base).resolve()):
+            raise ValueError(f"{path} — ссылка за пределы папки {folder}: так нельзя")
+        return folder, base, rest
+
+    def inside(p, base) -> bool:
+        return p.resolve().is_relative_to(Path(base).resolve())
 
     def unknown(folder):
         return (f"Нет папки телефона «{folder}». Папки телефона: {', '.join(store.folders()) or 'нет'}. "
@@ -526,7 +532,7 @@ def build_tools(store: Store) -> list:
             if not base:
                 continue
             top = base / rest
-            files = [top] if top.is_file() else sorted(top.rglob("*")) if top.is_dir() else []
+            files = [p for p in ([top] if top.is_file() else sorted(top.rglob("*")) if top.is_dir() else []) if inside(p, base)]
             for p in files:
                 if not p.is_file() or not fnmatch.fnmatch(p.name, pat) or {".git", ".venv", "node_modules", "__pycache__"} & set(p.parts) or p.stat().st_size > 2_000_000:
                     continue
@@ -548,7 +554,7 @@ def build_tools(store: Store) -> list:
         roots = [fpath(a["path"])] if a.get("path") else [(WS, store.workspace, "")] + [(f, store.folder_dir(f), "") for f in store.folders()]
         for folder, base, rest in roots:
             for p in (base / rest).rglob("*"):
-                if not p.is_file() or not fnmatch.fnmatch(p.name, pat) or ".git" in p.parts or ".venv" in p.parts:
+                if not p.is_file() or not fnmatch.fnmatch(p.name, pat) or ".git" in p.parts or ".venv" in p.parts or not inside(p, base):
                     continue
                 rel = f"{folder}/{p.relative_to(base)}"
                 if q and q not in p.name.lower():

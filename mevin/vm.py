@@ -25,7 +25,8 @@ def vm_command(store, command: str, cwd: str = "") -> tuple[str, dict]:
     lim = vm_limits(store)
     return f"nice -n 10 ionice -c3 -t prlimit --nproc={lim['procs']} --fsize={lim['fileGb'] << 30} sh {VM_SH}", {
         "VM_MEM_KB": str(lim["memMb"] << 10),
-        "VM_MINFREE_KB": str(int(lim["minFreeGb"] * (1 << 20))),"VM_ROOT": str(vm_root(store)), "VM_WS": str(store.workspace), "VM_CWD": rel, "VM_CMD": command}
+        "VM_MINFREE_KB": str(int(lim["minFreeGb"] * (1 << 20))),"VM_ROOT": str(vm_root(store)), "VM_WS": str(store.workspace), "VM_CWD": rel, "VM_CMD": command,
+        **({"VM_LAYER": str(store.layer)} if getattr(store, "layer", None) else {})}
 
 
 DEFAULTS = {"memMb": 3072, "procs": 1024, "diskGb": 6, "fileGb": 4, "minFreeGb": 1.5}

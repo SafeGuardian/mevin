@@ -482,8 +482,11 @@ async def project_dir(store, path: str, machine: str = "", remote=None, fresh: b
             except Exception as e:
                 note = f"⚠ Синхронизация с ПК «{machine}» не прошла ({e}): индекс и файлы могут быть устаревшими, проверь через pc_exec или pc_sync."
         rel = rel[len("workspace/"):] if rel.startswith("workspace/") else rel
-        base = store.workspace / folder if folder else store.workspace
-        d = base / rel
+        real = getattr(store, "_store", store)
+        base = real.workspace / folder if folder else real.workspace
+        d = store.workspace / rel if getattr(store, "jail", False) else base / rel
+        if getattr(store, "jail", False) and not d.resolve().is_relative_to(Path(base).resolve()):
+            raise ValueError(f"Твой worktree не в папке, которую «{machine}» синхронизирует (workspace/{folder}): на этом ПК его нет.")
     else:
         head, _, rest = rel.partition("/")
         if head == "workspace" or not head:
@@ -494,6 +497,8 @@ async def project_dir(store, path: str, machine: str = "", remote=None, fresh: b
         else:
             base, d = store.workspace, store.workspace / rel
     d = d.resolve()
+    if getattr(store, "jail", False) and not d.is_relative_to(store.workspace.resolve()):
+        raise ValueError(f"Папка {path} — за пределами твоего worktree ({d}).")
     if not d.is_relative_to(Path(base).resolve()):
         raise ValueError(f"Папка {path} — ссылка за пределы {'workspace' if base == store.workspace else 'папки'} ({d}): с ней Code Engine не работает.")
     if d.is_file():
@@ -713,8 +718,8 @@ def code_tools(store, remote=None, shell: bool = True) -> list:
     async def run_step(root: Path, machine: str, cmd: str, timeout: int) -> tuple:
         """(exit code or None on timeout, output) for one command in the project folder, on the PC or this server's machine."""
         if machine:
-            folder = machine_folder(store, machine) or ""
-            base = (store.workspace / folder).resolve() if folder else store.workspace.resolve()
+            folder, real = machine_folder(store, machine) or "", getattr(store, "_store", store)
+            base = (real.workspace / folder).resolve() if folder else real.workspace.resolve()
             cwd = root.relative_to(base).as_posix() if root != base else ""
             out = await remote.run(machine, cmd, cwd, timeout)
             m = re.search(r"\n\[код выхода (-?\d+)\]$", out)
@@ -750,6 +755,8 @@ def code_tools(store, remote=None, shell: bool = True) -> list:
     async def run_checks(a):
         from . import checks
         m = a.get("machine") or ""
+        if m and a.get("command") and getattr(store, "jail", False):
+            return "Ошибка: на ПК субагент запускает только найденные сборку, линтер и тесты. Свою команду выполняй без machine, в VM."
         if m and (remote is None or m not in remote.online()):
             return f"run_checks: UNVERIFIED — ПК «{m}» не в сети, проверить на нём нельзя."
         if not m and not shell:

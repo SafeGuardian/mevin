@@ -135,25 +135,42 @@ def workspace_tools(store, run_checks=None) -> list:
                 return "Ошибка: в репозитории есть незакоммиченные изменения, слияние не начато:\n" + dirty[:1500]
             _, before = await git(store, root, "rev-parse HEAD")
             done = []
+
+            async def rollback() -> str:
+                code, out = await git(store, root, f"reset -q --hard {before}")
+                _, now = await git(store, root, "rev-parse HEAD")
+                if code or now != before:
+                    return (f" ВНИМАНИЕ: откат не удался ({out[:300]}), ветка на {now[:12]}. "
+                            f"Верни её вручную: git reset --hard {before[:12]} в {rel_of(store, root)}.")
+                return ""
             for b in branches:
                 code, out = await git(store, root, f"merge --no-ff --no-edit -m {shlex.quote('Merge ' + b)} {shlex.quote(b)}")
                 if code:
                     _, conf = await git(store, root, "diff --name-only --diff-filter=U")
                     await git(store, root, "merge --abort")
-                    await git(store, root, f"reset -q --hard {before}")
-                    undone = f" Уже слитые в этом вызове ({', '.join(done)}) тоже откачены: ветка как до вызова." if done else ""
-                    return (f"Ошибка: конфликт при слиянии {b}, слияние отменено.{undone}\n"
+                    bad = await rollback()
+                    undone = f" Уже слитые в этом вызове ({', '.join(done)}) тоже откачены: ветка как до вызова." if done and not bad else ""
+                    return (f"Ошибка: конфликт при слиянии {b}, слияние отменено.{undone}{bad}\n"
                             + (f"Файлы с конфликтом:\n{conf}\n" if conf else out[-1500:] + "\n")
                             + "Разреши конфликт в worktree этой ветки (влей в неё текущую ветку и поправь файлы) и повтори workspace_merge.")
                 done.append(b)
             _, stat = await git(store, root, f"diff --shortstat {before} HEAD")
             rep = f"Слито: {', '.join(done)} ({stat or 'без изменений'}). Откатить всё слияние: git reset --hard {before[:12]} в {rel_of(store, root)}."
             if a.get("check", True) is not False and run_checks is not None:
-                res = await run_checks.run({"path": rel_of(store, root), "scope": "full"})
-                if res.lstrip().startswith("run_checks: FAILED"):
-                    await git(store, root, f"reset -q --hard {before}")
-                    return (f"Ошибка: интеграционные проверки после слияния {', '.join(done)} не прошли, слияние откачено: ветка как до вызова. "
-                            "Исправь ошибки в ветках субагентов и повтори workspace_merge.\n\n" + res)
+                try:
+                    res = await run_checks.run({"path": rel_of(store, root), "scope": "full"})
+                except asyncio.CancelledError:
+                    await rollback()
+                    raise
+                except Exception as e:
+                    return f"Ошибка: интеграционная проверка упала ({e}), слияние откачено.{await rollback() or ' Ветка как до вызова.'}"
+                st = re.match(r"\s*run_checks: (\w+)", res)
+                if not st or st[1] != "PASSED":
+                    why = {"FAILED": "не прошли", "UNVERIFIED": "ничего не подтвердили (UNVERIFIED)"}.get(st[1] if st else "", "не дали итога")
+                    hint = ("Исправь ошибки в ветках субагентов и повтори workspace_merge." if st and st[1] == "FAILED" else
+                            "Если проверять в проекте нечем, слей с check=false и проверь результат сам.")
+                    return (f"Ошибка: интеграционные проверки после слияния {', '.join(done)} {why}, слияние откачено."
+                            f"{await rollback() or ' Ветка как до вызова.'} {hint}\n\n" + res)
                 rep += "\n\nИнтеграционная проверка (run_checks на результате слияния):\n" + res
         return rep
 

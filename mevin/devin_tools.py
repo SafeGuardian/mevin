@@ -30,10 +30,16 @@ def ws_path(store, rel: str):
     if rel == "workspace" or rel.startswith("workspace/"):
         # fs_* paths start with workspace/, the terminal cwd is relative to it: accept both forms.
         rel = rel[len("workspace"):].lstrip("/")
-        return store.workspace / rel if rel else store.workspace
-    if rel and rel.split("/")[0] in store.folders():
-        return store.files_dir / rel
-    return store.workspace / rel if rel else store.workspace
+        base = store.workspace
+    elif rel and rel.split("/")[0] in store.folders():
+        base = store.files_dir / rel.split("/")[0]
+        rel = rel.partition("/")[2]
+    else:
+        base = store.workspace
+    p = base / rel if rel else base
+    if not p.resolve().is_relative_to(base.resolve()):
+        raise ValueError(f"Путь {rel} — ссылка за пределы папки ({p.resolve()}): так нельзя")
+    return p
 
 
 def github_token(vault) -> str:

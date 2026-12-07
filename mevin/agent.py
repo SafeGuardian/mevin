@@ -1,4 +1,5 @@
 import asyncio
+import shutil
 import base64
 import re
 import secrets
@@ -251,6 +252,36 @@ def recover_tool_calls(r: dict, names: set) -> dict:
     clean = re.sub(r"```(?:json|tool_call|tool_code)?\s*```", "", "".join(rest))
     clean = re.sub(r"</?tool_call>", "", clean).strip()
     return {**r, "content": clean, "tool_calls": calls}
+
+
+def sub_done(chat: dict, result) -> tuple:
+    """(done, why not): the critic's PASSED, or UNVERIFIED/no critic with no code changed since the last full check.
+    A text reply alone does not mean the task is done."""
+    if not result:
+        return False, "нет итога"
+    last = next((m for m in reversed(chat.get("messages") or []) if m["role"] == "assistant"), {})
+    v, t = last.get("verification"), chat.get("task") or {}
+    if v == "PASSED":
+        return True, ""
+    if v not in (None, "UNVERIFIED"):
+        return False, f"проверка итога: {v}"
+    if (t.get("checks") or {}).get("status") == "FAILED":
+        return False, "последний run_checks: FAILED"
+    if t.get("dirty"):
+        return False, "код менялся после последней полной проверки"
+    return True, ""
+
+
+def drained(e: BaseException | None) -> bool:
+    seen = set()
+    while e is not None and id(e) not in seen:
+        seen.add(id(e))
+        if isinstance(e, Drained):
+            return True
+        if isinstance(e, BaseExceptionGroup):
+            return any(drained(x) for x in e.exceptions)
+        e = e.__cause__ or e.__context__
+    return False
 
 
 def root_error(e: BaseException) -> str:
@@ -661,9 +692,12 @@ class Runner:
             status = "stopped"
             self.update(chat_id, lambda c: [m.update(streaming=False, content=m.get("content") or "_(остановлено)_") for m in c["messages"] if m.get("streaming")])
         except Exception as e:
-            status, final = "error", root_error(e)
-            log.exception("run failed")
-            self.update(chat_id, lambda c: ([m.update(streaming=False) for m in c["messages"] if m.get("streaming")], c["messages"].append(msg("error", final))))
+            if drained(e):  # raised inside a task group (MCP clients): still a drain, not a failure
+                status = "drained"
+            else:
+                status, final = "error", root_error(e)
+                log.exception("run failed")
+                self.update(chat_id, lambda c: ([m.update(streaming=False) for m in c["messages"] if m.get("streaming")], c["messages"].append(msg("error", final))))
         finally:
             self.callbacks.discard(chat_id)
             if self.shutting_down or status == "drained":
@@ -818,9 +852,13 @@ class Runner:
                     "пути workspace/… и команды работают в нём, другие папки сервера тебе недоступны. "
                     "Коммитить не нужно: изменения закоммитятся автоматически, если задача выполнена.]\n\n" + task)
             out: dict = {}
-            res = await self.subagent(task, title, parent, call_id, agent_name, outcome=out, root=str(w["path"]))
+            try:
+                res = await self.subagent(task, title, parent, call_id, agent_name, outcome=out, root=str(w["path"]))
+            finally:
+                if out.get("chat"):
+                    shutil.rmtree(self.store.root / "vm-layers" / out["chat"], ignore_errors=True)
             if not out.get("ok"):
-                return (f"{res}\n\n[Workspace] Субагент не выполнил задачу, поэтому изменения в {wrel} (ветка {w['branch']}) не закоммичены. "
+                return (f"{res}\n\n[Workspace] Субагент не выполнил задачу ({out.get('why') or 'ошибка или остановка'}), поэтому изменения в {wrel} (ветка {w['branch']}) не закоммичены. "
                         f"Посмотри их или удали: workspace_drop(repo=\"{workspace.rel_of(self.store, w['root'])}\", branch=\"{w['branch']}\").")
             return f"{res}\n\n{await workspace.finish(self.store, w, name)}"
         s = self.store.settings()
@@ -831,6 +869,8 @@ class Runner:
         child = self.store.create_chat(title)
         cid = child["id"]
         self.update(cid, lambda c: (c.update(parentId=parent, parentCallId=call_id, agentId=prof["id"] if prof else None, **({"workspaceRoot": root} if root else {})), c["messages"].append(msg("user", SUB_PREFIX + task))))
+        if outcome is not None:
+            outcome["chat"] = cid
         t = asyncio.get_running_loop().create_task(self._loop(cid, None, depth=1))
         self.tasks[cid] = t
         try:
@@ -849,8 +889,7 @@ class Runner:
             return f"Субагент «{title}» завершился с ошибкой: {err}"
         res = t.result() or "Субагент не дал текстового итога."
         if outcome is not None:
-            last = next((m for m in reversed((self.store.chat(cid) or {}).get("messages") or []) if m["role"] == "assistant"), {})
-            outcome["ok"] = bool(t.result()) and last.get("verification") != "FAILED"
+            outcome["ok"], outcome["why"] = sub_done(self.store.chat(cid) or {}, t.result())
         return smart.clip(res, 3000) + (f"\n[полный отчёт: chat_read(chat_id=\"{cid}\")]" if len(res) > 3000 else "")
 
     def deliver(self, chat_id: str) -> bool:
@@ -890,7 +929,7 @@ class Runner:
         s = smart.apply_mode(s, (self.store.chat(chat_id) or {}) if not speaker else {})
         s = {**s, "contextChars": fit_context(s["contextChars"], await llm.model_ctx(s))}
         jroot = (self.store.chat(chat_id) or {}).get("workspaceRoot")
-        st = Jail(self.store, jroot) if jroot else self.store  # a sub-agent in a worktree sees only that folder
+        st = Jail(self.store, jroot, self.store.root / "vm-layers" / chat_id) if jroot else self.store  # a sub-agent in a worktree sees only that folder
         async with AsyncExitStack() as stack:
             tools = build_tools(st)
             if prof:
@@ -913,7 +952,7 @@ class Runner:
                             "Результат придёт сообщением в этот чат после его решения. Не повторяй команду и не обходи подтверждение.")
                 tools += remote_tools(self.remote, self.redact, lambda: pcs(self.store), confirm)
             from .code import code_tools
-            ct = code_tools(st, self.remote if s.get("sshTool", True) and not jroot else None, shell=s.get("shellTool", True))
+            ct = code_tools(st, self.remote if s.get("sshTool", True) else None, shell=s.get("shellTool", True))  # jailed: PC builds/tests only
             tools += ct
             if s.get("shellTool", True) and not jroot:
                 from .workspace import workspace_tools
