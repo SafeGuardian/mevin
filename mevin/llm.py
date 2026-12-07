@@ -187,6 +187,8 @@ async def chat(settings: dict, messages: list, tools: list, on_delta=None, reaso
     settings = resolve(settings)
     if settings.get("providerType") == "gigacode":
         return await gigacode_chat(settings, messages, tools, on_delta)
+    if not (settings.get("baseUrl") or "").strip() or not settings.get("model"):
+        raise LlmError("Модель не настроена: откройте «Настройки» и укажите адрес API, ключ и модель")
     native = settings.get("providerType") in (None, "openai", "compat")
     body = {"model": settings["model"], "messages": messages, "stream": True}
     if tools:

@@ -14,7 +14,7 @@ from pathlib import Path
 from . import config
 
 DEFAULT_SETTINGS = {
-    "baseUrl": "https://ai.kustovski.ru/v1", "apiKey": "", "model": "nemotron-coder:latest", "temperature": None,
+    "baseUrl": "", "apiKey": "", "model": "", "temperature": None,
     "reasoningEffort": "auto", "maxSteps": 30, "maxRunMinutes": 120, "contextChars": 60000, "autoCompress": True,
     "agentName": "Мой агент", "agentDescription": "Мой персональный AI-агент: проекты, знания, файлы и автоматизация.",
     "webTools": True, "shellTool": True,
@@ -186,6 +186,11 @@ class Store:
             merged = {**self.settings(), **{k: v for k, v in value.items() if k not in ("avatarPath", "onboarded")}}
             self._write(self.root / "settings.json", json.dumps(merged, ensure_ascii=False))
             self.touch("settings", "settings", updated_at)
+
+    def mark_onboarded(self):
+        with self.lock:
+            self._write(self.root / "settings.json", json.dumps({**self.settings(), "onboarded": True}, ensure_ascii=False))
+            self.touch("settings", "settings")
 
     def mcp(self) -> list:
         try:

@@ -130,3 +130,22 @@ def test_shell_env_hides_server_credentials(monkeypatch):
     monkeypatch.setenv("MEVIN_ADMIN_PASSWORD", "x"); monkeypatch.setenv("MEVIN_SECRET", "y")
     env = shells.shell_env(main.store)
     assert "MEVIN_ADMIN_PASSWORD" not in env and "MEVIN_SECRET" not in env
+
+
+def test_onboarding_and_endpoint_check(client):
+    import asyncio
+    from mevin import llm
+    client.post("/api/login", json={"password": "pw"})
+    s = client.get("/api/settings").json()
+    assert s["baseUrl"] == "" and s["model"] == "" and not s.get("onboarded")  # a fresh install starts the setup wizard
+    r = client.post("/api/llm/check", json={"baseUrl": "ai.example.com"}).json()
+    assert not r["ok"] and "http://" in r["error"]
+    r = client.post("/api/llm/check", json={"baseUrl": "http://127.0.0.1:9/v1"}).json()
+    assert not r["ok"] and r["error"]
+    assert client.post("/api/onboarding/done").json() == {"ok": True}
+    assert client.get("/api/settings").json()["onboarded"] is True
+    client.put("/api/settings", json={"onboarded": False, "agentName": "A"})
+    assert client.get("/api/settings").json()["onboarded"] is True
+    assert "classic" in client.get("/api/me").json()
+    with pytest.raises(llm.LlmError, match="не настроена"):
+        asyncio.run(llm.chat(client.get("/api/settings").json(), [{"role": "user", "content": "q"}], []))

@@ -140,7 +140,7 @@ def logout(response: Response):
 
 @app.get("/api/me")
 def me(who: str = Depends(auth)):
-    return {"who": who, "server": config.PUBLIC_URL, "running": runner.running()}
+    return {"who": who, "server": config.PUBLIC_URL, "running": runner.running(), "classic": config.CLASSIC_URL}
 
 
 # ---- QR pairing ----
@@ -1058,6 +1058,27 @@ async def llm_models(_: str = Depends(admin)):
     groups = await llm.list_models(store.settings())
     main = groups[0]
     return {"ok": "error" not in main, "error": main.get("error"), "models": main["models"], "groups": groups}
+
+
+@app.post("/api/llm/check")
+async def llm_check(body: dict = Body(...), _: str = Depends(admin)):
+    """Tries an endpoint before it is saved: its model list, or why it cannot be reached."""
+    url = str(body.get("baseUrl") or "").strip().rstrip("/")
+    if not url.startswith(("http://", "https://")):
+        return {"ok": False, "error": "Адрес должен начинаться с http:// или https:// и обычно заканчивается на /v1", "models": []}
+    s = {**store.settings(), "baseUrl": url, "apiKey": str(body.get("apiKey") or "").strip(), "proxy": str(body.get("proxy") or "").strip(), "providers": []}
+    g = (await llm.list_models(s))[0]
+    if g.get("error"):
+        e = g["error"]
+        hint = " — проверьте API-ключ" if "401" in e or "403" in e else " — сервер не отвечает, проверьте адрес" if "connect" in e.lower() or "timed out" in e.lower() else ""
+        return {"ok": False, "error": e + hint, "models": []}
+    return {"ok": True, "models": g["models"]}
+
+
+@app.post("/api/onboarding/done")
+def onboarding_done(_: str = Depends(admin)):
+    store.mark_onboarded()
+    return {"ok": True}
 
 
 @app.put("/api/chats/{cid}/mode")

@@ -12,4 +12,5 @@ DATA = Path(env("DATA", "./data")).expanduser().resolve()
 ADMIN_PASSWORD = env("ADMIN_PASSWORD")
 PUBLIC_URL = env("PUBLIC_URL", "http://127.0.0.1:8030").rstrip("/")
 SECRET = env("SECRET") or secrets.token_hex(32)
+CLASSIC_URL = env("CLASSIC_URL").rstrip("/")  # the classic panel, shown as a link in the new one; empty: no link
 SHELL_TIMEOUT = int(env("SHELL_TIMEOUT", "300"))

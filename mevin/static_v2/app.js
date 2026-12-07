@@ -59,10 +59,11 @@ $("#loginForm").onsubmit = async e => {
   try { await api("/api/login", {method: "POST", body: {password: $("#password").value}}); boot(); } catch (err) { $("#loginErr").textContent = err.message; }
 };
 async function boot() {
-  try { await api("/api/me"); } catch { return; }
+  try { S.me = await api("/api/me"); } catch { return; }
   $("#login").classList.add("hidden"); $("#app").classList.remove("hidden");
   S.settings = await api("/api/settings").catch(() => ({}));
   await refreshChats();
+  if (needsOnboarding()) location.hash = "welcome";
   route();
   if (!S.loop) S.loop = setInterval(tick, 1200);
 }
@@ -81,6 +82,7 @@ function route() {
   if (h.startsWith("s/")) { S.chatId = h.slice(2); S.chat = null; sessionView(); }
   else { S.chatId = null; S.chat = null; $("#panel").classList.add("hidden");
     if (h === "inbox") inboxPage(); else if (h === "bots") botsPage(); else if (h.startsWith("bot/")) botEdit(h.slice(4)); else if (h === "playbooks") playbooksPage(); else if (h.startsWith("pb/")) playbookEdit(h.slice(3)); else if (h === "schedule") schedulePage();
+    else if (h === "welcome") onboarding();
     else if (h === "knowledge") kbPage(); else if (h === "skills") skillsPage(); else if (h === "vault") vaultPage(); else if (h === "settings") settingsPage(); else homeView(); }
   renderSide(true);
 }
@@ -113,7 +115,7 @@ function renderSide(force) {
     <div class="snav">${NAV.map(([k, t, i]) => `<div class="nitem ${h === k ? "on" : ""}" data-go="${k}">${icon(i)}${t}${k === "inbox" && S.inboxN ? `<span class="cnt">${S.inboxN}</span>` : ""}</div>`).join("")}</div>
     <div class="slist">${list || '<div class="dim small" style="padding:16px 10px">Сессий пока нет</div>'}</div>
     <div class="sfoot"><div class="me"><div class="av">${esc(agentName()[0] || "M")}</div><div class="grow ell small">${esc(agentName())}</div>
-      <a class="ib" href="https://agent.sf-family.ru" target="_blank" title="Классический интерфейс">${icon("open_in_new")}</a><button class="ib" id="logout" title="Выйти">${icon("logout")}</button></div></div>`;
+      ${S.me?.classic ? `<a class="ib" href="${esc(S.me.classic)}" target="_blank" title="Классический интерфейс">${icon("open_in_new")}</a>` : ""}<button class="ib" id="logout" title="Выйти">${icon("logout")}</button></div></div>`;
   if (!force && html === S.lastSide) return;
   const had = document.activeElement?.id === "q", pos = had ? $("#q").selectionStart : 0, sc = $(".slist")?.scrollTop || 0;
   $("#side").innerHTML = html; S.lastSide = html; $(".slist").scrollTop = sc;
@@ -288,6 +290,81 @@ async function homeView() {
     await refreshChats(); go("s/" + c.id);
   });
   $("#inp").focus();
+}
+async function pairDialog(after) {
+  const p = await api("/api/pair", {method: "POST"}).catch(e => toast(e.message)); if (!p) return;
+  dialog(`<h2>Подключить телефон</h2><div class="qr">${p.svg || `<b class="mono">${esc(p.code)}</b>`}</div>
+    <div class="dim small" style="text-align:center">В приложении: «Возможности» → «Сервер и фоновые задачи» → «Сканировать QR». Можно навести и обычную камеру.<br>Код одноразовый, действует 10 минут.</div>
+    <div class="row" style="justify-content:flex-end;margin-top:12px"><button class="btn primary" id="pairOk" type="button">Готово</button></div>`);
+  $("#pairOk").onclick = () => { closeDialog(); after && after(); };
+}
+async function pcCommand(name, folder) {
+  const r = await api("/api/pc/token", {method: "POST", body: {name, folder}}).catch(e => toast(e.message)); if (!r) return "";
+  const args = `--server ${location.origin} --token ${r.token} --name "${r.name}"${r.folder === null ? " --no-sync" : ""}`;
+  return `Linux / Mac (запустится службой и будет стартовать сам):\ncurl -fsSLo mevin_pc.py ${location.origin}/api/pc/agent.py && python3 mevin_pc.py ${args} --install\n\nWindows (PowerShell):\niwr ${location.origin}/api/pc/agent.py -OutFile mevin_pc.py; python mevin_pc.py ${args} --install\n\nПапка на ПК: ~/mevin-workspace (другая: --workspace ПУТЬ) ↔ ${r.folder === null ? "без синхронизации" : "/workspace/" + r.folder}. Без --install — работает, пока открыт терминал. Удалить: python3 mevin_pc.py --uninstall`;
+}
+
+// ---------- first-run setup ----------
+function needsOnboarding() {
+  const s = S.settings || {};
+  return !s.onboarded && !(s.baseUrl && s.model) && !(s.providers || []).length;
+}
+const PRESETS = [["Свой сервер (OpenAI-совместимый)", "", true], ["OpenAI", "https://api.openai.com/v1", true], ["Google Gemini", "https://generativelanguage.googleapis.com/v1beta/openai", true],
+  ["Anthropic", "https://api.anthropic.com/v1", true], ["OpenRouter", "https://openrouter.ai/api/v1", true], ["Ollama на этом компьютере", "http://127.0.0.1:11434/v1", false]];
+async function onboarding(step = 1) {
+  const s = S.settings || {}, dots = [1, 2, 3, 4].map(i => `<span class="dot ${i <= step ? "done" : ""}"></span>`).join("");
+  const done = async () => { await api("/api/onboarding/done", {method: "POST"}); S.settings = await api("/api/settings"); go(""); };
+  const nav = (back, next = "Дальше") => `<div class="row" style="margin-top:16px">${back ? '<button class="btn ghost" id="obBack">Назад</button>' : ""}<span class="grow"></span>
+    <button class="btn ghost" id="obSkip">Пропустить настройку</button><button class="btn primary" id="obNext">${next}</button></div>`;
+  const wire = () => { $("#obSkip").onclick = done; $("#obBack") && ($("#obBack").onclick = () => onboarding(step - 1)); };
+  if (step === 1) {
+    page("Добро пожаловать в Mevin", `Шаг 1 из 4 · ${dots}`, `<div class="card"><h3 style="margin-top:0">Модель</h3>
+      <div class="muted small">Агент работает на любой модели с API, совместимым с OpenAI: облачной или на вашем сервере (Ollama, Strata, vLLM, llama.cpp).</div>
+      <label class="field"><span>Где модель</span><select id="obP">${PRESETS.map((p, i) => `<option value="${i}">${p[0]}</option>`).join("")}</select></label>
+      <label class="field"><span>Адрес API</span><input id="obU" placeholder="https://…/v1" value="${esc(s.baseUrl || "")}"></label>
+      <label class="field"><span>API-ключ (если нужен)</span><input id="obK" type="password" value="${esc(s.apiKey || "")}"></label>
+      <div class="row"><button class="btn" id="obChk">${icon("wifi_tethering")}Проверить связь</button><span id="obRes" class="small grow"></span></div>
+      <label class="field"><span>Модель</span><input id="obM" list="obML" value="${esc(s.model || "")}" placeholder="сначала проверьте связь"><datalist id="obML"></datalist></label>
+      ${nav(false)}</div>`);
+    $("#obP").onchange = () => { const p = PRESETS[+$("#obP").value]; if (p[1]) $("#obU").value = p[1]; $("#obK").closest("label").style.display = p[2] ? "" : "none"; };
+    $("#obChk").onclick = async () => {
+      $("#obRes").textContent = "Проверяю…";
+      const r = await api("/api/llm/check", {method: "POST", body: {baseUrl: $("#obU").value, apiKey: $("#obK").value}}).catch(e => ({ok: false, error: e.message}));
+      $("#obRes").innerHTML = r.ok ? `<span style="color:var(--ok,#2a8)">Есть связь, моделей: ${r.models.length}</span>` : `<span style="color:var(--err,#c33)">${esc(r.error)}</span>`;
+      $("#obML").innerHTML = (r.models || []).map(m => `<option value="${esc(m)}">`).join("");
+      if (r.ok && r.models.length && !$("#obM").value) $("#obM").value = r.models[0];
+    };
+    wire();
+    $("#obNext").onclick = async () => {
+      const u = $("#obU").value.trim(), m = $("#obM").value.trim();
+      if (!u || !m) return toast("Укажите адрес API и модель или нажмите «Пропустить настройку»");
+      S.settings = await api("/api/settings", {method: "PUT", body: {baseUrl: u.replace(/\/+$/, ""), apiKey: $("#obK").value.trim(), model: m}});
+      onboarding(2);
+    };
+  } else if (step === 2) {
+    page("Добро пожаловать в Mevin", `Шаг 2 из 4 · ${dots}`, `<div class="card"><h3 style="margin-top:0">Агент</h3>
+      <label class="field"><span>Имя агента</span><input id="obN" value="${esc(s.agentName || "")}"></label>
+      <label class="field"><span>Кто он и чем занимается (попадает в инструкции модели)</span><textarea id="obD" style="min-height:80px;font-family:inherit">${esc(s.agentDescription || "")}</textarea></label>
+      <div class="muted small">Память, правила и навыки можно дополнить потом в разделах «Знания» и «Навыки».</div>${nav(true)}</div>`);
+    wire();
+    $("#obNext").onclick = async () => { S.settings = await api("/api/settings", {method: "PUT", body: {agentName: $("#obN").value.trim() || "Мой агент", agentDescription: $("#obD").value.trim()}}); onboarding(3); };
+  } else if (step === 3) {
+    page("Добро пожаловать в Mevin", `Шаг 3 из 4 · ${dots}`, `<div class="card"><h3 style="margin-top:0">Телефон</h3>
+      <div class="muted small">Приложение Mevin для Android синхронизирует чаты, навыки, знания и настройки с этой панелью.
+      ${S.me?.server?.includes("127.0.0.1") ? "<br><b>Сейчас адрес панели — 127.0.0.1, телефон до него не достанет.</b> Укажите публичный адрес: <span class=mono>mevin setup</span>." : ""}</div>
+      <div class="row" style="margin-top:10px"><button class="btn" id="obPair">${icon("qr_code_2")}Показать QR-код</button></div>${nav(true)}</div>`);
+    wire();
+    $("#obPair").onclick = () => pairDialog();
+    $("#obNext").onclick = () => onboarding(4);
+  } else {
+    page("Добро пожаловать в Mevin", `Шаг 4 из 4 · ${dots}`, `<div class="card"><h3 style="margin-top:0">Компьютер</h3>
+      <div class="muted small">Небольшой агент на ПК или сервере выполняет там команды и синхронизирует папку с рабочей папкой агента.</div>
+      <div class="row" style="flex-wrap:wrap;margin-top:10px"><input id="obPc" placeholder="Имя компьютера" style="max-width:220px"><button class="btn" id="obPcGo">Получить команду</button></div>
+      <pre id="obPcCmd" style="white-space:pre-wrap;font-size:12px"></pre>${nav(true, "Готово")}</div>`);
+    wire();
+    $("#obPcGo").onclick = async () => { const t = await pcCommand($("#obPc").value.trim(), $("#obPc").value.trim() || undefined); if (t) $("#obPcCmd").textContent = t; };
+    $("#obNext").onclick = done;
+  }
 }
 function openSide() { $("#side").classList.add("open"); $("#scrim").classList.remove("hidden"); }
 function runPlaybook(p) {
@@ -805,7 +882,7 @@ async function botEdit(id) {
 async function settingsPage() {
   const s = await api("/api/settings"), models = await api("/api/llm/models").catch(() => ({})), usage = await api("/api/usage").catch(() => ({}));
   const ml = (models.groups ? models.groups.flatMap(g => g.models || []) : (models.models || models.data || [])).map(m => m.id || m.name || m).filter(x => typeof x === "string");
-  page("Настройки", `Основные параметры. Остальное (MCP, агенты) — в <a href="https://agent.sf-family.ru" target="_blank">классическом интерфейсе</a>; данные общие.`,
+  page("Настройки", `Основные параметры.${S.me?.classic ? ` Остальное (MCP, агенты) — в <a href="${esc(S.me.classic)}" target="_blank">классическом интерфейсе</a>; данные общие.` : ""} <a href="#welcome">Мастер первой настройки</a>`,
     `${usageCard(usage)}<div class="card"><div class="grid2"><label class="field"><span>Модель</span><input id="sM" list="mlist" value="${esc(s.model)}"><datalist id="mlist">${ml.map(m => `<option value="${esc(m)}">`).join("")}</datalist></label>
       <label class="field"><span>Бюджет истории (символов)</span><input id="sC" type="number" value="${s.contextChars}"></label>
       <label class="field"><span>Максимум шагов за ход</span><input id="sSt" type="number" value="${s.maxSteps}"></label><label class="field"><span>Имя агента</span><input id="sN" value="${esc(s.agentName)}"></label>
@@ -886,18 +963,10 @@ async function settingsPage() {
     $$("[data-devdel]").forEach(b => b.onclick = async () => { if (confirm("Отключить телефон? Он перестанет синхронизироваться.")) { await api(`/api/devices/${b.dataset.devdel}`, {method: "DELETE"}); drawDev(); } });
   };
   drawDev();
-  $("#sPair").onclick = async () => {
-    const p = await api("/api/pair", {method: "POST"}).catch(e => toast(e.message)); if (!p) return;
-    dialog(`<h2>Подключить телефон</h2><div class="qr">${p.svg || `<b class="mono">${esc(p.code)}</b>`}</div>
-      <div class="dim small" style="text-align:center">В приложении: «Возможности» → «Сервер и фоновые задачи» → «Сканировать QR». Можно навести и обычную камеру.<br>Код одноразовый, действует 10 минут.</div>
-      <div class="row" style="justify-content:flex-end;margin-top:12px"><button class="btn primary" id="pairOk" type="button">Готово</button></div>`);
-    $("#pairOk").onclick = () => { closeDialog(); drawDev(); };
-  };
+  $("#sPair").onclick = () => pairDialog(drawDev);
   $("#sPc").onclick = async () => {
-    const name = $("#pcN").value.trim(), folder = $("#pcF").value.trim();
-    const r = await api("/api/pc/token", {method: "POST", body: {name, folder: $("#pcS").checked ? folder : null}}).catch(e => toast(e.message)); if (!r) return;
-    const args = `--server ${location.origin} --token ${r.token} --name "${r.name}"${r.folder === null ? " --no-sync" : ""}`;
-    $("#sPcCmd").textContent = `Linux / Mac (запустится службой и будет стартовать сам):\ncurl -fsSLo mevin_pc.py ${location.origin}/api/pc/agent.py && python3 mevin_pc.py ${args} --install\n\nWindows (PowerShell):\niwr ${location.origin}/api/pc/agent.py -OutFile mevin_pc.py; python mevin_pc.py ${args} --install\n\nПапка на ПК: ~/mevin-workspace (другая: --workspace ПУТЬ) ↔ ${r.folder === null ? "без синхронизации" : "/workspace/" + r.folder}. Без --install — работает, пока открыт терминал. Удалить: python3 mevin_pc.py --uninstall`;
+    const t = await pcCommand($("#pcN").value.trim(), $("#pcS").checked ? $("#pcF").value.trim() : null); if (!t) return;
+    $("#sPcCmd").textContent = t;
     drawPc();
   };
   $("#pAdd").onclick = () => { pull(); provs.push({id: "p" + Date.now().toString(36).slice(-5), name: "", type: "openai", enabled: true, models: []}); drawP(); };
