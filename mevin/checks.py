@@ -107,7 +107,7 @@ def detect(root: Path, nested: bool = True) -> dict:
         if re.search(r"(?m)^test\s*:", mk):
             put("test", "make test", "цель test в Makefile")
     if nested and not _one_build(root):
-        for sub in _subprojects(root):
+        for sub in _go_work(root) or _subprojects(root):
             rel = sub.relative_to(root).as_posix()
             info = detect(sub, nested=False)
             langs += [x for x in info["languages"] if x not in langs]
@@ -134,6 +134,23 @@ def _one_build(root: Path) -> bool:
         return bool(json.loads(_read(root / "package.json") or "{}").get("workspaces"))
     except ValueError:
         return False
+
+
+def _go_work(root: Path) -> list:
+    """With go.work, its `use` list is the set of Go modules, at any depth; other nested projects come from the scan.
+    None without go.work."""
+    w = _read(root / "go.work")
+    if not w:
+        return None
+    w = re.sub(r"//.*", "", w)
+    use = re.findall(r"(?m)^\s*use\s+(?!\()(\S+)", w) + [x for b in re.findall(r"(?s)\buse\s*\((.*?)\)", w) for x in b.split()]
+    mods = []
+    for u in use:
+        d = (root / u.strip('"')).resolve()
+        if d != root.resolve() and d.is_relative_to(root.resolve()) and (d / "go.mod").is_file() and d not in mods:
+            mods.append(d)
+    other = [d for d in _subprojects(root) if not (d / "go.mod").is_file()]
+    return [root / d.relative_to(root.resolve()) for d in mods] + other
 
 
 def _subprojects(root: Path, limit: int = 8) -> list:

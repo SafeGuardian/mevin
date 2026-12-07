@@ -1130,6 +1130,13 @@ def test_checks_order_nested_keys_and_nested_edits(tmp_path):
     (w / "go.work").write_text("go 1.22\nuse ./a\n")
     (w / "a" / "go.mod").write_text("module a\n")
     assert checks.detect(w)["steps"].get("test:a") == "go test ./..."
+    (w / "examples" / "demo").mkdir(parents=True)
+    (w / "examples" / "demo" / "go.mod").write_text("module demo\n")  # not in go.work: not checked
+    (w / "libs" / "x" / "deep").mkdir(parents=True)
+    (w / "libs" / "x" / "deep" / "go.mod").write_text("module deep\n")
+    (w / "go.work").write_text("go 1.22\n\nuse (\n\t./a\n\t./libs/x/deep // core\n)\n")
+    gw = checks.detect(w)["steps"]
+    assert "test:a" in gw and "test:libs/x/deep" in gw and not any("demo" in k for k in gw), gw
     store = Store(tmp_path / "data")
     p = store.workspace / "proj"
     (p / "tests").mkdir(parents=True)
