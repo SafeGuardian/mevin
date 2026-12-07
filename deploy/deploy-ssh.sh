@@ -23,7 +23,7 @@ if [ ! -f "$ENVF" ]; then
   printf "MEVIN_DATA=/var/lib/mevin\nMEVIN_PUBLIC_URL=http://127.0.0.1:8031\nMEVIN_ADMIN_PASSWORD=%s\nMEVIN_SECRET=%s\n" "$(openssl rand -base64 15 | tr -d '/+=')" "$(openssl rand -hex 32)" > "$ENVF"
   umask 022
 fi
-DATA=$(sed -n 's/^\(MEVIN\|MIRAGE\)_DATA=//p' "$ENVF" | head -1); DATA=${DATA:-/var/lib/mevin}
+DATA=$(sed -n 's/^MEVIN_DATA=//p' "$ENVF" | head -1); DATA=${DATA:-$(sed -n 's/^MIRAGE_DATA=//p' "$ENVF" | head -1)}; DATA=${DATA:-/var/lib/mevin}
 id "$SUSER" >/dev/null 2>&1 || useradd --system --home "$DATA" --shell /bin/bash "$SUSER"
 mkdir -p "$DATA" /var/backups
 if [ -n "$(ls -A "$DATA" 2>/dev/null)" ]; then
