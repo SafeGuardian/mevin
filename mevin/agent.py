@@ -1025,8 +1025,13 @@ class Runner:
                 hist = history(group_view(c["messages"], speaker) if speaker else c["messages"], s["contextChars"], llm.has_vision(s), self.store.root)
                 step_s, extra = s, ""
                 pm = (s.get("plannerModel") or "").strip()
+                eff = {"off": "none"}.get(s.get("reasoningEffort"), s.get("reasoningEffort"))
+                par = inference.plan(c["messages"], s, self.store.usage()) if inference.enabled(s) and eff in (None, "auto") else None
+                em = ((s.get("escalateModel") or "").strip() or pm) if par and par["escalate"] else pm
                 if guard.escalate() and pm and pm != s["model"]:
                     step_s, extra = {**s, "model": pm}, f"Этот шаг выполняет более сильная модель ({pm}), потому что работа застопорилась: разберись в причине и наметь правильный путь."
+                elif par and par["escalate"] and em and em != s["model"]:
+                    step_s, extra = {**s, "model": em}, f"Этот шаг выполняет более сильная модель ({em}): ошибка повторяется, хотя размышления уже на пределе бюджета. Разберись в причине и наметь другой путь."
                 lastm = next((m for m in reversed(c["messages"]) if m["role"] in ("user", "tool")), None)
                 if top and lastm and lastm["role"] == "user" and s.get("skillHints", True):
                     hint = smart.skill_hints(self.store.skills(), c["messages"])
@@ -1040,7 +1045,7 @@ class Runner:
                 else:
                     hist.append({"role": "user", "content": note})
                 messages = [{"role": "system", "content": full}] + hist
-                a = msg("assistant", streaming=True, reasoning="", toolCalls=[], **tag, **({"escalated": pm} if step_s is not s else {}))
+                a = msg("assistant", streaming=True, reasoning="", toolCalls=[], **tag, **({"escalated": step_s["model"]} if step_s is not s else {}))
                 self.update(chat_id, lambda c: c["messages"].append(a))
                 buf, rbuf, last_push, last_touch = [], [], [0.0], [0.0]
 
@@ -1053,11 +1058,10 @@ class Runner:
                         if touch:
                             last_touch[0] = time.time()
                         self.set_msg(chat_id, a["id"], touch=touch, content="".join(buf), reasoning="".join(rbuf), notice="")
-                eff = {"off": "none"}.get(s.get("reasoningEffort"), s.get("reasoningEffort"))
-                if inference.enabled(s) and eff in (None, "auto"):
-                    eff, budget = inference.step(c["messages"], step_s is not s, s)
-                    step_s = {**step_s, "_thinkBudget": budget} if budget else step_s
-                    self.set_msg(chat_id, a["id"], effort=eff, **({"thinkBudget": budget} if budget else {}))
+                if par:
+                    eff, budget = par["effort"], par["budget"]
+                    step_s = {**step_s, "_thinkBudget": budget}
+                    self.set_msg(chat_id, a["id"], effort=eff, thinkBudget=budget, thinkWhy=par["reason"])
                 try:
                     call_llm = self._llm(step_s, messages, specs, on_delta, lambda n: self.set_msg(chat_id, a["id"], notice=n), None if eff in (None, "auto") else eff)
                     try:

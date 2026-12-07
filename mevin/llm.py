@@ -195,15 +195,16 @@ async def chat(settings: dict, messages: list, tools: list, on_delta=None, reaso
         body["temperature"] = temperature
     if reasoning_effort and native:
         body["reasoning_effort"] = reasoning_effort
-    if settings.get("_thinkBudget") and native:
-        body["reasoning_budget_tokens"] = int(settings["_thinkBudget"])  # Strata; llama.cpp and vLLM ignore unknown fields
+    param = settings.get("thinkBudgetParam") or "reasoning_budget_tokens"  # Strata's name; "none": the API takes only reasoning_effort
+    if settings.get("_thinkBudget") and native and param != "none":
+        body[param] = int(settings["_thinkBudget"])
     if native and not settings.get("_nousage"):
         body["stream_options"] = {"include_usage": True}
     if settings.get("_json") and not tools:
         body["response_format"] = {"type": "json_object"}
     headers = {"Accept": "text/event-stream", **headers_for(settings)}
     content, reasoning, calls, finish, done, usage = [], [], {}, None, False, None
-    in_think, timings, t0, first = False, None, time.time(), None
+    in_think, timings, t0, first, th = False, None, time.time(), None, [None, None]
     async with client(settings, httpx.Timeout(600, connect=20)) as c:
         async with c.stream("POST", settings["baseUrl"].rstrip("/") + "/chat/completions", json=body, headers=headers) as r:
             if r.status_code >= 400:
@@ -246,6 +247,7 @@ async def chat(settings: dict, messages: list, tools: list, on_delta=None, reaso
                 d = ch.get("delta") or ch.get("message") or {}
                 r_ = d.get("reasoning") or d.get("reasoning_content") or ""
                 if r_:
+                    th[0], th[1] = th[0] or time.time(), time.time()
                     reasoning.append(r_)
                     on_delta and on_delta("", r_)
                 txt = d.get("content") or ""
@@ -254,6 +256,8 @@ async def chat(settings: dict, messages: list, tools: list, on_delta=None, reaso
                     i = txt.find(tag)
                     part, txt = (txt[:i], txt[i + len(tag):]) if i >= 0 else (txt, "")
                     if part:
+                        if in_think:
+                            th[0], th[1] = th[0] or time.time(), time.time()
                         (reasoning if in_think else content).append(part)
                         on_delta and (on_delta("", part) if in_think else on_delta(part, ""))
                     if i >= 0:
@@ -278,7 +282,7 @@ async def chat(settings: dict, messages: list, tools: list, on_delta=None, reaso
     out = {"content": "".join(content).strip(), "reasoning": "".join(reasoning).strip(), "tool_calls": tcs, "finish": finish}
     out["usage"] = token_usage(usage, messages, out)
     from .inference import perf
-    out["perf"] = perf(t0, first, time.time(), timings, usage)
+    out["perf"] = perf(t0, first, time.time(), timings, usage, (th[1] - th[0]) * 1000 if th[0] else None, len(out["reasoning"]))
     return out
 
 

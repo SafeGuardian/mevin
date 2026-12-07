@@ -400,7 +400,8 @@ function perfLine(m) {
   if (p.prefill_tps) x.push(`чтение ${Math.round(p.prefill_tps)} ток/с (${p.prefill_n})`);
   if (p.decode_tps) x.push(`генерация ${Math.round(p.decode_tps)} ток/с`);
   if (p.cached != null) x.push(`кеш ${p.cached}`);
-  if (m.effort) x.push(`размышления: ${m.effort}${m.thinkBudget ? " ≤" + m.thinkBudget : ""}`);
+  if (m.effort) x.push(`размышления: ${m.effort}${m.thinkBudget ? " ≤" + m.thinkBudget : ""}${m.thinkWhy ? " — " + esc(m.thinkWhy) : ""}`);
+  if (p.think_n != null || p.think_ms != null) x.push(`думал ${p.think_n != null ? (p.think_est ? "≈" : "") + p.think_n + " ток" : ""}${p.think_ms != null ? " за " + (p.think_ms / 1000).toFixed(1) + " с" : ""}${m.thinkBudget && p.think_n > m.thinkBudget * 1.5 + 256 ? " (API не соблюдает бюджет)" : ""}`);
   return x.join(" · ");
 }
 function usageCard(u) {
@@ -821,6 +822,18 @@ async function settingsPage() {
       <h3 style="margin:18px 0 4px;font-size:14px">Inference Controller (бета)</h3>
       <label class="row small" style="margin:8px 0"><input type="checkbox" id="sIc" ${s.inferenceController ? "checked" : ""}> Включить: размышления по сложности шага, быстрая модель для служебных задач, история по скорости модели</label>
       <label class="field"><span>Быстрая модель для сжатия истории, памяти и маршрутизации (пусто — основная)</span><input id="sFm" list="mlist" value="${esc(s.fastModel || "")}"></label>
+      <div class="dim small">Progressive Adaptive Reasoning: новый запрос — стартовый бюджет; успешный рабочий шаг — уровнем ниже; повторная ошибка или шаги без прогресса — уровнем выше (архитектурная — на два); на потолке с повторными ошибками — более сильная модель.</div>
+      <label class="field"><span>Уровни бюджета размышлений, токены</span><input id="sTl" value="${esc((s.thinkLevels || [256, 512, 1024, 2048, 4096]).join(", "))}"></label>
+      <div class="row" style="flex-wrap:wrap">
+        <label class="field"><span>Старт для нового запроса</span><input id="sTs" type="number" value="${s.thinkStart || 2048}"></label>
+        <label class="field"><span>Потолок (и для high)</span><input id="sTm" type="number" value="${s.thinkMax || 4096}"></label>
+        <label class="field"><span>Не дольше, с (по скорости decode)</span><input id="sTsec" type="number" value="${s.thinkMaxSec ?? 90}"></label>
+        <label class="field"><span>Шагов без прогресса до повышения</span><input id="sTnp" type="number" value="${s.thinkNoProgressSteps || 3}"></label>
+        <label class="field"><span>Ошибок на потолке до эскалации</span><input id="sTea" type="number" value="${s.thinkEscalateAfter || 2}"></label>
+        <label class="field"><span>Файлов с ошибками — архитектурная</span><input id="sTaf" type="number" value="${s.thinkArchFiles || 4}"></label>
+      </div>
+      <label class="field"><span>Модель для эскалации (пусто — модель планировщика)</span><input id="sTem" list="mlist" value="${esc(s.escalateModel || "")}"></label>
+      <label class="field"><span>Параметр бюджета в API модели (пусто — reasoning_budget_tokens, как у Strata; none — только reasoning_effort)</span><input id="sTbp" value="${esc(s.thinkBudgetParam || "")}"></label>
       <label class="row small" style="margin:8px 0"><input type="checkbox" id="sSh" ${s.skillHints !== false ? "checked" : ""}> Подсказывать агенту подходящие навыки (только названия, загрузка через skill_load)</label>
       <div class="field"><span>Компьютеры: агент выполняет команды на ваших ПК и серверах (mevin_pc.py, нужен Python 3), а их папка workspace синхронизируется с /workspace в машине Mevin в обе стороны</span><div id="pcList" class="dim small">Загружаю…</div>
         <div class="row" style="flex-wrap:wrap"><input id="pcN" placeholder="Имя компьютера" style="max-width:180px"><input id="pcF" placeholder="Папка в /workspace (пусто — вся)" style="max-width:240px"><label class="row small" style="gap:6px"><input type="checkbox" id="pcS" checked>синхронизировать</label><button class="btn" id="sPc" type="button">Подключить компьютер</button></div><pre id="sPcCmd" style="white-space:pre-wrap;font-size:12px"></pre></div>
@@ -887,7 +900,10 @@ async function settingsPage() {
   };
   $("#pAdd").onclick = () => { pull(); provs.push({id: "p" + Date.now().toString(36).slice(-5), name: "", type: "openai", enabled: true, models: []}); drawP(); };
   $("#sS").onclick = async () => { S.settings = await api("/api/settings", {method: "PUT", body: {...s, model: $("#sM").value.trim(), contextChars: +$("#sC").value || 60000, vmLimits: {...(s.vmLimits || {}), memMb: +$("#vM").value || 3072, diskGb: +$("#vD").value || 6, procs: +$("#vP").value || 1024}, maxSteps: +$("#sSt").value || 30, agentName: $("#sN").value.trim() || s.agentName, sessionTools: $("#sT").checked, autoCompress: $("#sA").checked,
-    plannerModel: $("#sPl").value.trim(), fallbackModel: $("#sFb").value.trim(), ultraModel: $("#sUl").value.trim(), defaultMode: $("#sDm").value, diffReview: $("#sDr").checked, skillHints: $("#sSh").checked, inferenceController: $("#sIc").checked, fastModel: $("#sFm").value.trim(), publicUrl: $("#sPu").value.trim(),
+    plannerModel: $("#sPl").value.trim(), fallbackModel: $("#sFb").value.trim(), ultraModel: $("#sUl").value.trim(), defaultMode: $("#sDm").value, diffReview: $("#sDr").checked, skillHints: $("#sSh").checked, inferenceController: $("#sIc").checked, fastModel: $("#sFm").value.trim(),
+    thinkLevels: $("#sTl").value.split(/[\s,;]+/).map(Number).filter(x => x > 0), thinkStart: +$("#sTs").value || 2048, thinkMax: +$("#sTm").value || 4096,
+    thinkMaxSec: +$("#sTsec").value || 0, thinkNoProgressSteps: +$("#sTnp").value || 3, thinkEscalateAfter: +$("#sTea").value || 2, thinkArchFiles: +$("#sTaf").value || 4,
+    escalateModel: $("#sTem").value.trim(), thinkBudgetParam: $("#sTbp").value.trim(), publicUrl: $("#sPu").value.trim(),
     telegramAllowed: $("#sTg").value.trim(),
     macros: $("#sMac").value.split("\n").map(l => l.match(/^\s*\/?([\wа-яё-]+)\s*=\s*(.+)$/i)).filter(Boolean).map(m => ({name: m[1], text: m[2].replace(/\\n/g, "\n")})),
     modelCaps: Object.fromEntries($("#sCaps").value.split("\n").map(l => l.split("=")).filter(x => x.length === 2 && x[0].trim()).map(([k, v]) => [k.trim(), v.split(",").map(x => x.trim()).filter(Boolean)])), memoryChars: +$("#sMem").value || 6000, toolSelect: $("#sTs").checked, critic: $("#sCr").checked, autoTest: $("#sAt").checked, lessons: $("#sLe").checked, toolOutputChars: +$("#sTo").value || 12000, proxy: $("#sPx").value.trim(), providers: (pull(), provs.map(p => ({...p, name: p.name || TYPES[p.type]})))}}); S.models = null; toast("Сохранено"); renderSide(true); };

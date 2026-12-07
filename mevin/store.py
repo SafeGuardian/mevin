@@ -257,6 +257,9 @@ class Store:
                 e[0] += pf["prefill_n"]; e[1] += pf["prefill_ms"]
             if pf.get("decode_n"):
                 r["dec_tok"] = r.get("dec_tok", 0) + pf["decode_n"]; r["dec_ms"] = r.get("dec_ms", 0) + pf["decode_ms"]
+                if pf.get("decode_ms"):
+                    e = r.setdefault("dc", {}).setdefault(endpoint, [0, 0])
+                    e[0] += pf["decode_n"]; e[1] += pf["decode_ms"]
             for k in sorted(d)[:-90]:
                 d.pop(k)
             p.write_text(json.dumps(d, ensure_ascii=False), "utf-8")
