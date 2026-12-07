@@ -81,3 +81,38 @@ def test_members_endpoint(client):  # noqa: F811
     c = client.post("/api/chats", json={"members": ["main", "a1"]}).json()
     assert c["members"] == ["main", "a1"]
     assert client.put(f"/api/chats/{c['id']}/members", json={"members": ["a1", "a2"]}).json()["members"] == ["a1", "a2"]
+
+
+def test_drain_stops_between_steps_and_keeps_run_for_resume(client, monkeypatch):  # noqa: F811
+    calls = []
+
+    async def fake(settings, messages, tools, on_delta=None, reasoning_effort=None, temperature=None):
+        calls.append(1)
+        if len(calls) == 1:
+            main.runner.drain(limit=30)  # the update arrives while the model is answering
+            await asyncio.sleep(0.05)
+        return {"content": "", "reasoning": "", "tool_calls": [{"id": f"c{len(calls)}", "name": "fs_list", "arguments": "{}"}]}
+
+    monkeypatch.setattr(llm, "chat", fake)
+    active = main.store.root / "active.json"
+
+    async def go():
+        c = main.store.create_chat()
+        main.runner.send(c["id"], "посмотри файлы")
+        await main.runner.tasks[c["id"]]
+        other = main.store.create_chat()
+        assert main.runner.start(other["id"]) and other["id"] not in main.runner.running()  # queued for after the restart
+        for _ in range(40):
+            if (main.store.root / "drained").exists():
+                break
+            await asyncio.sleep(0.1)
+        return c["id"], other["id"]
+
+    try:
+        cid, oid = asyncio.run(go())
+    finally:
+        main.runner.draining = False
+    assert len(calls) == 1 and (main.store.root / "drained").exists()
+    tool = [m for m in main.store.chat(cid)["messages"] if m["role"] == "tool"]
+    assert tool and tool[-1]["toolStatus"] == "DONE"  # the step in progress finished, the next one did not start
+    assert {cid, oid} <= set(json.loads(active.read_text()))

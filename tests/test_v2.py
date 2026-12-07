@@ -1,3 +1,4 @@
+import os
 import asyncio
 import json
 import time
@@ -967,3 +968,39 @@ def test_run_checks_review_cases(tmp_path):
     assert run().startswith("run_checks: PASSED")  # fixed: leaves the baseline
     (q / "ok").unlink()
     assert run().startswith("run_checks: FAILED")  # regression is reported again
+
+
+def test_lsp_refs_def_and_diagnostics(tmp_path):
+    import asyncio
+    import pytest
+    from mevin import code, lsp
+    from mevin.store import Store
+    os.environ["MEVIN_LSP"] = "1"
+    if not lsp.server_for("python"):
+        pytest.skip("no Python language server")
+    store = Store(tmp_path / "data")
+    p = store.workspace / "proj"
+    p.mkdir(parents=True)
+    (p / "pyproject.toml").write_text("[project]\nname='p'\n")
+    (p / "a.py").write_text("class A:\n    def run(self):\n        return 1\n\n\nclass B:\n    def run(self):\n        return 2\n")
+    (p / "use.py").write_text("from a import A, B\n\n\ndef go():\n    A().run()\n    B().run()\n    return B().run()\n")
+    t = {x.name: x for x in code.code_tools(store)}
+
+    async def main():
+        try:
+            refs = await t["code_refs"].run({"path": "proj", "name": "B.run"})
+            assert "точно" in refs and "use.py:6" in refs and "use.py:7" in refs and "use.py:5" not in refs, refs
+            d = await t["code_def"].run({"path": "proj", "file": "use.py", "line": 5, "name": "run"})
+            assert d.startswith("a.py:2"), d
+            r = await t["apply_patch"].run({"path": "proj", "patch": "--- a/use.py\n+++ b/use.py\n@@ -6,2 +6,2 @@\n     B().run()\n-    return B().run()\n+    return B().walk()\n"})
+            assert "ошибки типов" in r and "use.py:7" in r, r
+            diag = await t["code_diagnostics"].run({"path": "proj", "files": ["use.py"]})
+            assert "walk" in diag and "error" in diag, diag
+        finally:
+            for c in list(lsp._clients.values()):
+                await c.close()
+            lsp._clients.clear()
+    try:
+        asyncio.run(asyncio.wait_for(main(), 150))
+    finally:
+        os.environ["MEVIN_LSP"] = "0"

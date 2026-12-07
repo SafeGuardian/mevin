@@ -340,6 +340,7 @@ class Runner:
         self.remote = Remote()
         self.asked: set[str] = set()
         self.shutting_down = False
+        self.draining = False  # an update is waiting: runs stop at the next step and continue after the restart
         self._gate: asyncio.Semaphore | None = None
         self._gate_n = 0
 
@@ -489,6 +490,9 @@ class Runner:
     def start(self, chat_id: str, task_title: str | None = None, on_done=None) -> bool:
         if chat_id in self.running():
             return False
+        if self.draining:
+            self._active(chat_id, task_title or "")  # resume() starts it on the new version
+            return True
         old = self.pending.pop(chat_id, None)
         if old and on_done is None:
             # A paused scheduled run (waiting for the user or asleep) continues with its title and completion callback.
@@ -539,6 +543,22 @@ class Runner:
             if c and not c.get("parentId") and self.start(cid, title or None):
                 out.append(cid)
         return out
+
+    def drain(self, limit: float = 900):
+        """SIGUSR1 from the deploy script: let every run finish its current step, keep them in active.json, then write
+        `drained` so the service can restart on the new version and resume them; the panel stays up meanwhile."""
+        if self.draining:
+            return
+        self.draining = True
+        log.info("draining before an update")
+
+        async def wait():
+            end = time.time() + limit
+            while self.running() and time.time() < end:
+                await asyncio.sleep(0.5)
+            (self.store.root / "drained").write_text(str(int(time.time())), "utf-8")
+            log.info("drained, %d runs still busy", len(self.running()))
+        asyncio.get_running_loop().create_task(wait())
 
     def stop(self, chat_id: str):
         t = self.tasks.get(chat_id)
@@ -630,6 +650,8 @@ class Runner:
         status, final = "ok", ""
         try:
             final = await (self._group(chat_id, task_title) if (self.store.chat(chat_id) or {}).get("members") else self._loop(chat_id, task_title))
+        except Drained:
+            status = "drained"
         except asyncio.CancelledError:
             if self.shutting_down:
                 raise
@@ -640,8 +662,8 @@ class Runner:
             log.exception("run failed")
             self.update(chat_id, lambda c: ([m.update(streaming=False) for m in c["messages"] if m.get("streaming")], c["messages"].append(msg("error", final))))
         finally:
-            if self.shutting_down:
-                return status
+            if self.shutting_down or status == "drained":
+                return status  # stays in active.json: resume() continues it after the restart
             self._active(chat_id, None)
             if self.deliver(chat_id) and status in ("ok", "paused"):
                 # A message arrived after the last step: answer it in a fresh run right after this one ends.
@@ -900,6 +922,8 @@ class Runner:
                 await self._plan_first(chat_id, s)
             deadline = time.time() + 60 * float(s.get("maxRunMinutes") or 0) if s.get("maxRunMinutes") else None
             for _ in range(int(s.get("maxSteps", 30)) if not task_title else max(int(s.get("maxSteps", 30)), 60)):
+                if self.draining and depth == 0:
+                    raise Drained()  # between steps: nothing half-done is lost
                 if deadline and time.time() > deadline:
                     raise RunLimit(f"Достигнут лимит времени запуска ({s.get('maxRunMinutes')} мин). Напишите «продолжай».")
                 if self.deliver(chat_id):
@@ -1090,6 +1114,10 @@ class Runner:
                     return last
             self.update(chat_id, lambda c: c["messages"].append(msg("error", f"Достигнут лимит шагов ({s.get('maxSteps', 30)}). Напишите «продолжай».")))
             return last
+
+
+class Drained(Exception):
+    """The server is about to restart for an update; the run continues after it."""
 
 
 class RunLimit(RuntimeError):

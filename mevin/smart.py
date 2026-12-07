@@ -11,7 +11,7 @@ log = logging.getLogger("mirage.smart")
 from . import llm
 
 CORE = {"message_user", "ask_user", "plan_update", "wait", "fs_read", "fs_edit", "fs_write", "fs_list", "grep", "shell_exec",
-        "skill_search", "skill_load", "memory_update", "delegate_task", "kb_read", "repo_map"}
+        "skill_search", "skill_load", "memory_update", "agent_memory_update", "delegate_task", "kb_read", "repo_map"}
 WORD = re.compile(r"[\wа-яё]{3,}", re.I)
 HINTS = {  # Russian task words → tool name fragments they usually need
     "браузер": "browser", "сайт": "browser", "страниц": "browser", "кликни": "browser", "ssh": "ssh", "сервер": "ssh",
@@ -21,7 +21,7 @@ HINTS = {  # Russian task words → tool name fragments they usually need
     "переимен": "fs_rename", "перемест": "fs_rename", "удали": "fs_delete", "папк": "fs_mkdir", "найди": "fs_search", "интернет": "web_fetch",
     "ссылк": "web_fetch", "url": "web_fetch", "http": "web_fetch", "прошл": "chat_", "вспомни": "chat_", "навык": "skill",
     "функци": "code_", "класс": "code_", "метод": "code_", "определ": "code_", "использ": "code_", "импорт": "code_", "рефактор": "code_",
-    "код": "code_", "проект": "code_", "патч": "apply_patch", "diff": "apply_patch", "дифф": "apply_patch",
+    "код": "code_", "тип": "code_diagnostics", "lsp": "code_", "проект": "code_", "патч": "apply_patch", "diff": "apply_patch", "дифф": "apply_patch",
 }
 
 PC_WORDS = re.compile(r"(?<![\wа-яё])(пк|pc|компьютер\w*|ноутбук\w*|ноут\w*|десктоп\w*|ai-agent-server)(?![\wа-яё])", re.I)

@@ -73,3 +73,8 @@ uploads up to 110 MB. Streaming needs `proxy_buffering off`, which the example s
 cd mevin && git pull && sh install.sh     # keeps your settings and data
 systemctl --user restart mevin            # if it runs as a service
 ```
+
+On a server installed with `deploy/deploy-ssh.sh`, run the same script again. It installs the new version next to
+the running one, waits until every running task finishes its current model step (up to `MEVIN_DRAIN_TIMEOUT`, 900 s),
+then restarts. The panel stays up while it waits; the restart takes a few seconds, and the tasks continue on the new
+version from where they stopped.

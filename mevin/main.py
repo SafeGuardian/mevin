@@ -50,6 +50,14 @@ async def lifespan(app):
     w = asyncio.create_task(runner.waker())
     from .telegram import Telegram
     tg = asyncio.create_task(Telegram(store, runner).loop())
+    import os
+    import signal
+    (store.root / "drained").unlink(missing_ok=True)
+    try:
+        asyncio.get_running_loop().add_signal_handler(signal.SIGUSR1, runner.drain)
+        (store.root / "drain.pid").write_text(str(os.getpid()), "utf-8")  # the deploy script drains only a process that can
+    except (NotImplementedError, RuntimeError, ValueError):
+        pass
     resumed = runner.resume()
     if resumed:
         logging.info("resumed chats after restart: %s", resumed)

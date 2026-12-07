@@ -346,6 +346,14 @@ _changed: dict = {}  # project root -> files changed since the last full green r
 _baseline: dict = {}  # project root -> tests that already failed in the first run, before the agent's edits
 
 
+def snippet_line(root: Path, path: str, line: int) -> str:
+    try:
+        ls = (root / path).read_text("utf-8", errors="replace").split("\n")
+    except OSError:
+        return ""
+    return ls[line - 1] if 0 < line <= len(ls) else ""
+
+
 def note_change(f: Path):
     """fs_edit/fs_write report edits here, so related tests and the baseline know about them."""
     f = f.resolve()
@@ -442,6 +450,10 @@ def code_tools(store, remote=None, shell: bool = True) -> list:
 
     async def code_def(a):
         root, _ = await prep(a)
+        if a.get("file") and a.get("line"):
+            return await def_at(root, a)
+        if not a.get("name"):
+            return "Нужно name=… или file=… и line=…"
         rows = ix.defs(root, a["name"])
         if not rows:
             return f"Определение «{a['name']}» не найдено{where(a)}. Проверь имя через code_symbols query=… или grep."
@@ -449,9 +461,96 @@ def code_tools(store, remote=None, shell: bool = True) -> list:
         more = f"\n…ещё {len(rows) - 5} определений с этим именем" if len(rows) > 5 else ""
         return "\n\n".join(out) + more
 
+    def lines_of(root, rows):
+        cache, out = {}, []
+        for p, ln in rows:
+            if p not in cache:
+                try:
+                    cache[p] = (root / p).read_text("utf-8", errors="replace").split("\n")
+                except OSError:
+                    cache[p] = []
+            text = cache[p][ln - 1].strip()[:160] if 0 < ln <= len(cache[p]) else ""
+            out.append(f"{p}:{ln}: {text}")
+        return out
+
+    def inside(root, f: Path):
+        try:
+            return f.resolve().relative_to(root).as_posix()
+        except ValueError:
+            return None  # the standard library or a dependency
+
+    async def lsp_refs(root, defs) -> tuple:
+        """Type-resolved references of these definitions, or (None, reason) without a language server."""
+        from . import lsp
+        found, used = [], set()
+        for p, short, _, _, ln, _, _ in defs[:3]:
+            c = await lsp.client(root, lang_of(root / p) or "")
+            if not c:
+                return None, ""
+            used.add(Path(c.cmd[0]).name)
+            line = snippet_line(root, p, ln)
+            try:
+                async with c.lock:
+                    for q in sorted({x for x, _ in ix.refs(root, short, 2000)} - {p})[:60]:  # servers search open files sooner than the disk
+                        await c.sync(root / q)
+                    locs = await c.locations("textDocument/references", root / p, ln, lsp.name_col(line, short), 60)
+            except Exception as e:
+                return None, f"сервер языка не ответил ({str(e)[:80]})"
+            found += [(rel, l2) for f, l2, _ in locs if (rel := inside(root, f))]
+        return sorted(set(found)), ", ".join(sorted(used))
+
+    async def def_at(root, a):
+        from . import lsp
+        rel = safe_rel(a["file"])
+        f, ln = (root / rel).resolve(), int(a["line"])
+        if not inside(root, f) or not f.is_file():
+            return f"Нет файла {a['file']} в проекте"
+        line = snippet_line(root, rel, ln)
+        col = lsp.name_col(line, a["name"]) if a.get("name") else int(a.get("col") or len(line) - len(line.lstrip()))
+        c = await lsp.client(root, lang_of(f) or "")
+        if not c:
+            return "Сервера языка для этого файла нет: ищи по имени — code_def name=…"
+        try:
+            async with c.lock:
+                locs = await c.locations("textDocument/definition", f, ln, col, 60)
+        except Exception as e:
+            return f"Сервер языка не ответил ({str(e)[:120]}): ищи по имени — code_def name=…"
+        if not locs:
+            return f"Сервер языка не нашёл определения для {rel}:{ln}:{col + 1}."
+        out = []
+        for g, l2, _ in locs[:3]:
+            r2 = inside(root, g)
+            out.append(f"{r2}:{l2}\n{snippet(root, r2, l2, l2 + 40, int(a.get('max_lines') or 40))}" if r2 else f"{g}:{l2} (вне проекта — библиотека)")
+        return "\n\n".join(out)
+
+    async def code_diagnostics(a):
+        from . import lsp
+        root, _ = await prep(a)
+        files = [safe_rel(x) for x in (a.get("files") or [])] or sorted(_changed.get(str(root), set()))
+        if not files:
+            return "Укажи files=[…]: какие файлы проверить сервером языка (изменённых с последнего полного run_checks нет)."
+        res = await lsp.file_diagnostics(root, files[:20], 30)
+        if res is None:
+            have = ", ".join(f"{k}: {v}" for k, v in lsp.available().items()) or "ни одного"
+            return f"Для этих файлов сервера языка нет (установлены: {have}). Проверь сборкой: run_checks."
+        rows = [f"{p}:{ln}:{col}: {sev}: {msg}" for p, ds in res.items() for ln, col, sev, msg in ds]
+        n_err = sum(1 for p, ds in res.items() for d in ds if d[2] == "error")
+        head = f"Сервер языка{where(a)}: {n_err} ошибок, {len(rows) - n_err} предупреждений в {len(res)} файлах"
+        return head + (":\n" + "\n".join(rows[:80]) if rows else ".")
+
     async def code_refs(a):
         root, _ = await prep(a)
-        rows, name = ix.refs(root, a["name"]), a["name"]
+        name = a["name"]
+        defs = ix.defs(root, name)
+        why = ""
+        if defs and a.get("exact", True):
+            rows, why = await lsp_refs(root, defs)
+            if rows is not None:
+                more = f" (определений с этим именем {len(defs)}, учтены первые 3)" if len(defs) > 3 else ""
+                if not rows:
+                    return f"Использований «{name}» не найдено{where(a)} — по серверу языка {why}{more}."
+                return f"{len(rows)} мест (точно, по типам — сервер языка {why}{where(a)}{more}):\n" + "\n".join(lines_of(root, rows[:200]))
+        rows = ix.refs(root, name)
         scope = ""
         if "." in name or "::" in name:
             homes = {p for p, *_ in ix.defs(root, name)}
@@ -462,17 +561,9 @@ def code_tools(store, remote=None, shell: bool = True) -> list:
                 scope = f", только в файлах определения и тех, что их импортируют"
         if not rows:
             return f"Использований «{a['name']}» не найдено{where(a)}."
-        cache, out = {}, []
-        for p, ln in rows:
-            if p not in cache:
-                try:
-                    cache[p] = (root / p).read_text("utf-8", errors="replace").split("\n")
-                except OSError:
-                    cache[p] = []
-            text = cache[p][ln - 1].strip()[:160] if ln <= len(cache[p]) else ""
-            out.append(f"{p}:{ln}: {text}")
         short = name.split(".")[-1].split("::")[-1]
-        return f"{len(rows)} мест (поиск по имени «{short}» без разбора типов{scope}; одноимённые символы тоже попадут):\n" + "\n".join(out)
+        why = f"; {why}" if why else "; сервера языка для этого проекта нет" if defs else ""
+        return f"{len(rows)} мест (поиск по имени «{short}» без разбора типов{scope}{why}; одноимённые символы тоже попадут):\n" + "\n".join(lines_of(root, rows))
 
     async def code_deps(a):
         root, _ = await prep(a)
@@ -516,8 +607,18 @@ def code_tools(store, remote=None, shell: bool = True) -> list:
         elif m:
             sync = f"\n⚠ ПК {m} сейчас не в сети: изменения уйдут на него при подключении."
         _changed.setdefault(str(root), set()).update(p for p, *_ in r["files"])
+        types = ""
+        from . import lsp
+        try:
+            res = await lsp.file_diagnostics(root, [p for p, *_, kind in r["files"] if kind != "удалён"], 20, errors_only=True)
+        except Exception:
+            res = None
+        if res:
+            errs = [f"  {p}:{ln}:{col}: {msg}" for p, ds in res.items() for ln, col, _, msg in ds]
+            if errs:
+                types = f"\n⚠ Сервер языка видит ошибки типов ({len(errs)}), патч оставлен — исправь:\n" + "\n".join(errs[:15])
         rows = "\n".join(f"  {p}: {kind} +{plus} −{minus}" for p, plus, minus, kind in r["files"])
-        return f"Патч применён{where(a)}, синтаксис проверен:\n{rows}{sync}\nТесты по изменённым файлам: run_checks scope=related; перед итогом — полный run_checks."
+        return f"Патч применён{where(a)}, синтаксис проверен:\n{rows}{sync}{types}\nТесты по изменённым файлам: run_checks scope=related; перед итогом — полный run_checks."
 
     async def run_step(root: Path, machine: str, cmd: str, timeout: int) -> tuple:
         """(exit code or None on timeout, output) for one command in the project folder, on the PC or this server's machine."""
@@ -549,7 +650,8 @@ def code_tools(store, remote=None, shell: bool = True) -> list:
         root, _ = await prep(a)
         info = checks.detect(root)
         st = ix.update(root)
-        body = {"languages": info["languages"], "steps": info["steps"], "why": info["why"], "code_files": st["files"],
+        from . import lsp
+        body = {"languages": info["languages"], "language_servers": lsp.available(), "steps": info["steps"], "why": info["why"], "code_files": st["files"],
                 "where": f"ПК {a['machine']}" if a.get("machine") else "сервер"}
         return json.dumps(body, ensure_ascii=False, indent=1)
 
@@ -622,10 +724,16 @@ def code_tools(store, remote=None, shell: bool = True) -> list:
         make_tool("code_symbols", "Индекс кода проекта: классы, функции, методы с номерами строк (Python, JS/TS, Go, Rust, Java, Kotlin, C/C++ и др.). "
                   "Фильтры: file — один файл или папка, query — часть имени. Индекс обновляется сам по изменённым файлам.",
                   {**base, "file": P("string", "Файл или папка внутри проекта"), "query": P("string", "Часть имени символа")}, ["path"], warned(code_symbols)),
-        make_tool("code_def", "Где определён класс/функция/метод и его код (до 60 строк). Имя можно с классом: Engine.run. Читает только нужный кусок вместо всего файла.",
-                  {**base, "name": P("string", "Имя символа"), "max_lines": P("integer", "Сколько строк кода показать")}, ["path", "name"], warned(code_def)),
-        make_tool("code_refs", "Где используется символ: файл:строка: текст, без мест определения. Перед переименованием или изменением сигнатуры.",
-                  {**base, "name": P("string", "Имя символа")}, ["path", "name"], warned(code_refs)),
+        make_tool("code_def", "Где определён класс/функция/метод и его код (до 60 строк). Имя можно с классом: Engine.run. Читает только нужный кусок вместо всего файла. "
+                  "С file= и line= (и name= — какое слово в строке) — куда ведёт этот вызов, по типам через сервер языка.",
+                  {**base, "name": P("string", "Имя символа"), "file": P("string", "Файл с вызовом, от папки проекта"), "line": P("integer", "Строка вызова"),
+                   "col": P("integer", "Колонка с 0, если не задано name"), "max_lines": P("integer", "Сколько строк кода показать")}, ["path"], warned(code_def)),
+        make_tool("code_refs", "Где используется символ: файл:строка: текст, без мест определения. Перед переименованием или изменением сигнатуры. "
+                  "Если есть сервер языка (LSP) — точно, по типам; иначе по имени.",
+                  {**base, "name": P("string", "Имя символа"), "exact": P("boolean", "false — искать по имени, без сервера языка")}, ["path", "name"], warned(code_refs)),
+        make_tool("code_diagnostics", "Ошибки типов и предупреждения сервера языка (LSP) по файлам без сборки: файл:строка:колонка: уровень: сообщение. "
+                  "По умолчанию — файлы, изменённые с последнего полного run_checks.",
+                  {**base, "files": {"type": "array", "items": {"type": "string"}, "description": "Файлы от папки проекта"}}, ["path"], warned(code_diagnostics)),
         make_tool("apply_patch", "Применить unified diff сразу к нескольким файлам проекта: всё или ничего. Пути в патче — от папки проекта "
                   "(--- a/src/x.py, +++ b/src/x.py; новый файл: --- /dev/null; удалить: +++ /dev/null). Блок @@ должен совпадать с текущим файлом, "
                   "иначе конфликт и ничего не пишется. После записи проверяется синтаксис, при ошибке все файлы откатываются. "
