@@ -40,3 +40,30 @@ def test_pc_exec_roundtrip():
         await t
         assert "hello-pc" in out and "[код выхода 0]" in out
     asyncio.run(go())
+
+
+def test_pc_strict_machine_name():
+    async def go():
+        r = Remote()
+        await r.poll("ai-agent-server", "Linux", wait=0.01)
+        for wrong in ("DESKTOP-123", "laptop", ""):
+            try:
+                await r.run(wrong, "echo hi", timeout=1)
+                raise AssertionError("ran on another PC")
+            except ValueError as e:
+                assert "не подставляется" in str(e)
+        t = asyncio.create_task(r.run("AI-Agent-Server", "echo hi", timeout=1))
+        job = await r.poll("ai-agent-server", wait=1)
+        assert not r.result(job["id"], "spoof", 0, machine="other-pc")
+        assert r.result(job["id"], "hi", 0, machine="ai-agent-server")
+        assert "hi" in await t
+    asyncio.run(go())
+
+
+def test_shared_token_cannot_poll_as_registered_pc(tmp_path):
+    main.init(tmp_path)
+    c = TestClient(main.app)
+    main.store.save_settings({"pcTokenHash": main._hash("pc_shared")})
+    main.store.db.execute("INSERT INTO pcs(id, name, token_hash) VALUES('1', 'ai-agent-server', ?)", (main._hash("pc_own"),))
+    h = {"X-PC-Token": "pc_shared"}
+    assert c.get("/api/pc/poll?name=ai-agent-server", headers=h).status_code == 403

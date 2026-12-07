@@ -606,12 +606,14 @@ def pc_agent_script():
 
 @app.get("/api/pc/poll")
 async def pc_poll(name: str = "", info: str = "", m: dict = Depends(pc_auth)):
+    if not m.get("name") and name[:64] in remote_mod.pcs(store):
+        raise HTTPException(403, "Это имя занято компьютером со своим токеном: общий токен не может работать от его имени")
     return await runner.remote.poll((m.get("name") or name)[:64], info[:200])
 
 
 @app.post("/api/pc/result")
-def pc_result(body: dict = Body(...), _=Depends(pc_auth)):
-    return {"ok": runner.remote.result(str(body.get("id")), str(body.get("output") or "")[:200_000], body.get("code"))}
+def pc_result(body: dict = Body(...), m: dict = Depends(pc_auth)):
+    return {"ok": runner.remote.result(str(body.get("id")), str(body.get("output") or "")[:200_000], body.get("code"), m.get("name"))}
 
 
 @app.get("/api/pc")

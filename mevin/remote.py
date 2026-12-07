@@ -30,21 +30,28 @@ class Remote:
         except asyncio.TimeoutError:
             return None
 
-    def result(self, job_id: str, output: str, code) -> bool:
-        f = self.waiters.pop(job_id, None)
-        if not f or f.done():
+    def result(self, job_id: str, output: str, code, machine: str | None = None) -> bool:
+        """machine: the PC that answers, when its token names it; a job only takes the answer of the PC it was sent to."""
+        w = self.waiters.get(job_id)
+        if not w or (machine is not None and w[1] != machine):
+            return False
+        f = self.waiters.pop(job_id)[0]
+        if f.done():
             return False
         f.set_result((output, code))
         return True
 
     async def run(self, name: str, command: str, cwd: str = "", timeout: int = 120, kind: str = "exec") -> str:
         on = self.online()
-        if name not in on and len(on) == 1:
-            name = next(iter(on))  # the model often uses the host name instead of the registered one; with one PC online there is no ambiguity
         if name not in on:
-            raise ValueError(f"Компьютер «{name}» не на связи. В сети: {', '.join(self.online()) or 'никого'}")
-        jid = secrets.token_hex(8)
-        f = self.waiters[jid] = asyncio.get_running_loop().create_future()
+            same = [n for n in on if n.casefold() == (name or "").strip().casefold()]
+            if len(same) != 1:
+                raise ValueError(f"Компьютер «{name}» не на связи. В сети: {', '.join(on) or 'никого'}. "
+                                 "Укажи machine точно как в pc_list: другой компьютер вместо него не подставляется.")
+            name = same[0]
+        jid = secrets.token_hex(16)
+        f = asyncio.get_running_loop().create_future()
+        self.waiters[jid] = (f, name)
         await self.machines[name]["queue"].put({"id": jid, "type": kind, "command": command, "cwd": cwd, "timeout": timeout})
         try:
             out, code = await asyncio.wait_for(f, timeout + 30)
