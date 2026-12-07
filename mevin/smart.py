@@ -318,6 +318,10 @@ def task_state(task: dict | None, name: str, args: str, status: str, text: str) 
     results and the failures not fixed yet. It is shown in the state note on every step."""
     t = dict(task or {})
     head = re.sub(r"\s+", " ", (text or "").strip())[:160]
+    try:
+        args = json.dumps(json.loads(args), ensure_ascii=False, sort_keys=True)
+    except (TypeError, ValueError):
+        pass
     a = re.sub(r"\s+", " ", args or "")[:100]
     if status == "DONE" and re.match(r"exit (?!0\b)-?\d+", text or ""):
         status = "ERROR"  # shell_exec reports a failed command as a normal result starting with its exit code
@@ -327,6 +331,7 @@ def task_state(task: dict | None, name: str, args: str, status: str, text: str) 
             t["facts"] = t["facts"][:3] + t["facts"][-10:]  # the first results (setup, paths) matter for the whole task
         t["failed"] = [f for f in t.get("failed") or [] if not f.startswith(f"{name}({a})")]
     elif status == "ERROR":
+        t["facts"] = [f for f in t.get("facts") or [] if not f.startswith(f"{name}({a})")]
         t["failed"] = ([f for f in t.get("failed") or [] if not f.startswith(f"{name}({a})")] + [f"{name}({a}) → {head}"])[-4:]
     return t
 

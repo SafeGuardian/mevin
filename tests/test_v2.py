@@ -704,3 +704,12 @@ def test_answer_keeps_goal(client, monkeypatch):  # noqa: F811
         return main.store.chat(c["id"])
     c = asyncio.run(go())
     assert c["task"]["goal"] == "подними сервер" and c["task"]["updates"] == ["8080"]
+
+
+def test_task_state_rerun_failure_and_json_retry():
+    from mevin import smart
+    t = smart.task_state({}, "shell_exec", '{"cmd": "make"}', "DONE", "exit 0\nok")
+    t = smart.task_state(t, "shell_exec", '{"cmd":"make"}', "DONE", "exit 2\nfail")
+    assert not t["facts"] and len(t["failed"]) == 1
+    t = smart.task_state(t, "shell_exec", '{ "cmd" : "make" }', "DONE", "exit 0\nok")
+    assert not t["failed"] and len(t["facts"]) == 1
