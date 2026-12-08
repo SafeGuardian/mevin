@@ -896,6 +896,8 @@ async def inbox_answer(iid: str, body: dict = Body(...), _: str = Depends(auth))
     if not ans:
         raise HTTPException(400, "Пустой ответ")
     act, note = it.get("action") or {}, ""
+    if it.get("status") not in ("open", "snoozed") and act.get("type") in ("pc_exec", "host_exec", "ssh_exec"):
+        raise HTTPException(409, "Запрос уже закрыт")
     if act.get("type") == "enable_task" and sched.get(act.get("task") or ""):
         on = ans.casefold() == (it["options"] or ["Включить"])[0].casefold()
         sched.save({"enabled": on}, act["task"])
