@@ -928,6 +928,9 @@ async def _approved_exec(it: dict, act: dict):
         else:
             from .devin_tools import ws_path
             from .shells import run_cmd, shell_env
+            from .tools import STRICT_DENIED, strict
+            if strict(store):
+                raise ValueError(STRICT_DENIED)
             code, b = await run_cmd(act["command"], ws_path(store, act.get("cwd") or ""), shell_env(store), config.SHELL_TIMEOUT)
             out = ("Таймаут" if code is None else f"exit {code}") + "\n" + b.decode(errors="replace")
         out = runner.redact(out)
