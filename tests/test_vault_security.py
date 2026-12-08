@@ -86,7 +86,7 @@ def test_dangerous_ssh_goes_to_user(tmp_path):
     st, v, asked = Store(tmp_path), Vault(tmp_path), []
     v.put({"id": "prod", "name": "prod", "kind": "ssh", "host": "127.0.0.1", "secret": "pw"}, 1)
 
-    async def confirm(kind, target, command, cwd):
+    async def confirm(kind, target, command, cwd, **kw):
         asked.append((kind, target, command))
         return "на подтверждении"
     ssh = {t.name: t for t in vault_tools(v, st, confirm)}["ssh_exec"]
@@ -129,3 +129,12 @@ def test_disabled_skill_does_not_load(tmp_path):
     st = Store(tmp_path)
     st.put_skill("s", {"SKILL.md": "---\nname: s\ndescription: d\n---\nbody"}, enabled=False, b64=False)
     assert "отключён" in run({t.name: t for t in build_tools(st)}["skill_load"], name="s")
+
+
+def test_closed_and_strict_approvals_do_not_run(client):  # noqa: F811
+    from mevin import bots, main
+    it = bots.add(main.store, None, None, "permission", "t", "", ["Выполнить", "Отклонить"], action={"type": "host_exec", "machine": "", "command": "true", "cwd": ""})
+    bots.close(main.store, it["id"], "done", "Отклонить")
+    assert client.post("/api/login", json={"password": "pw"}).status_code == 200
+    r = client.post(f"/api/inbox/{it['id']}/answer", json={"answer": "Выполнить"})
+    assert r.status_code == 409
