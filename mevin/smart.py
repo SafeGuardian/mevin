@@ -11,7 +11,7 @@ log = logging.getLogger("mirage.smart")
 from . import llm
 
 CORE = {"message_user", "ask_user", "plan_update", "wait", "fs_read", "fs_edit", "fs_write", "fs_list", "grep", "shell_exec",
-        "skill_search", "skill_load", "memory_update", "agent_memory_update", "delegate_task", "kb_read", "repo_map"}
+        "skill_search", "skill_load", "memory_update", "agent_memory_update", "delegate_task", "kb_read", "repo_map", "task_propose", "task_record", "task_records", "task_update"}
 WORD = re.compile(r"[\wа-яё]{3,}", re.I)
 HINTS = {  # Russian task words → tool name fragments they usually need
     "браузер": "browser", "сайт": "browser", "страниц": "browser", "кликни": "browser", "ssh": "ssh", "сервер": "ssh",

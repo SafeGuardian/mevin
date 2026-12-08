@@ -6,7 +6,7 @@ Open **Движки** in V2. Every new module is disabled by default. No operati
 
 | Module | Scope |
 |---|---|
-| tasks | Profile-scoped obligations, P0–P3, deadlines, status, filtering, editing |
+| tasks | Personal and agent task boards, P0–P3, proposals, projects, subtasks, checklist, timers, daily plan, reminders and statistics |
 | events | Durable administrator events and narrowly scoped external publishers |
 | workflows | Persisted dependency graph (DAG), record/dispatch/approval nodes, restart handling |
 | artifacts | Register workspace files, list, download, delete, SHA-256 |
@@ -72,7 +72,7 @@ Use the actual current Unix timestamp in milliseconds. The replay window is five
 
 Register a workspace-relative file using the panel or artifact_capture. Download through the admin UI. Hidden paths, symlinks, hard-linked source files and unsupported types are rejected; limits are 20 MiB per file and 200 MiB total. A subagent registers files in its own workspace. Download attachments are integrity-checked, not executable previews. Review confidential files before sharing.
 
-Task tools are task_record, task_records, task_update. Source identity deduplicates records within a profile. Task and memory lists do not grant permission to perform any action. Memory retrieval ranks local text with BM25 and character trigrams; no embeddings or external data transfer. Expired notes are excluded from retrieval, not deleted. Legacy memory is unchanged.
+Task tools are task_record, task_records, task_update for agent-owned tasks; task_propose submits personal tasks for user review. Source identity deduplicates records within a profile. See [Task Registry](task-registry.md). Task and memory lists do not grant permission to perform any action. Memory retrieval ranks local text with BM25 and character trigrams; no embeddings or external data transfer. Expired notes are excluded from retrieval, not deleted. Legacy memory is unchanged.
 
 ## Benchmark and telemetry
 

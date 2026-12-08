@@ -144,7 +144,7 @@ Install task-specific skills from a local ZIP, an HTTPS Git repository (includin
 
 ## Optional engines (experimental)
 
-See [Optional engines](docs/engines.md) for the opt-in task registry, event/workflow system, artifact store, memory, inspector, metrics, permission and model endpoint controls, benchmark and backup commands. These modules are disabled by default; enable individual modules from the V2 **Движки** page.
+See [Optional engines](docs/engines.md) for the opt-in [Task Registry](docs/task-registry.md), event/workflow system, artifact store, memory, inspector, metrics, permission and model endpoint controls, benchmark and backup commands. These modules are disabled by default; enable individual modules from the V2 **Движки** page.
 
 ## Documentation
 
