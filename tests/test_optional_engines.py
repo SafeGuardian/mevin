@@ -77,3 +77,10 @@ def test_provider_quota(tmp_path):
     asyncio.run(call())
     with pytest.raises(PermissionError):
         asyncio.run(call())
+
+def test_memory_scope_and_expiry(tmp_path):
+    _, e = make(tmp_path,memory=True)
+    e.memory_record("one",{"text":"release Friday","source":"mail-1"})
+    e.memory_record("two",{"text":"release other","source":"mail-2"})
+    e.memory_record("one",{"text":"release old","source":"mail-3","expires":"2000-01-01"})
+    assert [x["source"] for x in e.memory_search("one","release")] == ["mail-1"]

@@ -293,7 +293,7 @@ def sync(body: dict = Body(...), who: str = Depends(auth)):
             out["skills"].append({"dir": row["key"], "deleted": True, "updatedAt": row["updated_at"]} if row["deleted"] or not sk else
                                  {"dir": row["key"], "files": store.skill_files(row["key"]), "enabled": sk["enabled"], "updatedAt": row["updated_at"]})
         elif row["kind"] == "settings":
-            out["settings"] = {"value": {k: v for k, v in store.settings().items() if k != "optionalEngines" and not (locked and k in SENSITIVE_SETTINGS)}, "updatedAt": row["updated_at"]}
+            out["settings"] = {"value": {k: v for k, v in store.settings().items() if k not in ("optionalEngines", "skillGitRepos") and not (locked and k in SENSITIVE_SETTINGS)}, "updatedAt": row["updated_at"]}
         elif row["kind"] == "mcp" and not locked:
             out["mcp"] = {"value": store.mcp(), "updatedAt": row["updated_at"]}
         if budget:
@@ -877,7 +877,8 @@ def bot_update(bid: str, body: dict = Body(...), who: str = Depends(auth)):
 
 
 @app.delete("/api/bots/{bid}")
-def bot_delete(bid: str, _: str = Depends(auth)):
+def bot_delete(bid: str, who: str = Depends(auth)):
+    panel_only(who, "удаление профилей агентов")
     _bot(bid)
     for t in sched.list():
         if t.get("agent") == bid:

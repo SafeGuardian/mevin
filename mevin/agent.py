@@ -960,6 +960,9 @@ class Runner:
         if not speaker and ((self.store.chat(chat_id) or {}).get("model") or "").strip():
             s = {**s, "model": self.store.chat(chat_id)["model"].strip()}
         s = smart.apply_mode(s, (self.store.chat(chat_id) or {}) if not speaker else {})
+        if self.engines.on("data_policy"):
+            self.engines.data_guard(llm.resolve(s))
+            s = {**s, "_ops_no_proxy": True}
         s = {**s, "contextChars": fit_context(s["contextChars"], await llm.model_ctx(s))}
         jroot = (self.store.chat(chat_id) or {}).get("workspaceRoot")
         st = Jail(self.store, jroot, self.store.root / "vm-layers" / chat_id) if jroot else self.store  # a sub-agent in a worktree sees only that folder
@@ -1010,6 +1013,7 @@ class Runner:
             profile_id = prof["id"] if prof else None
             if not jroot:
                 tools += self.engines.task_tools(profile_id, chat_id)
+                tools += self.engines.memory_tools(profile_id)
             self.engines.catalog(chat_id, profile_id, tools)
             tools = [t for t in tools if self.engines.permission(profile_id, t.name)]
             by = {t.name: t for t in tools}

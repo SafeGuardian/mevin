@@ -37,7 +37,7 @@ def router_for(get, admin):
     def records(kind: str):
         e, _ = get()
         mod = {"task":"tasks", "event":"events", "workflow":"workflows", "workflow_run":"workflows",
-               "artifact":"artifacts", "benchmark":"benchmark"}.get(kind)
+               "artifact":"artifacts", "benchmark":"benchmark", "memory":"memory"}.get(kind)
         if not mod:
             raise HTTPException(404, "Unknown record type")
         run(e.require, mod)
@@ -89,6 +89,17 @@ def router_for(get, admin):
         return Response(data, media_type="application/octet-stream", headers={
             "Content-Disposition": f'attachment; filename="{item["id"]}.bin"',
             "X-Content-Type-Options": "nosniff", "Cache-Control": "no-store"})
+
+    @router.delete("/artifacts/{key}")
+    def artifact_delete(key: str):
+        e, _ = get()
+        return {"ok": run(e.forget_artifact, key)}
+
+    @router.delete("/memory/{key}")
+    def memory_delete(key: str):
+        e, _ = get()
+        run(e.require, "memory")
+        return {"ok": e.delete("memory", key)}
 
     @router.get("/inspector")
     def inspector():
