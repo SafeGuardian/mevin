@@ -56,8 +56,45 @@ def cmd_setup(a) -> int:
     save_env({"MEVIN_DATA": data, "MEVIN_PUBLIC_URL": url.rstrip("/"), "MEVIN_ADMIN_PASSWORD": pw,
               "MEVIN_SECRET": old.get("MEVIN_SECRET") or secrets.token_hex(32)})
     Path(data).mkdir(parents=True, exist_ok=True)
+    setup_model(a, Path(data), ask)
     print("Готово." + (f" Пароль панели: {pw}" if gen else "") + "\nЗапуск: mevin serve")
     return 0
+
+
+def check_model(url: str, key: str) -> tuple:
+    """(models, error) of an OpenAI-compatible endpoint."""
+    import asyncio
+    from . import llm
+    if not url.startswith(("http://", "https://")):
+        return [], "адрес должен начинаться с http:// или https://"
+    g = asyncio.run(llm.list_models({"baseUrl": url, "apiKey": key, "providers": []}))[0]
+    return g.get("models") or [], g.get("error")
+
+
+def setup_model(a, data: Path, ask) -> None:
+    """The model step of setup: endpoint, key, a connection check and the model. Empty: set it up later in the panel."""
+    from .store import Store
+    st = Store(data)
+    cur = st.settings()
+    url = (getattr(a, "model_url", "") or "").strip() or ("" if a.yes else ask("Адрес API модели, OpenAI-совместимый (пусто — настроить потом в панели)", cur.get("baseUrl") or "").strip())
+    if not url:
+        if not cur.get("baseUrl"):
+            print("Модель не настроена: панель предложит это при первом входе.")
+        return
+    key = getattr(a, "model_key", "") or ""
+    if not key and not a.yes:
+        key = getpass.getpass("API-ключ (пусто — без ключа или оставить прежний): ").strip()
+    key = key or (cur.get("apiKey") if url.rstrip("/") == (cur.get("baseUrl") or "").rstrip("/") else "") or ""
+    models, err = check_model(url.rstrip("/"), key)
+    print(f"Связь с моделью: {'есть, моделей ' + str(len(models)) if not err else 'нет — ' + err}")
+    if models and not a.yes:
+        print("  " + ", ".join(models[:12]) + (" …" if len(models) > 12 else ""))
+    model = (getattr(a, "model", "") or "").strip() or (cur.get("model") if cur.get("model") in models else "") or (models[0] if models else "")
+    if not a.yes:
+        model = ask("Модель", model).strip()
+    if not model:
+        print("Модель не выбрана: укажите её в панели, раздел «Настройки».")
+    st.save_settings({"baseUrl": url.rstrip("/"), "apiKey": key, **({"model": model} if model else {})})
 
 
 def _ensure_config():
@@ -162,6 +199,16 @@ def cmd_doctor(a) -> int:
         print(f"  {'+' if ok else '-'} {extra:8} {'есть' if ok else hint}")
     for tool in ("git", "gigacode", "unshare"):
         print(f"  {'+' if shutil.which(tool) else '-'} {tool}")
+    if ENV_FILE.is_file() and os.environ.get("MEVIN_DATA"):
+        from .store import Store
+        s = Store(Path(os.environ["MEVIN_DATA"])).settings()
+        if not s.get("baseUrl"):
+            print("  - модель: не настроена (mevin setup или мастер в панели)")
+        else:
+            models, err = check_model(s["baseUrl"], s.get("apiKey") or "")
+            ok = not err and (not s.get("model") or "|" in s["model"] or s["model"] in models)
+            print(f"  {'+' if ok else '-'} модель {s.get('model') or '(не выбрана)'} на {s['baseUrl']}: "
+                  + (err or ("есть связь" if ok else "сервер не знает такой модели")))
     return 0
 
 
@@ -181,6 +228,9 @@ def main(argv=None) -> int:
     p.add_argument("--yes", action="store_true", help="без вопросов, значения по умолчанию")
     p.add_argument("--password", default="")
     p.add_argument("--port", type=int, default=8031)
+    p.add_argument("--model-url", default=os.environ.get("MEVIN_MODEL_URL", ""), help="адрес API модели, например https://api.openai.com/v1")
+    p.add_argument("--model-key", default=os.environ.get("MEVIN_MODEL_KEY", ""), help="API-ключ (или переменная MEVIN_MODEL_KEY)")
+    p.add_argument("--model", default=os.environ.get("MEVIN_MODEL", ""), help="модель; пусто — первая из списка сервера")
     p.set_defaults(fn=cmd_setup)
     p = sub.add_parser("token", help="токены для внешних клиентов")
     p.add_argument("action", choices=["create", "list"])

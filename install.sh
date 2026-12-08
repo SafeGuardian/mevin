@@ -3,6 +3,7 @@
 #   sh install.sh                  # core + recommended extras into ~/.local/share/mevin/venv, command ~/.local/bin/mevin
 #   MEVIN_EXTRAS=all sh install.sh # + browser (Playwright Chromium) and SSH
 #   sh install.sh --service        # also a systemd service (user service, or system service when run as root)
+#   MEVIN_MODEL_URL=https://api.openai.com/v1 MEVIN_MODEL_KEY=sk-… sh install.sh   # model set up without questions
 set -eu
 EXTRAS="${MEVIN_EXTRAS:-recommended}"
 SRC="${MEVIN_SOURCE:-}"
@@ -61,5 +62,8 @@ fi
 
 say "Готово. Команда: $BIN_DIR/mevin"
 case ":$PATH:" in *":$BIN_DIR:"*) ;; *) echo "Добавьте в PATH: export PATH=\"$BIN_DIR:\$PATH\"" ;; esac
-[ "$SERVICE" = 1 ] || echo "Запуск: mevin serve   →  http://127.0.0.1:8031"
-grep -h '^MEVIN_ADMIN_PASSWORD=' "${MEVIN_ENV_FILE:-$HOME/.config/mevin/mevin.env}" 2>/dev/null | sed 's/^MEVIN_ADMIN_PASSWORD=/Пароль панели: /' || true
+ENVF="${MEVIN_ENV_FILE:-$HOME/.config/mevin/mevin.env}"
+[ "$SERVICE" = 1 ] || echo "Запуск: mevin serve"
+echo "Панель: http://127.0.0.1:${MEVIN_PORT:-8031}$(grep -h '^MEVIN_PUBLIC_URL=' "$ENVF" 2>/dev/null | sed 's/^MEVIN_PUBLIC_URL=/  (публичный адрес: /; s/$/)/')"
+grep -h '^MEVIN_ADMIN_PASSWORD=' "$ENVF" 2>/dev/null | sed 's/^MEVIN_ADMIN_PASSWORD=/Пароль панели: /' || true
+echo "Дальше: откройте панель, мастер первого входа поможет подключить модель, телефон и ПК. Проверка: mevin doctor"
