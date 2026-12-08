@@ -408,12 +408,12 @@ function checksCard(p, live) {
   const ic = {PASSED: ["check_circle", "var(--ok)"], FAILED: ["cancel", "var(--err)"], TIMEOUT: ["timer_off", "var(--err)"], NOT_RUN: ["schedule", "var(--dim)"], SKIPPED: ["block", "var(--dim)"], ERROR: ["error", "var(--err)"]};
   const rows = st.map(x => {
     const [k, sub] = x.step.split(":"), name = (CHECK_NAMES[k] || k) + (sub ? " · " + sub : "");
-    const right = x.status === "running" ? `${Math.round(x.seconds || 0)} / ${x.limit} с` : x.status === "pending" ? "Ожидание" : x.status === "NOT_RUN" ? "не успели" : x.status === "SKIPPED" ? "пропущено" : `${x.seconds ?? 0} с${x.resumed ? " · из прошлого прогона" : ""}`;
+    const right = x.status === "running" ? `${Math.round(+x.seconds || 0)} / ${Math.round(+x.limit || 0)} с` : x.status === "pending" ? "Ожидание" : x.status === "NOT_RUN" ? "не успели" : x.status === "SKIPPED" ? "пропущено" : `${+x.seconds || 0} с${x.resumed ? " · из прошлого прогона" : ""}`;
     const mark = x.status === "running" ? '<span class="spin"></span>' : x.status === "pending" ? icon("radio_button_unchecked", "dim") : `<span style="color:${ic[x.status]?.[1] || "var(--dim)"}">${icon(ic[x.status]?.[0] || "help")}</span>`;
     return `<div class="ckrow ${x.status === "pending" ? "dim" : ""}">${mark}<span class="grow">${esc(name)}</span><span class="dim small">${right}</span></div>`;
   }).join("");
   const head = live ? `${done}/${st.length}` : esc(p.status || "");
-  return `<div class="ckcard"><div class="row"><b class="grow">${esc(p.title || "Проверки")}</b><span class="dim small">${head} · ${Math.round(p.elapsed || 0)} из ${p.budget} с</span></div>
+  return `<div class="ckcard"><div class="row"><b class="grow">${esc(p.title || "Проверки")}</b><span class="dim small">${head} · ${Math.round(+p.elapsed || 0)} из ${Math.round(+p.budget || 0)} с</span></div>
     <div class="ckbar"><i style="width:${st.length ? Math.round(done / st.length * 100) : 0}%"></i></div>${rows}${live && p.tail ? `<pre class="cktail">${esc(p.tail)}</pre>` : ""}</div>`;
 }
 function dur(ms) { const s = Math.max(1, Math.round(ms / 1000)); return s < 60 ? `${s}с` : s < 3600 ? `${Math.floor(s / 60)}м ${s % 60}с` : `${Math.floor(s / 3600)}ч ${Math.floor(s % 3600 / 60)}м`; }
