@@ -18,7 +18,7 @@ from urllib.parse import urlsplit
 MODULES = ("tasks", "events", "workflows", "artifacts", "inspector", "observability",
            "permissions", "providers", "data_policy", "benchmark", "backup", "memory", "sharding")
 PRIORITIES = ("P0", "P1", "P2", "P3")
-STATES = ("open", "waiting", "done", "cancelled")
+STATES = ("proposed", "open", "in_progress", "waiting", "done", "cancelled", "rejected")
 LIMIT = 2000
 ARTIFACT_MAX = 20 * 1024 * 1024
 ARTIFACT_EXT = {".pdf", ".docx", ".xlsx", ".pptx", ".csv", ".txt", ".md", ".png", ".jpg", ".jpeg", ".zip"}
@@ -191,42 +191,13 @@ class Engines:
                 files=self.shards.status()
             return {"enabled":self.on("sharding"),"targetMiB":settings(self.store).get("shardMiB",64),"files":files}
 
-    def task(self, body, key=None, owner=None, chat=None):
-        self.require("tasks")
-        key = key or ident()
-        with self.store.lock:
-            old = self.get("task", key)
-            if owner is not None and old and old["owner"] != owner:
-                raise PermissionError("Task belongs to another profile")
-            b = {**(old or {}), **{k: body[k] for k in ("title", "details", "priority", "state", "due", "source") if k in body}}
-            p, s = b.get("priority", "P2"), b.get("state", "open")
-            if p not in PRIORITIES or s not in STATES:
-                raise ValueError("Invalid priority or state")
-            due = b.get("due", "")
-            if due:
-                if not isinstance(due, str) or len(due) != 10:
-                    raise ValueError("Due must be YYYY-MM-DD")
-                datetime.strptime(due, "%Y-%m-%d")
-            task = {"id": key, "title": bounded(b.get("title"), 240, "title"),
-                    "details": bounded(b.get("details", ""), 4000, "details", True),
-                    "source": bounded(b.get("source", ""), 500, "source", True),
-                    "due": due, "priority": p, "state": s,
-                    "owner": owner if owner is not None else (old or {}).get("owner", "admin"),
-                    "chat": chat if chat is not None else (old or {}).get("chat", ""),
-                    "updated": now()}
-            self.put("task", key, task)
-            return task
+    def task(self,body,key=None,owner=None,chat=None):
+        from .task_registry import save
+        return save(self,body,key,owner,chat)
 
-    def task_query(self,owner=None,state=None,priority=None,q="",limit=50,offset=0):
-        self.require("tasks")
-        if (state and state not in STATES) or (priority and priority not in PRIORITIES):
-            raise ValueError("Invalid state or priority")
-        q=bounded(q,500,"query",True).casefold()
-        rows=[t for t in self.list("task") if (owner is None or t["owner"]==owner)
-              and (not state or t["state"]==state) and (not priority or t["priority"]==priority)
-              and (not q or q in (t["title"]+" "+t["details"]+" "+t["source"]).casefold())]
-        rows.sort(key=lambda x:(x["state"] in ("done","cancelled"),x["priority"],x["due"] or "9999-12-31",-x["updated"]))
-        return rows[max(0,offset):max(0,offset)+max(1,min(limit,200))]
+    def task_query(self,owner=None,state=None,priority=None,q="",limit=50,offset=0,**filters):
+        from .task_registry import query
+        return query(self,owner,state,priority,q,limit,offset,**filters)
 
     def task_tools(self, profile, chat):
         if not self.on("tasks"):
@@ -238,6 +209,9 @@ class Engines:
             source = bounded(a.get("source"), 500, "source")
             key = hashlib.sha256(dump([owner, source]).encode()).hexdigest()
             return dump(self.task(a, key, owner, chat))
+        async def propose(a):
+            from .task_registry import propose
+            return dump(propose(self,a,owner,chat))
         async def records(a):
             return dump(self.task_query(owner,a.get("state"),a.get("priority"),a.get("query","")))
         async def update(a):
@@ -247,10 +221,12 @@ class Engines:
                 raise PermissionError("Task unavailable to this profile")
             return dump(self.task({k:v for k,v in a.items() if k!="id" and k!="source"},key,owner,chat))
         return [
+            make_tool("task_propose","Suggest a personal obligation for the user to accept or reject.",
+                      {"title":P("string","Title"),"source":P("string","Stable source ID"),"details":P("string","Details"),"priority":P("string","P0/P1/P2/P3"),"due":P("string","YYYY-MM-DD"),"project":P("string","Project"),"estimateMinutes":P("integer","Estimated minutes")},["title","source"],propose),
             make_tool("task_record", "Record/update an obligation for your own profile. Stable source identifies the obligation; no command is executed.",
                       {"title": P("string", "Task title"), "source": P("string", "Stable source identifier"),
                        "details": P("string", "What is needed"), "priority": P("string", "P0/P1/P2/P3"),
-                       "state": P("string", "open/waiting/done/cancelled"), "due": P("string", "YYYY-MM-DD or empty")},
+                       "state": P("string", "open/in_progress/waiting/done/cancelled"), "due": P("string", "YYYY-MM-DD or empty")},
                       ["title", "source"], record),
             make_tool("task_records", "List your own profile's obligations, sorted by priority and due date.",
                       {"state":P("string","Filter by state"),"priority":P("string","Filter by priority"),"query":P("string","Search")}, [], records),

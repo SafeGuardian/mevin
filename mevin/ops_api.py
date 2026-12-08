@@ -8,6 +8,7 @@ from fastapi.responses import Response
 
 from . import llm
 from .ops import MODULES, settings, validate_config, dump, ident, now
+from . import task_registry as tr
 
 def router_for(get, admin):
     router = APIRouter(prefix="/api/ops", dependencies=[Depends(admin)])
@@ -15,6 +16,8 @@ def router_for(get, admin):
     def run(fn, *args, **kw):
         try:
             return fn(*args, **kw)
+        except tr.Conflict as e:
+            raise HTTPException(409,str(e)) from e
         except PermissionError as e:
             raise HTTPException(403, str(e)) from e
         except KeyError as e:
@@ -46,7 +49,8 @@ def router_for(get, admin):
 
     @router.get("/records/{kind}")
     def records(kind: str, q: str = "", state: str = "", priority: str = "", owner: str | None = None,
-                limit: int = Query(100,ge=1,le=200),offset: int = Query(0,ge=0,le=2000)):
+                limit: int = Query(100,ge=1,le=200),offset: int = Query(0,ge=0,le=2000),
+                scope: str = "",project: str = "",planned: str = "",today: str = ""):
         e, _ = get()
         mod = {"task":"tasks", "event":"events", "workflow":"workflows", "workflow_run":"workflows",
                "artifact":"artifacts", "benchmark":"benchmark", "memory":"memory"}.get(kind)
@@ -54,12 +58,36 @@ def router_for(get, admin):
             raise HTTPException(404, "Unknown record type")
         run(e.require, mod)
         if kind=="task":
-            return run(e.task_query,owner,state,priority,q,limit,offset)
+            return run(e.task_query,owner,state,priority,q,limit,offset,scope=scope,project=project,planned=planned,today=today)
         rows=e.list(kind)
         if q:
             q=q[:500].casefold()
             rows=[r for r in rows if q in dump(r).casefold()]
         return rows[offset:offset+limit]
+
+    @router.get("/task-dashboard")
+    def task_dashboard(today: str,scope: str="user"):
+        e,_=get()
+        return run(tr.dashboard,e,today,scope)
+
+    @router.get("/tasks/{key}")
+    def task_detail(key: str):
+        e,_=get()
+        return run(tr.read,e,key)
+
+    @router.post("/tasks/{key}/decision")
+    def task_decision(key: str,body: dict=Body(...)):
+        e,_=get()
+        if type(body.get("accept")) is not bool:
+            raise HTTPException(400,"accept must be boolean")
+        return run(tr.decide,e,key,body["accept"],body.get("revision"))
+
+    @router.post("/tasks/{key}/timer")
+    def task_timer(key: str,body: dict=Body(...)):
+        e,_=get()
+        if type(body.get("start")) is not bool:
+            raise HTTPException(400,"start must be boolean")
+        return run(tr.timer,e,key,body["start"],body.get("revision"))
 
     @router.put("/tasks/{key}")
     def task(key: str, body: dict = Body(...)):
@@ -72,7 +100,7 @@ def router_for(get, admin):
     def task_delete(key: str):
         e, _ = get()
         run(e.require, "tasks")
-        return {"ok": e.delete("task", key)}
+        return {"ok": run(tr.remove,e,key)}
 
     @router.put("/workflows/{key}")
     def workflow(key: str, body: dict = Body(...)):

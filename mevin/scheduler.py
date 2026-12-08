@@ -128,6 +128,8 @@ class Scheduler:
             try:
                 if hasattr(self.runner,"engines"):
                     self.runner.engines.workflow_tick(self)
+                    from .task_registry import reminders
+                    reminders(self.runner.engines)
             except Exception:
                 log.exception("workflow tick failed")
             await asyncio.sleep(20)

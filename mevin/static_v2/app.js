@@ -81,14 +81,14 @@ function route() {
   S.term = null; S.lastFeed = "";
   if (h.startsWith("s/")) { S.chatId = h.slice(2); S.chat = null; sessionView(); }
   else { S.chatId = null; S.chat = null; $("#panel").classList.add("hidden");
-    if (h === "inbox") inboxPage(); else if (h === "bots") botsPage(); else if (h.startsWith("bot/")) botEdit(h.slice(4)); else if (h === "playbooks") playbooksPage(); else if (h.startsWith("pb/")) playbookEdit(h.slice(3)); else if (h === "schedule") schedulePage(); else if (h === "engines") enginesPage();
+    if (h === "inbox") inboxPage(); else if (h === "bots") botsPage(); else if (h.startsWith("bot/")) botEdit(h.slice(4)); else if (h === "playbooks") playbooksPage(); else if (h.startsWith("pb/")) playbookEdit(h.slice(3)); else if (h === "schedule") schedulePage(); else if (h === "engines") enginesPage(); else if (h === "tasks") userTasksPage();
     else if (h === "welcome") onboarding();
     else if (h === "knowledge") kbPage(); else if (h === "skills") skillsPage(); else if (h === "vault") vaultPage(); else if (h === "settings") settingsPage(); else homeView(); }
   renderSide(true);
 }
 
 // ---------- sidebar ----------
-const NAV = [["inbox", "Нужно вам", "inbox"], ["bots", "Боты", "smart_toy"], ["playbooks", "Плейбуки", "menu_book"], ["schedule", "Расписание", "schedule"], ["engines", "Движки", "settings"], ["knowledge", "Знания", "psychology"], ["skills", "Навыки", "bolt"], ["vault", "Сейф", "key"], ["settings", "Настройки", "settings"]];
+const NAV = [["inbox", "Нужно вам", "inbox"], ["bots", "Боты", "smart_toy"], ["playbooks", "Плейбуки", "menu_book"], ["schedule", "Расписание", "schedule"], ["tasks", "Мои задачи", "task_alt"], ["engines", "Движки", "settings"], ["knowledge", "Знания", "psychology"], ["skills", "Навыки", "bolt"], ["vault", "Сейф", "key"], ["settings", "Настройки", "settings"]];
 async function refreshChats() { try { S.chats = await api("/api/chats"); S.inboxN = (await api("/api/inbox")).length; } catch {} }
 function sessRow(c, child) {
   const st = c.status || "done";
@@ -763,6 +763,119 @@ async function schedulePage() {
   $$("[data-tdel]").forEach(b=>b.onclick=async()=>{if(!confirm("Удалить расписание?"))return;try{await api("/api/tasks/"+encodeURIComponent(b.dataset.tdel),{method:"DELETE"});schedulePage();}catch(e){toast(e.message);}});
   $$("[data-trun]").forEach(b=>b.onclick=async()=>{try{await api("/api/tasks/"+encodeURIComponent(b.dataset.trun)+"/run",{method:"POST"});toast("Запущено");schedulePage();}catch(e){toast(e.message);}});
 }
+
+// ----------- Personal task registry -----------
+const TR = {scope:"user",view:"board",q:"",project:"",priority:"",status:"",date:"",page:0};
+async function userTasksPage(){
+  try {
+    const config=await api("/api/ops/config");
+    if(!config.config.modules?.tasks){page("Мои задачи","Task Registry выключен",'<button class="btn primary" id="trEnable">Настройки движков</button>');$("#trEnable").onclick=()=>go("engines");return;}
+    const localDate=()=>{const n=new Date();return new Date(n.getTime()-n.getTimezoneOffset()*60000).toISOString().slice(0,10);};
+    const dt=ms=>{if(!ms)return "";const n=new Date(ms);return new Date(ms-n.getTimezoneOffset()*60000).toISOString().slice(0,16);};
+    const today=TR.date||localDate();
+    const labels={proposed:"Предложено",open:"К выполнению",in_progress:"В работе",waiting:"Ожидание",done:"Готово",cancelled:"Отменено",rejected:"Отклонено"};
+    const states=Object.keys(labels), closed=["done","cancelled","rejected"];
+    const option=(values,v)=>values.map(x=>'<option value="'+esc(x[0])+'" '+(x[0]===v?"selected":"")+'>'+esc(x[1])+'</option>').join("");
+    const dash=await api("/api/ops/task-dashboard?"+new URLSearchParams({today,scope:TR.scope}));
+    if(location.hash.slice(1)!=="tasks")return;
+    const q=new URLSearchParams({scope:TR.scope,q:TR.q,project:TR.project,priority:TR.priority,state:TR.status,today,limit:"200",offset:String(TR.page*200)});
+    const list=TR.view==="today"?dash.plan:await api("/api/ops/records/task?"+q);
+    if(location.hash.slice(1)!=="tasks")return;
+    const active=dash.counts.open+dash.counts.in_progress+dash.counts.waiting;
+    const tile=(title,n)=>'<div class="card" style="min-width:110px;flex:1"><div class="muted small">'+esc(title)+'</div><div style="font-size:24px;font-weight:600">'+esc(n)+'</div></div>';
+    page("Мои задачи","Личный план и поручения агентов · единый Task Registry",
+      '<div class="row" style="flex-wrap:wrap;gap:8px">'+tile("Активные",active)+tile("Просрочено",dash.overdue)+tile("На согласовании",dash.counts.proposed)+tile("Готово",dash.counts.done)+tile("Учтено, мин",dash.spentMinutes)+'</div>'+
+      '<div class="card"><div class="row" style="flex-wrap:wrap;gap:6px"><select id="trScope">'+option([["user","Мои задачи"],["agent","Задачи ИИ"]],TR.scope)+'</select><select id="trView">'+option([["board","Kanban"],["list","По проектам"],["today","План дня"],["stats","Статистика"]],TR.view)+'</select><input id="trDate" type="date" value="'+esc(today)+'"><button class="btn primary" id="trNew">+ Задача</button></div>'+
+      '<div class="row" style="flex-wrap:wrap;gap:6px;margin-top:8px"><input id="trQ" placeholder="Поиск" value="'+esc(TR.q)+'"><select id="trProject">'+option([["","Все проекты"],...dash.projects.map(x=>[x,x])],TR.project)+'</select><select id="trPriority">'+option([["","Все приоритеты"],...["P0","P1","P2","P3"].map(x=>[x,x])],TR.priority)+'</select><select id="trStatus">'+option([["","Все статусы"],...states.map(x=>[x,labels[x]])],TR.status)+'</select><button class="btn" id="trFind">Найти</button></div></div><div id="trContent"></div>');
+    const root=$("#trContent");
+    const rerender=()=>userTasksPage();
+    const action=(label,fn,parent,primary=false)=>{const b=document.createElement("button");b.className="btn sm"+(primary?" primary":"");b.textContent=label;b.onclick=async()=>{try{await fn();}catch(e){toast(e.message);}};parent.append(b);return b;};
+    const text=(parent,tag,value,cls)=>{const el=document.createElement(tag);el.textContent=value;if(cls)el.className=cls;parent.append(el);return el;};
+    const change=async(t,patch)=>{await api("/api/ops/tasks/"+encodeURIComponent(t.id),{method:"PUT",body:{...patch,revision:t.revision}});await rerender();};
+    const controls=()=>{TR.scope=$("#trScope").value;TR.view=$("#trView").value;TR.date=$("#trDate").value;TR.q=$("#trQ").value;TR.project=$("#trProject").value;TR.priority=$("#trPriority").value;TR.status=$("#trStatus").value;TR.page=0;};
+    for(const id of ["trScope","trView","trDate","trProject","trPriority","trStatus"]){$("#"+id).onchange=()=>{const old=TR.scope;controls();if(old!==TR.scope){TR.project="";TR.status="";}rerender();};}
+    $("#trFind").onclick=()=>{controls();rerender();};
+    $("#trQ").onkeydown=e=>{if(e.key==="Enter"){controls();rerender();}};
+    const form=t=>{
+      const parentId=t.parent||"";
+      let checks=(t.checklist||[]).map(x=>({...x}));
+      dialog('<h3>'+esc(t.id?"Редактировать задачу":"Новая задача")+'</h3>'+
+        '<label class="field"><span>Название</span><input id="ttTitle" value="'+esc(t.title||"")+'"></label>'+
+        '<label class="field"><span>Проект</span><input id="ttProject" value="'+esc(t.project||"")+'"></label>'+
+        '<label class="field"><span>Описание</span><textarea id="ttDetails">'+esc(t.details||"")+'</textarea></label>'+
+        '<div class="row" style="flex-wrap:wrap"><label class="field"><span>Приоритет</span><select id="ttPriority">'+option(["P0","P1","P2","P3"].map(x=>[x,x]),t.priority||"P2")+'</select></label>'+
+        '<label class="field"><span>Статус</span><select id="ttState">'+option(states.filter(x=>!["proposed","rejected"].includes(x)||x===t.state).map(x=>[x,labels[x]]),t.state||"open")+'</select></label></div>'+
+        '<div class="row" style="flex-wrap:wrap"><label class="field"><span>Дедлайн</span><input type="date" id="ttDue" value="'+esc(t.due||"")+'"></label><label class="field"><span>Запланировано</span><input type="date" id="ttPlan" value="'+esc(t.plannedDate||"")+'"></label></div>'+
+        '<label class="field"><span>Напоминание (местное время)</span><input type="datetime-local" id="ttReminder" value="'+esc(dt(t.reminderAt))+'"></label>'+
+        '<div class="row" style="flex-wrap:wrap"><label class="field"><span>Оценка, мин</span><input type="number" min="0" max="525600" id="ttEstimate" value="'+esc(t.estimateMinutes||0)+'"></label><label class="field"><span>Затрачено, мин</span><input type="number" min="0" max="525600" id="ttSpent" value="'+esc(t.spentMinutes||0)+'"></label></div>'+
+        '<label class="field"><span>Источник</span><input id="ttSource" value="'+esc(t.source||"")+'"></label><label class="field"><span>ID родительской задачи</span><input id="ttParent" value="'+esc(parentId)+'"></label>'+
+        '<div id="ttChecks"></div><button class="btn sm" id="ttAdd">+ Пункт чек-листа</button><div class="row" style="justify-content:flex-end;margin-top:12px"><button class="btn primary" id="ttSave">Сохранить</button></div>');
+      $(".dlg").style.width="min(760px,100%)";
+      const sync=()=>{checks=$$("#ttChecks .ttCheck").map(el=>({title:el.querySelector("input[type=text]").value,done:el.querySelector("input[type=checkbox]").checked}));};
+      const draw=()=>{$("#ttChecks").innerHTML=checks.map((x,i)=>'<div class="row ttCheck"><input type="checkbox" '+(x.done?"checked":"")+'><input type="text" value="'+esc(x.title)+'"><button class="btn sm" data-remove-check="'+i+'">×</button></div>').join("");$$("[data-remove-check]").forEach(b=>b.onclick=()=>{sync();checks.splice(+b.dataset.removeCheck,1);draw();});};
+      $("#ttAdd").onclick=()=>{sync();checks.push({title:"",done:false});draw();};draw();
+      $("#ttSave").onclick=async()=>{try{sync();const reminder=$("#ttReminder").value;const body={title:$("#ttTitle").value,project:$("#ttProject").value,details:$("#ttDetails").value,priority:$("#ttPriority").value,state:$("#ttState").value,due:$("#ttDue").value,plannedDate:$("#ttPlan").value,reminderAt:reminder?new Date(reminder).getTime():0,estimateMinutes:Number($("#ttEstimate").value),spentMinutes:Number($("#ttSpent").value),source:$("#ttSource").value,parent:$("#ttParent").value,checklist:checks};
+        if(t.id)body.revision=t.revision;else body.scope=TR.scope;
+        await api("/api/ops/tasks/"+encodeURIComponent(t.id||"new"),{method:"PUT",body});closeDialog();await rerender();}catch(e){toast(e.message);}};
+    };
+    $("#trNew").onclick=()=>form({plannedDate:TR.view==="today"?today:"",project:TR.project});
+    const taskCard=(t,parent)=>{
+      const el=document.createElement("div");el.className="card";el.style.minWidth="0";el.style.margin="6px 0";
+      const head=document.createElement("div");head.className="row";head.style.flexWrap="wrap";
+      text(head,"b",t.priority+" · "+t.title);if(t.overdue){const z=text(head,"span","Просрочено","small");z.style.color="#dc4444";}el.append(head);
+      text(el,"div",labels[t.state]+" · "+(t.project||"Без проекта")+(t.due?" · до "+t.due:""),"muted small");
+      if(t.details)text(el,"p",t.details,"small");
+      if(t.parent)text(el,"div","Подзадача: "+(list.find(x=>x.id===t.parent)?.title||t.parent),"muted small");
+      if(t.checklist.length){
+        text(el,"div","Чек-лист "+t.checklist.filter(x=>x.done).length+"/"+t.checklist.length,"muted small");
+        t.checklist.forEach((x,i)=>{const label=document.createElement("label");label.className="row";const ck=document.createElement("input");ck.type="checkbox";ck.checked=x.done;ck.onchange=async()=>{try{await change(t,{checklist:t.checklist.map((v,j)=>j===i?{...v,done:ck.checked}:v)});}catch(e){ck.checked=x.done;toast(e.message);}};label.append(ck,document.createTextNode(x.title));el.append(label);});
+      }
+      text(el,"div","Время: "+t.spentMinutes+" / "+t.estimateMinutes+" мин"+(t.timerStarted?" · таймер запущен":""),"muted small");
+      if(t.plannedDate)text(el,"div","План: "+t.plannedDate,"muted small");
+      if(t.reminderAt)text(el,"div","Напоминание: "+new Date(t.reminderAt).toLocaleString("ru-RU"),"muted small");
+      const row=document.createElement("div");row.className="row";row.style.flexWrap="wrap";el.append(row);
+      action("Изменить",()=>form(t),row);
+      if(t.state==="proposed"){
+        for(const accept of [true,false])action(accept?"Принять":"Отклонить",async()=>{await api("/api/ops/tasks/"+encodeURIComponent(t.id)+"/decision",{method:"POST",body:{accept,revision:t.revision}});await rerender();},row,accept);
+      }else{
+        const status=document.createElement("select");status.innerHTML=option(states.filter(x=>!["proposed","rejected"].includes(x)||x===t.state).map(x=>[x,labels[x]]),t.state);status.onchange=async()=>{try{await change(t,{state:status.value});}catch(e){status.value=t.state;toast(e.message);}};row.append(status);
+        if(!closed.includes(t.state)){
+          action("На "+today,()=>change(t,{plannedDate:today}),row);
+          if(t.scope==="user")action(t.timerStarted?"Стоп":"Старт",async()=>{await api("/api/ops/tasks/"+encodeURIComponent(t.id)+"/timer",{method:"POST",body:{start:!t.timerStarted,revision:t.revision}});await rerender();},row);
+          action("+ Подзадача",()=>form({parent:t.id,project:t.project,priority:t.priority}),row);
+        }
+        if(TR.view==="board"&&!closed.includes(t.state)){el.draggable=true;el.ondragstart=e=>e.dataTransfer.setData("text/plain",t.id);}
+      }
+      action("Удалить",async()=>{if(confirm("Удалить задачу?")){await api("/api/ops/tasks/"+encodeURIComponent(t.id),{method:"DELETE"});await rerender();}},row);
+      const history=document.createElement("details");const sum=document.createElement("summary");sum.textContent="Источник и история";history.append(sum);text(history,"div",t.source||"Нет источника","small");text(history,"div","Профиль: "+t.owner+" · ID: "+t.id,"muted small");
+      if(t.chat){const a=document.createElement("a");a.href="#s/"+encodeURIComponent(t.chat);a.textContent="Исходный чат";history.append(a);}
+      for(const h of [...t.history].reverse())text(history,"div",new Date(h.at).toLocaleString("ru-RU")+" · "+h.actor+" · "+h.action+" · "+h.fields.join(", "),"small");
+      el.append(history);parent.append(el);
+    };
+    if(TR.view==="stats"){
+      text(root,"h3","Выполнено за 7 дней (UTC)");
+      const max=Math.max(1,...dash.completedByDay.map(x=>x.completed));
+      for(const x of dash.completedByDay){const r=document.createElement("div");r.className="row";text(r,"span",x.date,"small");const b=document.createElement("div");b.style.cssText="height:12px;border-radius:5px;background:#528ad5;width:"+Math.round(100*x.completed/max)+"%;max-width:60%";r.append(b);text(r,"span",String(x.completed));root.append(r);}
+      text(root,"p","Затрачено за всё время: "+dash.spentMinutes+" мин. Повторно открытые задачи не считаются завершёнными.","muted");
+    }else if(TR.view==="today"){
+      text(root,"h3","План на "+today+" · осталось по оценкам "+dash.plannedMinutes+" мин");
+      text(root,"p","Запланированные, срочные P0 и задачи с наступившим дедлайном. Список не меняет задачи автоматически.","muted small");
+      list.forEach(t=>taskCard(t,root));
+    }else if(TR.view==="board"){
+      const board=document.createElement("div");board.style.cssText="display:flex;gap:10px;overflow-x:auto;align-items:flex-start;padding-bottom:10px";
+      for(const s of states.filter(x=>(TR.scope==="user"||!["proposed","rejected"].includes(x))&&(!TR.status||x===TR.status))){
+        const col=document.createElement("div");col.style.cssText="flex:0 0 270px;min-width:0";text(col,"h3",labels[s]+" · "+list.filter(t=>t.state===s).length);
+        col.ondragover=e=>{if(!["proposed","rejected"].includes(s))e.preventDefault();};
+        col.ondrop=async e=>{e.preventDefault();const t=list.find(x=>x.id===e.dataTransfer.getData("text/plain"));if(t&&t.state!=="proposed"&&!["proposed","rejected"].includes(s)){try{await change(t,{state:s});}catch(err){toast(err.message);}}};
+        list.filter(t=>t.state===s).forEach(t=>taskCard(t,col));board.append(col);
+      }root.append(board);
+    }else{
+      for(const project of [...new Set(list.map(t=>t.project))].sort()){text(root,"h3",project||"Без проекта");list.filter(t=>t.project===project).forEach(t=>taskCard(t,root));}
+    }
+    if(!list.length&&TR.view!=="stats")text(root,"p","Задач нет","muted");
+    if(["board","list"].includes(TR.view)){const r=document.createElement("div");r.className="row";root.append(r);action("←",()=>{TR.page=Math.max(0,TR.page-1);return rerender();},r).disabled=TR.page===0;text(r,"span","Страница "+(TR.page+1),"muted small");action("→",()=>{TR.page++;return rerender();},r).disabled=list.length<200;}
+  }catch(e){if(location.hash.slice(1)==="tasks")page("Мои задачи","",'<div class="card">'+esc(e.message)+'</div>');}
+}
 async function enginesPage() {
   try {
     const {available,config}=await api("/api/ops/config");
@@ -836,7 +949,7 @@ async function enginesPage() {
     const artifacts=async()=>{const rows=await api("/api/ops/records/artifact");out.innerHTML="";button("Зарегистрировать файл",()=>edit("Артефакт","artifacts","POST",{path:"report.pdf"},artifacts),out,true);rows.forEach(r=>{const c=card(r.name,Math.round(r.size/1024)+" КБ · "+(r.owner||"admin"));const a=document.createElement("a");a.className="btn sm";a.textContent="Скачать";a.href="/api/ops/artifacts/"+encodeURIComponent(r.id);c.append(a);button("Удалить",()=>remove("artifacts/"+encodeURIComponent(r.id),artifacts),c);detail(c,r);});};
     const memory=async()=>{const rows=await api("/api/ops/records/memory");out.innerHTML="";rows.forEach(r=>{const c=card(r.source,r.owner+" · "+r.confidence+(r.expires?" · до "+r.expires:""));const p=document.createElement("p");p.textContent=r.text;c.append(p);button("Удалить",()=>remove("memory/"+encodeURIComponent(r.id),memory),c);});};
     const simple=async(path,formatter)=>{const rows=await api("/api/ops/"+path);out.innerHTML="";if(!Array.isArray(rows)){show(rows);return;}rows.forEach(r=>{const [h,s]=formatter(r);detail(card(h,s),r);});};
-    if(conf.modules.tasks)button("Задачи",tasks);
+    if(conf.modules.tasks)button("Мои задачи",()=>go("tasks"));
     if(conf.modules.events){button("Источники",sources);button("События",()=>simple("records/event",r=>[r.kind,r.source+" · "+r.id]));button("Опубликовать",()=>edit("Событие","events","POST",{id:"",kind:"mail.received",data:{}}));}
     if(conf.modules.workflows){button("Сценарии",workflows);button("Запуски",runs);}
     if(conf.modules.artifacts)button("Артефакты",artifacts);
@@ -847,7 +960,7 @@ async function enginesPage() {
     if(conf.modules.observability)button("Метрики",()=>simple("metrics",r=>[r.tool+" · "+r.status,r.count+" вызовов · среднее "+Math.round(r.total_ms/Math.max(r.count,1))+" мс"]));
     if(conf.modules.benchmark){button("Бенчмарки",()=>simple("records/benchmark",r=>[r.model,r.status+" · "+(r.cases||[]).filter(x=>x.status==="passed").length+"/"+(r.cases||[]).length]));button("Запустить тест",()=>{if(confirm("Тест делает реальные запросы к выбранной модели. Продолжить?"))edit("Бенчмарк","benchmark","POST",{model:S.settings.model||"",suite:"standard",timeout:30});});}
     if(conf.modules.backup){const a=document.createElement("a");a.className="btn sm";a.href="/api/ops/snapshot";a.textContent="Экспорт метаданных";buttons.append(a);}
-    if(conf.modules.tasks)await tasks();
+    if(conf.modules.tasks){out.innerHTML='<button class="btn primary" id="openTaskRegistry">Открыть реестр задач</button>';$("#openTaskRegistry").onclick=()=>go("tasks");}
     else if(conf.modules.workflows)await runs();
     else if(!Object.values(conf.modules).some(Boolean)){out.textContent="Все модули выключены. Откройте конфигурацию и включите нужные.";}
   } catch(e){page("Дополнительные движки","",'<div class="card">'+esc(e.message)+'</div>');}
