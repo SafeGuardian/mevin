@@ -1,7 +1,6 @@
 # GigaCode CLI
 
-Mevin and GigaCode CLI work together in both directions. Both were built from GigaCode's public documentation and
-have not yet been run against a real `gigacode` binary.
+Mevin supports two integration directions: GigaCode as an MCP client and GigaCode CLI as a model provider. Behavior depends on the installed CLI version, provider and authorized configuration; validate with a small test before relying on long autonomous runs.
 
 ## GigaCode calls Mevin
 
@@ -44,7 +43,12 @@ Install GigaCode CLI and sign in to it on the Mevin server. Then add a provider 
 `PATH`, or enter the full path.
 
 For each step Mevin runs `gigacode --output-format json --approval-mode plan`, passes the conversation and Mevin's
-tool list in the prompt, and reads the JSON or JSONL answer. GigaCode does not change files itself (`plan` mode);
-actions go through Mevin's tools, as with any other model.
+tool list in the prompt, and reads the JSON or JSONL answer. The adapter requests `plan` mode and describes Mevin's tools; actions are intended to go through Mevin. This is not a guarantee that every CLI version or custom bridge disables its own internal tools. Verify the execution boundary in your environment.
 
 GigaCode has no public model API, so Mevin does not call Sber's servers directly.
+
+## Custom OpenAI-compatible bridge
+
+If an authorized bridge exposes GigaCode through `/v1/chat/completions`, add it as an OpenAI-compatible provider. Prefer structured tool calls; Mevin also attempts to recover recognizable JSON tool calls from text, including fenced JSON. Keep the bridge's own tool execution disabled where supported and authorized, separate concurrent sessions, and validate tool-call arguments. Test a read-only operation before enabling file changes.
+
+Do not modify corporate configuration without permission or send corporate data to an unapproved endpoint. Maximum security governs Mevin's own tool execution, not tools executed independently by GigaCode.

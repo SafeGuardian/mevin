@@ -5,7 +5,7 @@ the extra to install.
 
 | Extra | Adds | Packages |
 |---|---|---|
-| `mcp` | MCP servers (stdio and HTTP) as agent tools | `mcp` |
+| `mcp` | MCP servers over Streamable HTTP or SSE as agent tools | `mcp` |
 | `cron` | Schedules with cron expressions | `croniter` |
 | `vault` | Encrypted secrets the agent uses by reference | `cryptography` |
 | `qr` | QR codes for pairing a phone | `segno` |
