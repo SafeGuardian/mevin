@@ -6,7 +6,7 @@ Mevin needs Python 3.11 or newer. Only three packages are required: FastAPI, Uvi
 ## Install script (recommended)
 
 ```sh
-git clone git@github.com:SafeGuardian/mevin.git && cd mevin
+git clone https://github.com/SafeGuardian/mevin.git && cd mevin
 sh install.sh
 ```
 
@@ -22,13 +22,13 @@ It needs no root. It creates a virtual environment in `~/.local/share/mevin/venv
 
 With `all` or `browser` the script also downloads Chromium for the agent's browser.
 
-When the repository becomes reachable without a token, the same script works as a one-liner:
+For a reachable public checkout, the script can also be downloaded directly. Review it before execution:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/SafeGuardian/mevin/main/install.sh | sh
 ```
 
-While the repository is private this URL returns 404.
+For private or restricted mirrors, clone with authorized Git credentials instead. Pin a reviewed commit for controlled deployments.
 
 ## pipx
 
@@ -77,5 +77,14 @@ systemctl --user restart mevin            # if it runs as a service
 On a server installed with `deploy/deploy-ssh.sh`, run the same script again. It installs the new version next to
 the running one, waits until every running task finishes its current model step (up to `MEVIN_DRAIN_TIMEOUT`, 900 s),
 then restarts. The panel stays up while it waits. The ports belong to systemd (`mevin-web.socket`, `mevin-api.socket`),
-so during the restart of a few seconds requests wait instead of failing, and the tasks continue on the new version
-from where they stopped.
+so new connections may queue during restart and drained tasks can resume. Existing connections may still disconnect; this is not a guarantee of zero downtime.
+
+## After installation
+
+1. Configure the model and validate the endpoint in the panel.
+2. Set an appropriate security level; for sensitive work prefer Maximum with additional host/network isolation.
+3. Set up an independent vault key if you need secrets; see [security](security.md#move-to-an-independent-key).
+4. Add only trusted MCP servers, PCs and skills.
+5. Back up the data directory and separately protected key material before upgrades.
+
+Continue with the [user guide](usage.md).
