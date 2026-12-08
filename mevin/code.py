@@ -890,6 +890,8 @@ def code_tools(store, remote=None, shell: bool = True) -> list:
             emit()
             if kind == "build" and r["status"] != "PASSED":
                 broken.add(sub)
+            if kind == "test" and r["status"] in ("TIMEOUT", "NOT_RUN"):
+                skipped.add(sub)  # unknown result: its known failures stay on the baseline
         known = baselines.get(root)
         edited = bool(changed_in(root))
         nested = [d for d in set(dirs.values()) if d]
