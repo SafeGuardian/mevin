@@ -1162,7 +1162,18 @@ class Runner:
                         elif bad:
                             status, text = "ERROR", bad
                         else:
-                            text = await (self.subagent(args.get("task") or "", (args.get("title") or "").strip(), chat_id, call["id"], args.get("agent"), args.get("repo") or "") if call["name"] == DELEGATE else tool.run(args))
+                            from .tools import PROGRESS
+                            last_p = [0.0]
+
+                            def show(p, mid=tm["id"]):
+                                if time.monotonic() - last_p[0] >= 1 or p.get("final"):
+                                    last_p[0] = time.monotonic()
+                                    self.set_msg(chat_id, mid, progress=p)
+                            ptok = PROGRESS.set(show)
+                            try:
+                                text = await (self.subagent(args.get("task") or "", (args.get("title") or "").strip(), chat_id, call["id"], args.get("agent"), args.get("repo") or "") if call["name"] == DELEGATE else tool.run(args))
+                            finally:
+                                PROGRESS.reset(ptok)
                     except asyncio.CancelledError:
                         self.set_msg(chat_id, tm["id"], toolStatus="DENIED", content="Остановлено пользователем")
                         raise

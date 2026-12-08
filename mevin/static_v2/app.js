@@ -400,7 +400,21 @@ function stepLine(m) {
   const st = m.toolStatus === "RUNNING" ? '<span class="spin st"></span>' : m.toolStatus === "ERROR" ? `<span class="st" style="color:var(--err)">${icon("error")}</span>` : "";
   const open = S.open.has(m.id);
   const body = open ? `<div class="stepbody"><pre>${esc(Object.entries(a).map(([k, x]) => `${k}: ${typeof x === "string" ? x : JSON.stringify(x)}`).join("\n").slice(0, 4000))}</pre>${m.content ? `<pre>${esc(m.content.slice(0, 12000))}</pre>` : ""}${(m.images || []).map(n => `<a href="/api/images/${encodeURIComponent(n)}" target="_blank"><img class="shot" src="/api/images/${encodeURIComponent(n)}" loading="lazy"></a>`).join("")}${m.toolName === "fs_write" && /\.(html?|svg)$/i.test(a.path || "") && a.content ? `<iframe class="pv" sandbox="allow-scripts" srcdoc="${esc(a.content)}"></iframe>` : ""}</div>` : "";
-  return `<div class="step" data-open="${esc(m.id)}">${icon(ic)}<span class="lbl">${esc(label)}</span>${v != null && v !== "" ? `<code>${esc(String(typeof v === "string" ? v : JSON.stringify(v)).replace(/\n/g, " ").slice(0, 160))}</code>` : ""}${st}</div>${body}`;
+  return `<div class="step" data-open="${esc(m.id)}">${icon(ic)}<span class="lbl">${esc(label)}</span>${v != null && v !== "" ? `<code>${esc(String(typeof v === "string" ? v : JSON.stringify(v)).replace(/\n/g, " ").slice(0, 160))}</code>` : ""}${st}</div>${m.progress && (m.toolStatus === "RUNNING" || open) ? checksCard(m.progress, m.toolStatus === "RUNNING") : ""}${body}`;
+}
+const CHECK_NAMES = {build: "Сборка", lint: "Линтер", test: "Тесты", custom: "Своя команда"};
+function checksCard(p, live) {
+  const st = p.steps || [], done = st.filter(x => !["pending", "running"].includes(x.status)).length;
+  const ic = {PASSED: ["check_circle", "var(--ok)"], FAILED: ["cancel", "var(--err)"], TIMEOUT: ["timer_off", "var(--err)"], NOT_RUN: ["schedule", "var(--dim)"], SKIPPED: ["block", "var(--dim)"], ERROR: ["error", "var(--err)"]};
+  const rows = st.map(x => {
+    const [k, sub] = x.step.split(":"), name = (CHECK_NAMES[k] || k) + (sub ? " · " + sub : "");
+    const right = x.status === "running" ? `${Math.round(x.seconds || 0)} / ${x.limit} с` : x.status === "pending" ? "Ожидание" : x.status === "NOT_RUN" ? "не успели" : x.status === "SKIPPED" ? "пропущено" : `${x.seconds ?? 0} с${x.resumed ? " · из прошлого прогона" : ""}`;
+    const mark = x.status === "running" ? '<span class="spin"></span>' : x.status === "pending" ? icon("radio_button_unchecked", "dim") : `<span style="color:${ic[x.status]?.[1] || "var(--dim)"}">${icon(ic[x.status]?.[0] || "help")}</span>`;
+    return `<div class="ckrow ${x.status === "pending" ? "dim" : ""}">${mark}<span class="grow">${esc(name)}</span><span class="dim small">${right}</span></div>`;
+  }).join("");
+  const head = live ? `${done}/${st.length}` : esc(p.status || "");
+  return `<div class="ckcard"><div class="row"><b class="grow">${esc(p.title || "Проверки")}</b><span class="dim small">${head} · ${Math.round(p.elapsed || 0)} из ${p.budget} с</span></div>
+    <div class="ckbar"><i style="width:${st.length ? Math.round(done / st.length * 100) : 0}%"></i></div>${rows}${live && p.tail ? `<pre class="cktail">${esc(p.tail)}</pre>` : ""}</div>`;
 }
 function dur(ms) { const s = Math.max(1, Math.round(ms / 1000)); return s < 60 ? `${s}с` : s < 3600 ? `${Math.floor(s / 60)}м ${s % 60}с` : `${Math.floor(s / 3600)}ч ${Math.floor(s % 3600 / 60)}м`; }
 function lines(x) { return typeof x === "string" && x ? x.split("\n").length : 0; }

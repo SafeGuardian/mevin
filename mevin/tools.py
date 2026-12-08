@@ -252,6 +252,11 @@ def strict(store) -> bool:
     return store.settings().get("securityLevel") == "strict" or os.environ.get("MEVIN_SECURITY") == "strict"
 
 
+import contextvars  # noqa: E402
+
+PROGRESS = contextvars.ContextVar("tool_progress", default=None)  # set by the agent around a tool call: fn(dict) shows live progress
+
+
 def host_shell_ok(store) -> bool:
     """Commands outside the VM, on this server as the Mevin user (who can read the vault): only when the owner allowed it in the panel."""
     return not strict(store) and (bool(store.settings().get("hostShell")) or os.environ.get("MEVIN_HOST_SHELL") == "1")
