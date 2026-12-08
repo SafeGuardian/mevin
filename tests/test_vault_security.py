@@ -138,3 +138,22 @@ def test_closed_and_strict_approvals_do_not_run(client):  # noqa: F811
     assert client.post("/api/login", json={"password": "pw"}).status_code == 200
     r = client.post(f"/api/inbox/{it['id']}/answer", json={"answer": "Выполнить"})
     assert r.status_code == 409
+
+
+def test_rekey_refuses_before_touching_vault_when_env_not_writable(tmp_path, monkeypatch):
+    import argparse
+    import os
+    from mevin import cli
+    data, ro = tmp_path / "data", tmp_path / "ro"
+    data.mkdir()
+    ro.mkdir()
+    Vault(data).put({"id": "a", "name": "a", "secret": "s"}, 1)
+    before = (data / "vault.enc").read_bytes()
+    ro.chmod(0o500)
+    monkeypatch.setenv("MEVIN_DATA", str(data))
+    monkeypatch.setattr(cli, "ENV_FILE", ro / "mevin.env")
+    try:
+        assert cli.cmd_vault(argparse.Namespace(key_file=str(tmp_path / "k" / "vault.key"))) == 1
+    finally:
+        ro.chmod(0o700)
+    assert (data / "vault.enc").read_bytes() == before and not (tmp_path / "k").exists() and os.environ.get("MEVIN_VAULT_KEY_FILE") is None

@@ -223,6 +223,16 @@ def cmd_vault(a) -> int:
     if kf.is_relative_to(data):
         print(f"Ключ должен лежать вне папки данных {data}")
         return 1
+    def writable(f: Path) -> bool:
+        if f == kf and f.exists():
+            return os.access(f, os.R_OK)
+        d = next((x for x in [f, *f.parents] if x.exists()), Path("/"))
+        return os.access(d, os.W_OK)
+    for f, what in ((kf, "ключ"), (ENV_FILE, "путь к ключу")):
+        if not writable(f):
+            print(f"Нет прав записи в {f} ({what}). Сейф не тронут. Выберите место с правами, например --key-file ~/.config/mevin/vault.key, "
+                  "или задайте MEVIN_ENV_FILE")
+            return 1
     n = rekey(data, kf)
     if os.geteuid() == 0:  # run as root for a service user: the key and the vault stay readable by the owner of the data folder
         st = data.stat()
