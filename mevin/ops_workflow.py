@@ -34,7 +34,7 @@ def compile_workflow(engine, body, scheduler, key=None):
             t = scheduler.get(tid)
             if not t or not t["enabled"]:
                 raise ValueError("Choose an existing enabled schedule")
-            base.update(task=tid,hash=engine.schedule_hash(t))
+            base.update(task=tid,hash=engine.schedule_hash(t),requireVerified=step.get("requireVerified") is True)
         elif base["type"] == "approval":
             base.update(title=bounded(step.get("title"),240,"approval title"))
         else:
@@ -159,7 +159,7 @@ def advance(engine,run,scheduler):
     save(engine,run)
     return run
 
-def finish(engine,rid,nid,chat,status):
+def finish(engine,rid,nid,chat,status,verdict=None):
     if not rid or not nid or engine._db is None and not (engine.store.root/"operations.db").exists():
         return
     with engine.store.lock:
@@ -169,8 +169,11 @@ def finish(engine,rid,nid,chat,status):
         n=run.get("nodes",{}).get(nid)
         if not n or n.get("chat")!=chat or n["status"]!="running":
             return
-        n.update(status="done" if status=="ok" else "unverified" if status in ("drained","stopped") else "failed",
-                 runtime_status=status,finished=now())
+        step=next((x for x in run["definition"]["steps"] if x["id"]==nid),{})
+        if status=="ok" and step.get("requireVerified") and verdict!="PASSED":
+            status="unverified"
+        n.update(status="done" if status=="ok" else "unverified" if status in ("drained","stopped","unverified") else "failed",
+                 runtime_status=status,verification=verdict or "UNVERIFIED",finished=now())
         save(engine,run)
 
 def decide(engine,rid,nid,approve):

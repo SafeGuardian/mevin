@@ -686,6 +686,13 @@ class Runner:
         return [group[0][0]]
 
     async def _run(self, chat_id, task_title, on_done):
+        token=llm.OPS_CONTEXT.set(self.engines)
+        try:
+            return await self._run_inner(chat_id,task_title,on_done)
+        finally:
+            llm.OPS_CONTEXT.reset(token)
+
+    async def _run_inner(self, chat_id, task_title, on_done):
         status, final = "ok", ""
         if on_done:
             self.callbacks.add(chat_id)  # the callback cannot survive a restart
@@ -728,7 +735,7 @@ class Runner:
                     on_done(status, final)
                 if c.get("workflowRun"):
                     try:
-                        self.engines.workflow_finish(c,status)
+                        self.engines.workflow_finish(c,status,final)
                     except Exception:
                         log.exception("workflow completion bookkeeping failed")
             if status == "ok":

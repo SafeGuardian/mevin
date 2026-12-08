@@ -978,11 +978,21 @@ async def inbox_answer(iid: str, body: dict = Body(...), who: str = Depends(auth
 async def _approved_exec(it: dict, act: dict):
     kind, where = act["type"], act.get("machine") or ""
     try:
+        c=store.chat(it.get("chat_id") or "") or {}
+        profile=c.get("agentId") or it.get("bot")
+        if not runner.engines.permission(profile,kind):
+            raise PermissionError("Operation no longer allowed for this profile")
         if kind == "pc_exec":
             out = await runner.remote.run(where, act["command"], act.get("cwd") or "", 600)
         elif kind == "ssh_exec":
             from .vault import ssh_run
-            e = runner.vault.get(where)
+            v=runner.vault
+            prof=next((a for a in store.settings().get("agents") or [] if a.get("id")==profile),None)
+            if prof and prof.get("bot"):
+                v=bots.ScopedVault(v,prof.get("secrets"),prof.get("name") or profile)
+            elif profile and profile!="main" and not prof:
+                raise PermissionError("Agent profile unavailable")
+            e = v.get(where)
             if not e:
                 raise ValueError(f"в сейфе нет записи «{where}»")
             runner.vault.audit(e.get("name") or where, "ssh_exec (подтверждено)")

@@ -5,8 +5,11 @@ import os
 import shutil
 import tempfile
 from pathlib import Path
+from contextvars import ContextVar
 
 import httpx
+
+OPS_CONTEXT = ContextVar('mevin_ops_context',default=None)
 
 SEP = "|"
 PROVIDER_URLS = {
@@ -184,6 +187,13 @@ class LlmError(Exception):
 
 async def chat(settings: dict, messages: list, tools: list, on_delta=None, reasoning_effort: str | None = None, temperature=None) -> dict:
     """Streams an OpenAI-compatible chat completion; returns {content, reasoning, tool_calls, finish}."""
+    engine=OPS_CONTEXT.get()
+    # Planner, critic and other direct model calls share the runtime's transport policy.
+    if engine is not None and not callable(settings.get("_ops_count")) and (engine.on("providers") or engine.on("data_policy")):
+        resolved=resolve(settings)
+        async with engine.provider_slot(resolved,count=False):
+            return await chat({**resolved,"_ops_resolved":True,"_ops_count":engine.provider_request,
+                               "_ops_guard":engine.data_guard},messages,tools,on_delta,reasoning_effort,temperature)
     settings = settings if settings.get("_ops_resolved") is True else resolve(settings)
     settings = {**settings, "_ops_resolved": True}
     guard = settings.get("_ops_guard")

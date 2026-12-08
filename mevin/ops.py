@@ -392,9 +392,15 @@ class Engines:
             with self.store.lock:
                 tick(self,scheduler)
 
-    def workflow_finish(self,chat,status):
+    def workflow_finish(self,chat,status,final):
         from .ops_workflow import finish
-        finish(self,chat.get("workflowRun"),chat.get("workflowNode"),chat.get("id"),status)
+        task=chat.get("task") or {}
+        # A normal runtime return after a step limit or a failed critic is not a completed node.
+        last=next((m for m in reversed(chat.get("messages",[])) if m.get("role") in ("assistant","error")), {})
+        verdict=last.get("verification")
+        if status=="ok" and (not final or last.get("role")=="error" or task.get("dirty") or (task.get("checks") or {}).get("status")=="FAILED" or verdict=="FAILED"):
+            status="unverified"
+        finish(self,chat.get("workflowRun"),chat.get("workflowNode"),chat.get("id"),status,verdict=verdict)
 
     def capture(self, relative, owner="admin", chat="", workspace=None):
         self.require("artifacts")

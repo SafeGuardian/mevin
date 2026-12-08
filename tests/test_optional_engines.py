@@ -251,3 +251,29 @@ def test_benchmark_no_code_execution(tmp_path,monkeypatch):
     monkeypatch.setattr(llm,"chat",fake)
     r=asyncio.run(execute(e,{"model":"x","suite":"quick"}))
     assert r["status"]=="done" and len(r["cases"])==4 and all(x["status"]=="passed" for x in r["cases"])
+
+
+def test_direct_judge_obeys_policy(tmp_path):
+    from mevin import llm,smart
+    st,e=make(tmp_path)
+    st.set_protected("optionalEngines",validate_config({"modules":{"data_policy":True},"endpoints":["https://allowed.example/v1"]}))
+    async def check():
+        token=llm.OPS_CONTEXT.set(e)
+        try:
+            with pytest.raises(PermissionError):
+                await smart.judge({"model":"x","baseUrl":"https://denied.example/v1"},"system","secret",0)
+        finally:
+            llm.OPS_CONTEXT.reset(token)
+    asyncio.run(check())
+
+def test_workflow_requires_verified_result(tmp_path):
+    from mevin.ops_workflow import finish
+    _,e=make(tmp_path,events=True,workflows=True)
+    t={"id":"s","prompt":"test","agent":None,"title":"T","chat_id":"c","enabled":True}
+    sched=SimpleNamespace(get=lambda k:t,dispatch_workflow=lambda task,**kw:"fresh")
+    e.workflow({"title":"w","event":"test","enabled":True,"steps":[
+        {"id":"a","type":"dispatch","task":"s","requireVerified":True}]},sched)
+    _,_,runs=e.publish({"id":"e","kind":"test"},sched)
+    finish(e,runs[0]["id"],"a","fresh","ok")
+    e.workflow_tick(sched)
+    assert e.get("workflow_run",runs[0]["id"])["status"]=="unverified"
