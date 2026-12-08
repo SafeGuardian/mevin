@@ -857,7 +857,9 @@ async function skillsPage(tab = S.skTab || "installed") {
   load();
 }
 async function vaultPage() {
-  const vs = await api("/api/vault");
+  let vs;
+  try { vs = await api("/api/vault"); }
+  catch (e) { return page("Сейф", "", `<div class="card note block row">${icon("error")}<div class="grow">Сейф не открылся: ${esc(e.message)}</div><button class="btn sm" onclick="vaultPage()">Повторить</button></div>`); }
   const gh = vs.some(v => (v.name || "").toLowerCase().includes("github"));
   page("Сейф", "Секреты агента хранятся зашифрованными и вычищаются из вывода. Для git и PR нужна запись с именем github (тип token).",
     (gh ? "" : `<div class="card note block row">${icon("info")}<div class="grow">GitHub-токен не задан — git push и PR работать не будут.</div><button class="btn sm" id="addGh">Добавить</button></div>`) +

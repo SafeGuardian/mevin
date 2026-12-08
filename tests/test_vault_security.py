@@ -1,6 +1,8 @@
 import asyncio
 import time
 
+import pytest
+
 from mevin import main
 from mevin.store import Store
 from mevin.tools import build_tools
@@ -108,7 +110,7 @@ def test_own_vault_key_and_rekey(tmp_path, monkeypatch):
         Vault(tmp_path).get("a")
         raise AssertionError("old key still opens the vault")
     except Exception as e:
-        assert type(e).__name__ == "InvalidToken"
+        assert isinstance(e, RuntimeError) and "перезапустите" in str(e)
 
 
 def test_shell_session_log_is_redacted(client):  # noqa: F811
@@ -158,3 +160,18 @@ def test_rekey_refuses_before_touching_vault_when_env_not_writable(tmp_path, mon
     finally:
         ro.chmod(0o700)
     assert (data / "vault.enc").read_bytes() == before and not (tmp_path / "k").exists() and os.environ.get("MEVIN_VAULT_KEY_FILE") is None
+
+
+def test_vault_never_makes_a_new_key_for_an_existing_vault(tmp_path, monkeypatch):
+    from mevin.vault import Vault
+    for k in ("MEVIN_VAULT_KEY", "MEVIN_VAULT_KEY_FILE", "MEVIN_SECRET", "MIRAGE_SECRET"):
+        monkeypatch.delenv(k, raising=False)
+    v = Vault(tmp_path)
+    v.put({"id": "a", "name": "a", "secret": "x"}, 1)
+    (tmp_path / "vault.key").unlink()
+    with pytest.raises(RuntimeError, match="Нет ключа"):
+        Vault(tmp_path)
+    assert not (tmp_path / "vault.key").exists()
+    monkeypatch.setenv("MEVIN_VAULT_KEY", "other")
+    with pytest.raises(RuntimeError, match="перезапустите"):
+        Vault(tmp_path).list()

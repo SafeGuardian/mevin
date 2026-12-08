@@ -323,7 +323,10 @@ async def chat_create(req: Request, _: str = Depends(auth)):
 def vault_list(who: str = Depends(auth)):
     if who != "admin" and strict(store):
         raise HTTPException(403, "Усиленный уровень безопасности: сейф виден только в веб-панели")
-    return runner.vault.list()
+    try:
+        return runner.vault.list()
+    except RuntimeError as e:
+        raise HTTPException(503, str(e))
 
 
 @app.get("/api/vault/audit")

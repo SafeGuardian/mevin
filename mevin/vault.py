@@ -14,8 +14,12 @@ PUBLIC = ("id", "name", "kind", "host", "port", "user", "description", "domains"
 KINDS = ("ssh", "password", "token", "note")
 
 
-def _key_file(kf: Path) -> str:
+def _key_file(kf: Path, vault: Path | None = None) -> str:
+    """Read the key; make a new one only while there is no vault yet: a new key would leave the existing vault unreadable."""
     if not kf.exists():
+        if vault and vault.exists():
+            raise RuntimeError(f"Нет ключа сейфа {kf}, а сейф {vault} уже есть. Верните ключ или задайте MEVIN_VAULT_KEY_FILE "
+                               "(после mevin vault rekey перезапустите Mevin, чтобы он прочитал env-файл)")
         kf.parent.mkdir(parents=True, exist_ok=True)
         kf.write_bytes(os.urandom(32).hex().encode())
         kf.chmod(0o600)
@@ -27,8 +31,8 @@ def _key(root: Path) -> bytes:
     then, for vaults made before it, the session secret or vault.key next to the vault."""
     from cryptography.hazmat.primitives import hashes
     from cryptography.hazmat.primitives.kdf.hkdf import HKDF
-    sec = os.environ.get("MEVIN_VAULT_KEY") or (_key_file(Path(os.environ["MEVIN_VAULT_KEY_FILE"]).expanduser()) if os.environ.get("MEVIN_VAULT_KEY_FILE") else "")
-    sec = sec or os.environ.get("MEVIN_SECRET") or os.environ.get("MIRAGE_SECRET") or _key_file(root / "vault.key")
+    sec = os.environ.get("MEVIN_VAULT_KEY") or (_key_file(Path(os.environ["MEVIN_VAULT_KEY_FILE"]).expanduser(), root / "vault.enc") if os.environ.get("MEVIN_VAULT_KEY_FILE") else "")
+    sec = sec or os.environ.get("MEVIN_SECRET") or os.environ.get("MIRAGE_SECRET") or _key_file(root / "vault.key", root / "vault.enc")
     raw = HKDF(algorithm=hashes.SHA256(), length=32, salt=b"mirage-vault", info=b"v1").derive(sec.encode())
     return base64.urlsafe_b64encode(raw)
 
@@ -48,7 +52,11 @@ class Vault:
         if not self.path.exists():
             return []
         self._need()
-        return json.loads(self.f.decrypt(self.path.read_bytes()))
+        from cryptography.fernet import InvalidToken
+        try:
+            return json.loads(self.f.decrypt(self.path.read_bytes()))
+        except InvalidToken:
+            raise RuntimeError("Ключ не подходит к сейфу. Если выполняли mevin vault rekey, перезапустите Mevin, чтобы он взял новый ключ")
 
     def _need(self):
         if self.f is None:
@@ -114,6 +122,7 @@ def rekey(root: Path, key_file: Path) -> int:
     old._need()
     with old.lock:
         items = old._load()
+    _key_file(key_file)
     os.environ["MEVIN_VAULT_KEY_FILE"] = str(key_file)
     os.environ.pop("MEVIN_VAULT_KEY", None)
     new = Vault(root)
