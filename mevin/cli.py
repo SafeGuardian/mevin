@@ -224,7 +224,11 @@ def cmd_vault(a) -> int:
         print(f"Ключ должен лежать вне папки данных {data}")
         return 1
     n = rekey(data, kf)
-    lines = [x for x in (ENV_FILE.read_text().splitlines() if ENV_FILE.is_file() else []) if not x.startswith("MEVIN_VAULT_KEY_FILE=")]
+    if os.geteuid() == 0:  # run as root for a service user: the key and the vault stay readable by the owner of the data folder
+        st = data.stat()
+        for p in (kf, data / "vault.enc"):
+            os.chown(p, st.st_uid, st.st_gid)
+    lines = [x for x in (ENV_FILE.read_text().splitlines() if ENV_FILE.is_file() else []) if not x.startswith(("MEVIN_VAULT_KEY_FILE=", "MEVIN_VAULT_KEY="))]
     ENV_FILE.write_text("\n".join(lines + [f"MEVIN_VAULT_KEY_FILE={kf}"]) + "\n")
     old = data / "vault.key"
     if old.exists():
