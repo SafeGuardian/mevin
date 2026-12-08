@@ -190,3 +190,20 @@ def test_ingress_scoped_replay_and_revoke(tmp_path):
     revoke(e,key)
     with pytest.raises(PermissionError):
         ingest(e,key,auth,body,None)
+
+
+def test_control_plane_not_device_scope(client):
+    from tests.test_api import pair
+    from mevin import main
+    h=pair(client)
+    assert client.post("/api/login",json={"password":"pw"}).status_code==200
+    assert client.put("/api/ops/config",json={"modules":{"data_policy":True},"endpoints":["http://localhost:8080/v1"]}).status_code==200
+    client.cookies.clear()
+    assert client.put("/api/settings",headers=h,json={"proxy":"http://other:1234"}).status_code==403
+    assert client.put("/api/mcp",headers=h,json=[]).status_code==403
+    assert client.post("/api/login",json={"password":"pw"}).status_code==200
+    assert client.put("/api/ops/config",json={"modules":{"permissions":True}}).status_code==200
+    client.cookies.clear()
+    assert client.get("/api/chats",headers=h).status_code==403
+    assert client.post("/api/login",json={"password":"pw"}).status_code==200
+    assert client.get("/api/chats").status_code==200

@@ -819,7 +819,7 @@ class Runner:
                 async with gate:
                     resolved = llm.resolve(s)
                     async with self.engines.provider_slot(resolved):
-                        r = await llm.chat({**s, "_ops_guard": self.engines.data_guard, "_ops_no_proxy": self.engines.on("data_policy")}, messages, specs, on_delta, effort, s.get("temperature"))
+                        r = await llm.chat({**s, "_ops_resolved": False, "_ops_guard": self.engines.data_guard, "_ops_no_proxy": self.engines.on("data_policy")}, messages, specs, on_delta, effort, s.get("temperature"))
                 self.store.add_usage(s.get("model", ""), r.get("usage"), r.get("perf"), inference.endpoint(s))
                 return r
             except (httpx.TransportError, llm.LlmError) as e:
@@ -961,7 +961,7 @@ class Runner:
         group = members_of(s, self.store.chat(chat_id) or {}) if speaker else None
         selected = speaker if speaker else (self.store.chat(chat_id) or {}).get("agentId")
         prof = agent_of(s, selected)
-        if self.engines.on("permissions") and selected not in (None, "", MAIN) and not prof:
+        if (self.engines.on("permissions") or (self.store.chat(chat_id) or {}).get("workflowRun")) and selected not in (None, "", MAIN) and not prof:
             raise PermissionError("Unknown agent profile; refusing to fall back to main")
         tag = {"agentId": speaker, "author": next((g[1] for g in group if g[0] == speaker), "")} if speaker else {}
         if prof and (prof.get("model") or "").strip():

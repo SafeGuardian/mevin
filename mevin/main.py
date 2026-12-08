@@ -97,6 +97,8 @@ def auth(request: Request) -> str:
     if h.startswith("Bearer "):
         r = store.db.execute("SELECT id FROM devices WHERE token_hash=?", (_hash(h[7:].strip()),)).fetchone()
         if r:
+            if runner.engines.on("permissions"):
+                raise HTTPException(403, "Profile permissions require the web panel; device tokens are not scoped identities")
             store.db.execute("UPDATE devices SET last_seen=? WHERE id=?", (now_ms(), r[0]))
             return r[0]
     c = request.cookies.get("mirage_session", "")
@@ -106,13 +108,19 @@ def auth(request: Request) -> str:
     raise HTTPException(401, "Нужен вход")
 
 
+def protected_control_plane():
+    return maximum(store) or any(runner.engines.on(m) for m in ("permissions","data_policy","providers","workflows"))
+
+
 def panel_only(who: str, what: str):
-    """Maximum level: a phone or PC token cannot change what decides where data and secrets go."""
-    if who != "admin" and maximum(store):
+    """Sensitive configuration is panel-only when a security/automation engine relies on it."""
+    if who != "admin" and protected_control_plane():
         raise HTTPException(403, f"Максимальный уровень безопасности: {what} — только в веб-панели")
 
 
-SENSITIVE_SETTINGS = ("baseUrl", "apiKey", "fallbackBaseUrl", "fallbackApiKey", "providers", "agents")
+SENSITIVE_SETTINGS = ("baseUrl", "apiKey", "fallbackBaseUrl", "fallbackApiKey", "providers", "agents", "proxy",
+                      "model", "fallbackModel", "plannerModel", "fastModel", "escalateModel", "ultraModel", "visionModel",
+                      "thinkBudgetParam")
 
 
 def admin(who: str = Depends(auth)) -> str:
@@ -222,7 +230,7 @@ def _keep_server_settings(cur: dict, pushed: dict) -> dict:
 
 @app.post("/api/sync")
 def sync(body: dict = Body(...), who: str = Depends(auth)):
-    locked = who != "admin" and maximum(store)  # maximum: model keys, providers, agents and MCP stay with the web panel
+    locked = who != "admin" and protected_control_plane()
     since = int(body.get("since", 0))
     pushed = set()
     for c in body.get("chats", []):
@@ -1242,13 +1250,13 @@ def usage_get(_: str = Depends(auth)):
 @app.get("/api/settings")
 def settings_get(who: str = Depends(auth)):
     s = store.settings()
-    hide = ("skillGitRepos", "optionalEngines", *(SENSITIVE_SETTINGS if maximum(store) else ()))
+    hide = ("skillGitRepos", "optionalEngines", *(SENSITIVE_SETTINGS if protected_control_plane() else ()))
     return s if who == "admin" else {k: v for k, v in s.items() if k not in hide}  # vault entry names (and at maximum, model keys) stay in the panel
 
 
 @app.put("/api/settings")
 def settings_put(body: dict = Body(...), who: str = Depends(auth)):
-    if who != "admin" and maximum(store):
+    if who != "admin" and protected_control_plane():
         cur = store.settings()
         if any(k in body and body[k] != cur.get(k) for k in SENSITIVE_SETTINGS):
             panel_only(who, "модели, их ключи и профили агентов")

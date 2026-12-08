@@ -30,7 +30,12 @@ def router_for(get, admin):
     def configure(body: dict = Body(...)):
         e, _ = get()
         conf = run(validate_config, body)
-        e.store.set_protected("optionalEngines", conf)
+        with e.store.lock:
+            was_workflows=e.on("workflows")
+            e.store.set_protected("optionalEngines", conf)
+            if conf["modules"]["workflows"] and not was_workflows:
+                from .ops_workflow import recover
+                recover(e)
         return conf
 
     @router.get("/records/{kind}")
@@ -166,7 +171,7 @@ def router_for(get, admin):
             try:
                 async def call():
                     async with e.provider_slot(resolved):
-                        return await llm.chat({**s, "_ops_guard": e.data_guard, "_ops_no_proxy": e.on("data_policy")}, [{"role":"user","content":prompt}], [], reasoning_effort="none", temperature=0)
+                        return await llm.chat({**s, "_ops_resolved": False, "_ops_guard": e.data_guard, "_ops_no_proxy": e.on("data_policy")}, [{"role":"user","content":prompt}], [], reasoning_effort="none", temperature=0)
                 r = await asyncio.wait_for(call(), 45)
                 ok = not r.get("tool_calls") and (r.get("content") or "").strip() == expected
                 status = "passed" if ok else "failed"

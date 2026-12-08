@@ -206,6 +206,8 @@ class Engines:
             make_tool("task_records", "List your own profile's recent obligations.", {}, [], records)]
 
     def permission(self, profile, tool):
+        if self.on("workflows") and tool in {"schedule_task","disable_task","bot_automation"}:
+            return False
         if not self.on("permissions"):
             return True
         if tool in RESTRICTED:
