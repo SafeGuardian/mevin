@@ -1,0 +1,37 @@
+name: Optional engines checks
+on:
+  push:
+    branches: [feature/optional-engines]
+  pull_request:
+    branches: [main]
+    paths:
+      - 'mevin/**'
+      - 'tests/**'
+      - 'pyproject.toml'
+      - '.github/workflows/optional-engines.yml'
+permissions:
+  contents: read
+concurrency:
+  group: optional-engines-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.11', '3.13']
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m pip install -e '.[all,dev]'
+      - run: python -m playwright install --with-deps chromium
+      - run: python -m compileall -q mevin tests
+      - run: node --check mevin/static_v2/app.js
+      - run: python -m pytest -q tests/test_optional_engines.py tests/test_policy.py
+      - run: python -m pytest -q

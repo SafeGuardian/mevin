@@ -357,6 +357,8 @@ def add_chat_usage(c: dict, u: dict):
 class Runner:
     def __init__(self, store: Store):
         self.store = store
+        from .ops import Engines
+        self.engines = Engines(store)
         self.browser = Browser(store.root)
         self.vault = Vault(store.root)
         self.sched = None
@@ -401,8 +403,8 @@ class Runner:
                     m.update(kw)
         self.update(chat_id, f, touch=touch)
 
-    def send(self, chat_id: str, text: str, task_title: str | None = None, system: bool = False, on_done=None) -> bool:
-        if not system:
+    def send(self, chat_id: str, text: str, task_title: str | None = None, system: bool = False, on_done=None, expand_macros=True) -> bool:
+        if not system and expand_macros:
             text = smart.expand_macro(self.store.settings(), text)
         def f(c):
             if not c.get("members") and not any(m["role"] == "user" for m in c["messages"]):
@@ -577,7 +579,7 @@ class Runner:
         for cid, title in d.items():
             c = self.store.chat(cid)
             self._active(cid, None)
-            if c and not c.get("parentId") and self.start(cid, title or None):
+            if c and not c.get("parentId") and not c.get("workflowRun") and self.start(cid, title or None):
                 out.append(cid)
         return out
 
@@ -684,6 +686,13 @@ class Runner:
         return [group[0][0]]
 
     async def _run(self, chat_id, task_title, on_done):
+        token=llm.OPS_CONTEXT.set(self.engines)
+        try:
+            return await self._run_inner(chat_id,task_title,on_done)
+        finally:
+            llm.OPS_CONTEXT.reset(token)
+
+    async def _run_inner(self, chat_id, task_title, on_done):
         status, final = "ok", ""
         if on_done:
             self.callbacks.add(chat_id)  # the callback cannot survive a restart
@@ -721,8 +730,14 @@ class Runner:
                 status = "paused"
                 if on_done or task_title:
                     self.pending[chat_id] = (task_title, on_done)
-            elif on_done:
-                on_done(status, final)
+            else:
+                if on_done:
+                    on_done(status, final)
+                if c.get("workflowRun"):
+                    try:
+                        self.engines.workflow_finish(c,status,final)
+                    except Exception:
+                        log.exception("workflow completion bookkeeping failed")
             if status == "ok":
                 asyncio.get_running_loop().create_task(self._reflect_quiet(chat_id))
         return status
@@ -809,7 +824,9 @@ class Runner:
                 if gate.locked() and notice_cb:
                     notice_cb("В очереди к модели: она занята другими чатами…")
                 async with gate:
-                    r = await llm.chat(s, messages, specs, on_delta, effort, s.get("temperature"))
+                    resolved = llm.resolve(s)
+                    async with self.engines.provider_slot(resolved,count=False):
+                        r = await llm.chat({**s, "_ops_resolved": False, "_ops_count": self.engines.provider_request, "_ops_guard": self.engines.data_guard, "_ops_no_proxy": self.engines.on("data_policy")}, messages, specs, on_delta, effort, s.get("temperature"))
                 self.store.add_usage(s.get("model", ""), r.get("usage"), r.get("perf"), inference.endpoint(s))
                 return r
             except (httpx.TransportError, llm.LlmError) as e:
@@ -949,13 +966,19 @@ class Runner:
     async def _loop(self, chat_id, task_title, depth=0, speaker=None) -> str:
         s = self.store.settings()
         group = members_of(s, self.store.chat(chat_id) or {}) if speaker else None
-        prof = agent_of(s, speaker if speaker else (self.store.chat(chat_id) or {}).get("agentId"))
+        selected = speaker if speaker else (self.store.chat(chat_id) or {}).get("agentId")
+        prof = agent_of(s, selected)
+        if (self.engines.on("permissions") or (self.store.chat(chat_id) or {}).get("workflowRun")) and selected not in (None, "", MAIN) and not prof:
+            raise PermissionError("Unknown agent profile; refusing to fall back to main")
         tag = {"agentId": speaker, "author": next((g[1] for g in group if g[0] == speaker), "")} if speaker else {}
         if prof and (prof.get("model") or "").strip():
             s = {**s, "model": prof["model"].strip()}
         if not speaker and ((self.store.chat(chat_id) or {}).get("model") or "").strip():
             s = {**s, "model": self.store.chat(chat_id)["model"].strip()}
         s = smart.apply_mode(s, (self.store.chat(chat_id) or {}) if not speaker else {})
+        if self.engines.on("data_policy"):
+            self.engines.data_guard(llm.resolve(s))
+            s = {**s, "_ops_no_proxy": True}
         s = {**s, "contextChars": fit_context(s["contextChars"], await llm.model_ctx(s))}
         jroot = (self.store.chat(chat_id) or {}).get("workspaceRoot")
         st = Jail(self.store, jroot, self.store.root / "vm-layers" / chat_id) if jroot else self.store  # a sub-agent in a worktree sees only that folder
@@ -1003,6 +1026,13 @@ class Runner:
                 tools += session_tools(self, chat_id, depth, shell=s.get("shellTool", True) and not jroot, vault=vault, confirm=ask_exec)
             if self.sched and s.get("scheduleTool", True) and depth == 0:
                 tools += task_tools(self.sched, s.get("agents") or [], prof)
+            profile_id = prof["id"] if prof else None
+            if not jroot:
+                tools += self.engines.task_tools(profile_id, chat_id)
+                tools += self.engines.memory_tools(profile_id)
+            tools += self.engines.artifact_tools(profile_id,chat_id,st.workspace)
+            self.engines.catalog(chat_id, profile_id, tools)
+            tools = [t for t in tools if self.engines.permission(profile_id, t.name)]
             by = {t.name: t for t in tools}
             specs = [t.spec() for t in tools]
             last, guard, critic_rounds, nudges, ctx_retry, empty_retries = "", smart.LoopGuard(), 0, 0, False, 0
@@ -1180,13 +1210,16 @@ class Runner:
                             continue
                     return last
                 async def run_call(call):
+                    started = time.monotonic()
                     tm = msg("tool", by[call["name"]].description[:60] if call["name"] in by else call["name"], toolCallId=call["id"], toolName=call["name"], toolArgs=call["arguments"], toolStatus="RUNNING")
                     self.update(chat_id, lambda c: c["messages"].append(tm))
                     status, text = "DONE", ""
                     try:
                         tool = by.get(call["name"])
                         args, bad = smart.validate(tool, call["arguments"]) if tool else ({}, "")
-                        if tool is None:
+                        if not self.engines.permission(profile_id, call["name"]):
+                            status, text = "DENIED", "Инструмент запрещён политикой профиля"
+                        elif tool is None:
                             status, text = "ERROR", f"Неизвестный инструмент {call['name']}. Доступны: {', '.join(sorted(by))[:1500]}"
                         elif bad:
                             status, text = "ERROR", bad
@@ -1225,6 +1258,7 @@ class Runner:
                     text += guard.note(call["name"], call["arguments"], status, text)
                     self.set_msg(chat_id, tm["id"], touch=True, toolStatus=status, content=text)
                     self.update(chat_id, lambda c: c.update(task=smart.task_state(c.get("task"), call["name"], call["arguments"], status, text)), touch=False)
+                    self.engines.metric(call["name"] if call["name"] in by else "(unknown)", status, time.monotonic() - started)
                     oks.append(status == "DONE")
                 oks: list = []
                 # Sub-agent calls from one reply run in parallel; everything else stays sequential.

@@ -142,6 +142,10 @@ Mevin is not limited to coding. It can classify messages from an approved mail i
 
 Install task-specific skills from a local ZIP, an HTTPS Git repository (including authenticated private stores), or the Claude-compatible marketplace. Packages are inspected before installation; scripts are not executed automatically. See [skills](docs/skills.md) and the [user guide](docs/usage.md).
 
+## Optional engines (experimental)
+
+See [Optional engines](docs/engines.md) for the opt-in [Task Registry](docs/task-registry.md), event/workflow system, artifact store, memory, inspector, metrics, permission and model endpoint controls, benchmark and backup commands. These modules are disabled by default; enable individual modules from the V2 **Движки** page.
+
 ## Documentation
 
 | Getting started | Engineering & operations |

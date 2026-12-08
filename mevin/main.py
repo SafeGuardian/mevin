@@ -60,6 +60,8 @@ async def lifespan(app):
             (store.root / "drain.pid").write_text(str(os.getpid()), "utf-8")  # the deploy script drains only a process that can
         except (NotImplementedError, RuntimeError, ValueError):
             pass
+    from .ops_workflow import recover as recover_workflows
+    recover_workflows(runner.engines)
     resumed = runner.resume()
     if resumed:
         logging.info("resumed chats after restart: %s", resumed)
@@ -73,6 +75,7 @@ async def lifespan(app):
     w.cancel()
     tg.cancel()
     runner.shells.close()
+    runner.engines.close()
 
 
 app = FastAPI(title="Mirage Agent Server", lifespan=lifespan)
@@ -94,6 +97,8 @@ def auth(request: Request) -> str:
     if h.startswith("Bearer "):
         r = store.db.execute("SELECT id FROM devices WHERE token_hash=?", (_hash(h[7:].strip()),)).fetchone()
         if r:
+            if runner.engines.on("permissions"):
+                raise HTTPException(403, "Profile permissions require the web panel; device tokens are not scoped identities")
             store.db.execute("UPDATE devices SET last_seen=? WHERE id=?", (now_ms(), r[0]))
             return r[0]
     c = request.cookies.get("mirage_session", "")
@@ -103,19 +108,30 @@ def auth(request: Request) -> str:
     raise HTTPException(401, "Нужен вход")
 
 
+def protected_control_plane():
+    return maximum(store) or any(runner.engines.on(m) for m in ("permissions","data_policy","providers","workflows"))
+
+
 def panel_only(who: str, what: str):
-    """Maximum level: a phone or PC token cannot change what decides where data and secrets go."""
-    if who != "admin" and maximum(store):
+    """Sensitive configuration is panel-only when a security/automation engine relies on it."""
+    if who != "admin" and protected_control_plane():
         raise HTTPException(403, f"Максимальный уровень безопасности: {what} — только в веб-панели")
 
 
-SENSITIVE_SETTINGS = ("baseUrl", "apiKey", "fallbackBaseUrl", "fallbackApiKey", "providers", "agents")
+SENSITIVE_SETTINGS = ("baseUrl", "apiKey", "fallbackBaseUrl", "fallbackApiKey", "providers", "agents", "proxy",
+                      "model", "fallbackModel", "plannerModel", "fastModel", "escalateModel", "ultraModel", "visionModel",
+                      "thinkBudgetParam")
 
 
 def admin(who: str = Depends(auth)) -> str:
     if who != "admin":
         raise HTTPException(403, "Только из веб-панели")
     return who
+
+
+from .ops_api import router_for, ingress_for
+app.include_router(router_for(lambda: (runner.engines, sched), admin))
+app.include_router(ingress_for(lambda: (runner.engines, sched)))
 
 
 @app.post("/mcp")
@@ -214,7 +230,7 @@ def _keep_server_settings(cur: dict, pushed: dict) -> dict:
 
 @app.post("/api/sync")
 def sync(body: dict = Body(...), who: str = Depends(auth)):
-    locked = who != "admin" and maximum(store)  # maximum: model keys, providers, agents and MCP stay with the web panel
+    locked = who != "admin" and protected_control_plane()
     since = int(body.get("since", 0))
     pushed = set()
     for c in body.get("chats", []):
@@ -288,7 +304,7 @@ def sync(body: dict = Body(...), who: str = Depends(auth)):
             out["skills"].append({"dir": row["key"], "deleted": True, "updatedAt": row["updated_at"]} if row["deleted"] or not sk else
                                  {"dir": row["key"], "files": store.skill_files(row["key"]), "enabled": sk["enabled"], "updatedAt": row["updated_at"]})
         elif row["kind"] == "settings":
-            out["settings"] = {"value": {k: v for k, v in store.settings().items() if not (locked and k in SENSITIVE_SETTINGS)}, "updatedAt": row["updated_at"]}
+            out["settings"] = {"value": {k: v for k, v in store.settings().items() if k not in ("optionalEngines", "skillGitRepos") and not (locked and k in SENSITIVE_SETTINGS)}, "updatedAt": row["updated_at"]}
         elif row["kind"] == "mcp" and not locked:
             out["mcp"] = {"value": store.mcp(), "updatedAt": row["updated_at"]}
         if budget:
@@ -872,7 +888,8 @@ def bot_update(bid: str, body: dict = Body(...), who: str = Depends(auth)):
 
 
 @app.delete("/api/bots/{bid}")
-def bot_delete(bid: str, _: str = Depends(auth)):
+def bot_delete(bid: str, who: str = Depends(auth)):
+    panel_only(who, "удаление профилей агентов")
     _bot(bid)
     for t in sched.list():
         if t.get("agent") == bid:
@@ -961,11 +978,21 @@ async def inbox_answer(iid: str, body: dict = Body(...), who: str = Depends(auth
 async def _approved_exec(it: dict, act: dict):
     kind, where = act["type"], act.get("machine") or ""
     try:
+        c=store.chat(it.get("chat_id") or "") or {}
+        profile=c.get("agentId") or it.get("bot")
+        if not runner.engines.permission(profile,kind):
+            raise PermissionError("Operation no longer allowed for this profile")
         if kind == "pc_exec":
             out = await runner.remote.run(where, act["command"], act.get("cwd") or "", 600)
         elif kind == "ssh_exec":
             from .vault import ssh_run
-            e = runner.vault.get(where)
+            v=runner.vault
+            prof=next((a for a in store.settings().get("agents") or [] if a.get("id")==profile),None)
+            if prof and prof.get("bot"):
+                v=bots.ScopedVault(v,prof.get("secrets"),prof.get("name") or profile)
+            elif profile and profile!="main" and not prof:
+                raise PermissionError("Agent profile unavailable")
+            e = v.get(where)
             if not e:
                 raise ValueError(f"в сейфе нет записи «{where}»")
             runner.vault.audit(e.get("name") or where, "ssh_exec (подтверждено)")
@@ -1012,7 +1039,9 @@ def tasks(_: str = Depends(auth)):
 
 
 @app.post("/api/tasks")
-def task_create(body: dict = Body(...), _: str = Depends(auth)):
+def task_create(body: dict = Body(...), who: str = Depends(auth)):
+    if who != "admin" and runner.engines.on("workflows"):
+        raise HTTPException(403, "Workflow schedules are managed by the administrator")
     try:
         t = sched.save(body)
     except ValueError as e:
@@ -1023,7 +1052,9 @@ def task_create(body: dict = Body(...), _: str = Depends(auth)):
 
 
 @app.put("/api/tasks/{tid}")
-def task_update(tid: str, body: dict = Body(...), _: str = Depends(auth)):
+def task_update(tid: str, body: dict = Body(...), who: str = Depends(auth)):
+    if who != "admin" and runner.engines.on("workflows"):
+        raise HTTPException(403, "Workflow schedules are managed by the administrator")
     if not sched.get(tid):
         raise HTTPException(404, "Нет задачи")
     try:
@@ -1033,7 +1064,9 @@ def task_update(tid: str, body: dict = Body(...), _: str = Depends(auth)):
 
 
 @app.delete("/api/tasks/{tid}")
-def task_delete(tid: str, _: str = Depends(auth)):
+def task_delete(tid: str, who: str = Depends(auth)):
+    if who != "admin" and runner.engines.on("workflows"):
+        raise HTTPException(403, "Workflow schedules are managed by the administrator")
     sched.delete(tid)
     return {"ok": True}
 
@@ -1227,13 +1260,13 @@ def usage_get(_: str = Depends(auth)):
 @app.get("/api/settings")
 def settings_get(who: str = Depends(auth)):
     s = store.settings()
-    hide = ("skillGitRepos", *(SENSITIVE_SETTINGS if maximum(store) else ()))
+    hide = ("skillGitRepos", "optionalEngines", *(SENSITIVE_SETTINGS if protected_control_plane() else ()))
     return s if who == "admin" else {k: v for k, v in s.items() if k not in hide}  # vault entry names (and at maximum, model keys) stay in the panel
 
 
 @app.put("/api/settings")
 def settings_put(body: dict = Body(...), who: str = Depends(auth)):
-    if who != "admin" and maximum(store):
+    if who != "admin" and protected_control_plane():
         cur = store.settings()
         if any(k in body and body[k] != cur.get(k) for k in SENSITIVE_SETTINGS):
             panel_only(who, "модели, их ключи и профили агентов")

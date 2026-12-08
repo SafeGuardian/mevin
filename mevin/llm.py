@@ -5,8 +5,11 @@ import os
 import shutil
 import tempfile
 from pathlib import Path
+from contextvars import ContextVar
 
 import httpx
+
+OPS_CONTEXT = ContextVar('mevin_ops_context',default=None)
 
 SEP = "|"
 PROVIDER_URLS = {
@@ -43,7 +46,7 @@ def headers_for(s: dict) -> dict:
 
 
 def client(s: dict, timeout) -> httpx.AsyncClient:
-    return httpx.AsyncClient(timeout=timeout, proxy=(s.get("proxy") or "").strip() or None)
+    return httpx.AsyncClient(timeout=timeout, proxy=(s.get("proxy") or "").strip() or None, trust_env=not s.get("_ops_no_proxy", False))
 
 
 CHAT_MODES = {"chat", "responses", "completion"}
@@ -184,7 +187,18 @@ class LlmError(Exception):
 
 async def chat(settings: dict, messages: list, tools: list, on_delta=None, reasoning_effort: str | None = None, temperature=None) -> dict:
     """Streams an OpenAI-compatible chat completion; returns {content, reasoning, tool_calls, finish}."""
-    settings = resolve(settings)
+    engine=OPS_CONTEXT.get()
+    # Planner, critic and other direct model calls share the runtime's transport policy.
+    if engine is not None and not callable(settings.get("_ops_count")) and (engine.on("providers") or engine.on("data_policy")):
+        resolved=resolve(settings)
+        async with engine.provider_slot(resolved,count=False):
+            return await chat({**resolved,"_ops_resolved":True,"_ops_count":engine.provider_request,
+                               "_ops_guard":engine.data_guard},messages,tools,on_delta,reasoning_effort,temperature)
+    settings = settings if settings.get("_ops_resolved") is True else resolve(settings)
+    settings = {**settings, "_ops_resolved": True}
+    guard = settings.get("_ops_guard")
+    if callable(guard):
+        settings["_ops_no_proxy"] = bool(guard(settings))
     if settings.get("providerType") == "gigacode":
         return await gigacode_chat(settings, messages, tools, on_delta)
     if not (settings.get("baseUrl") or "").strip() or not settings.get("model"):
@@ -208,6 +222,9 @@ async def chat(settings: dict, messages: list, tools: list, on_delta=None, reaso
     content, reasoning, calls, finish, done, usage = [], [], {}, None, False, None
     in_think, timings, t0, first, th, cut = False, None, time.time(), None, [None, None], False
     hard = float(settings.get("_thinkSec") or 0)
+    counter=settings.get("_ops_count")
+    if callable(counter):
+        counter(settings)
     async with client(settings, httpx.Timeout(600, connect=20)) as c:
         async with c.stream("POST", settings["baseUrl"].rstrip("/") + "/chat/completions", json=body, headers=headers) as r:
             if r.status_code >= 400:
