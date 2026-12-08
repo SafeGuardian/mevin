@@ -46,6 +46,8 @@ def github_token(vault) -> str:
     e = vault.get("github")
     if not e:
         e = next((vault.get(x["id"]) for x in vault.list() if "github" in (x.get("name") or "").casefold()), None)
+    if e and e.get("secret") and hasattr(vault, "audit"):
+        vault.audit(e.get("name") or "github", "GitHub API / git")
     return (e or {}).get("secret") or ""
 
 
@@ -109,8 +111,9 @@ PR_REVIEW_SYSTEM = ("Ты ревьюер pull request. Тебе дают диф�
                     '"comments": [{"path": "файл", "line": номер_строки_из_диффа, "body": "что не так и как исправить"}]}.')
 
 
-def session_tools(runner, chat_id: str, depth: int = 0, shell: bool = True) -> list:
+def session_tools(runner, chat_id: str, depth: int = 0, shell: bool = True, vault=None, confirm=None) -> list:
     store, T = runner.store, make_tool
+    vault = vault if vault is not None else runner.vault
 
     async def message_user(a):
         text = (a.get("message") or "").strip()
@@ -149,9 +152,17 @@ def session_tools(runner, chat_id: str, depth: int = 0, shell: bool = True) -> l
         return "План обновлён:\n" + plan_text(items)
 
     async def shell_start(a):
+        from .tools import HOST_DENIED, STRICT_DENIED, host_shell_ok, strict
         from .vault import secret_env
-        command, env = a["command"], secret_env(runner.vault, a.get("secrets"))
-        if a.get("vm", vm_ready(store)):
+        in_vm = a.get("vm", vm_ready(store))
+        if not in_vm and strict(store):
+            return STRICT_DENIED
+        if not in_vm and not host_shell_ok(store):
+            if a.get("secrets") or confirm is None:
+                return HOST_DENIED
+            return await confirm("host", "", a["command"], a.get("cwd", ""), session=a.get("id") or "new")
+        command, env = a["command"], secret_env(vault, a.get("secrets"), "shell_start")
+        if in_vm:
             from .vm import vm_command, vm_guard
             await vm_guard(store)
             command, extra = vm_command(store, command, a.get("cwd", ""))
@@ -197,7 +208,7 @@ def session_tools(runner, chat_id: str, depth: int = 0, shell: bool = True) -> l
         if not args:
             return "Укажи args, например: clone https://github.com/owner/repo"
         pre = []
-        tok = github_token(runner.vault)
+        tok = github_token(vault)
         if tok:
             basic = base64.b64encode(f"x-access-token:{tok}".encode()).decode()
             pre = ["-c", f"http.https://github.com/.extraheader=AUTHORIZATION: basic {basic}"]
@@ -230,7 +241,7 @@ def session_tools(runner, chat_id: str, depth: int = 0, shell: bool = True) -> l
         return f"exit {p.returncode}\n{t[-30000:]}"
 
     async def github_api(a):
-        tok = github_token(runner.vault)
+        tok = github_token(vault)
         if not tok:
             return "Нет GitHub-токена: добавь в сейф запись с именем github (тип token)."
         path = "/" + (a.get("path") or "").lstrip("/")
@@ -250,7 +261,7 @@ def session_tools(runner, chat_id: str, depth: int = 0, shell: bool = True) -> l
         return await github_api({"method": "POST", "path": f"/repos/{a['repo']}/pulls", "body": body})
 
     def tok():
-        k = github_token(runner.vault)
+        k = github_token(vault)
         if not k:
             raise ValueError("Нет GitHub-токена: добавь в сейф запись с именем github (тип token).")
         return k

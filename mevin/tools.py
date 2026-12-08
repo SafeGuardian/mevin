@@ -247,7 +247,30 @@ from .vm import VM_HINT, vm_ready  # noqa: E402
 LEVELS = ["low", "medium", "high"]
 
 
-def build_tools(store: Store) -> list:
+def strict(store) -> bool:
+    """Enhanced security level, set only in the web panel."""
+    return store.settings().get("securityLevel") == "strict" or os.environ.get("MEVIN_SECURITY") == "strict"
+
+
+import contextvars  # noqa: E402
+
+PROGRESS = contextvars.ContextVar("tool_progress", default=None)  # set by the agent around a tool call: fn(dict) shows live progress
+
+
+def host_shell_ok(store) -> bool:
+    """Commands outside the VM, on this server as the Mevin user (who can read the vault): only when the owner allowed it in the panel."""
+    return not strict(store) and (bool(store.settings().get("hostShell")) or os.environ.get("MEVIN_HOST_SHELL") == "1")
+
+
+STRICT_DENIED = "Ошибка: усиленный уровень безопасности, команды на сервере вне VM запрещены. Выполни в VM (vm=true)."
+
+
+HOST_DENIED = ("Ошибка: команды на сервере вне VM без подтверждения выключены (Настройки → «Команды на сервере вне VM»). "
+               "Выполни в VM (vm=true) или попроси пользователя включить.")
+
+
+def build_tools(store: Store, vault=None, confirm=None) -> list:
+    """vault: what this agent may use (a bot's ScopedVault); confirm(kind, target, command, cwd): ask the user before a command outside the VM."""
     s = store.settings()
 
     def fpath(path: str):
@@ -350,6 +373,8 @@ def build_tools(store: Store) -> list:
 
     async def skill_load(a):
         for sk in store.skills():
+            if (sk["name"] == a["name"] or sk["dir"] == a["name"]) and not sk.get("enabled", True):
+                return f"Навык «{a['name']}» отключён пользователем"
             if sk["name"] == a["name"] or sk["dir"] == a["name"]:
                 d = store.skills_dir / sk["dir"]
                 extra = [str(p.relative_to(d)) for p in d.rglob("*") if p.is_file() and p.name != "SKILL.md"]
@@ -638,33 +663,40 @@ def build_tools(store: Store) -> list:
         cwd = ws_path(store, a.get("cwd", ""))
         if not cwd.is_dir():
             return f"Нет папки {a.get('cwd')}. Терминал стартует в workspace/, cwd указывай относительно неё (например calc-lang)."
-        from .shells import shell_env
+        from .shells import run_cmd, shell_env
         from .vault import Vault, redact, secret_env
-        vault = Vault(store.root)
-        env = {**shell_env(store), **secret_env(vault, a.get("secrets"))}
+        v = vault if vault is not None else Vault(store.root)
         command = a["command"]
         if getattr(store, "jail", False):  # a sub-agent in a worktree: only inside the VM, where nothing else is mounted
             if not vm_ready(store):
                 return "Ошибка: команды субагента в worktree выполняются только в машине (VM), а её на этом сервере нет"
             a = {**a, "vm": True}
-        if a.get("vm", vm_ready(store)):
+        in_vm = a.get("vm", vm_ready(store))
+        if not in_vm and strict(store):
+            return STRICT_DENIED
+        if not in_vm and not host_shell_ok(store) and not a.get("_approved"):
+            if a.get("secrets"):
+                return "Ошибка: секреты передаются только командам в VM. " + HOST_DENIED
+            if confirm is None:
+                return HOST_DENIED
+            return await confirm("host", "", command, a.get("cwd", ""))
+        env = {**shell_env(store), **secret_env(v, a.get("secrets"), "shell_exec")}
+        if in_vm:
             from .vm import vm_command, vm_guard
             await vm_guard(store)
             command, extra = vm_command(store, command, a.get("cwd", ""))
             env.update(extra)
-        p = await asyncio.create_subprocess_shell(command, cwd=cwd, env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
         try:
-            out, _ = await asyncio.wait_for(p.communicate(), timeout=min(int(a.get("timeout", 120)), config.SHELL_TIMEOUT))
-        except asyncio.TimeoutError:
-            p.kill()
-            return "Таймаут команды"
+            code, out = await run_cmd(command, cwd, env, min(int(a.get("timeout", 120)), config.SHELL_TIMEOUT))
         finally:
             for f in store.folders():
                 store.file_reindex(f)
-        t = redact(out.decode(errors="replace"), vault)
+        if code is None:
+            return "Таймаут команды: процесс и все его дочерние процессы остановлены\n" + redact(out.decode(errors="replace"), v)[-4000:]
+        t = redact(out.decode(errors="replace"), v)
         if len(t) > 40000:
             t = t[:20000] + f"\n[…пропущено {len(t) - 40000} байт…]\n" + t[-20000:]
-        return f"exit {p.returncode}\n{t}"
+        return f"exit {code}\n{t}"
 
     T = make_tool
     tools = [

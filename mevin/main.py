@@ -24,6 +24,7 @@ from .scheduler import Scheduler
 from . import bots
 from . import remote as remote_mod
 from .store import Store, new_id, now_ms, safe_rel
+from .tools import strict
 
 logging.basicConfig(level=logging.INFO)
 store: Store = None  # type: ignore
@@ -319,19 +320,42 @@ async def chat_create(req: Request, _: str = Depends(auth)):
 
 
 @app.get("/api/vault")
-def vault_list(_: str = Depends(auth)):
-    return runner.vault.list()
+def vault_list(who: str = Depends(auth)):
+    if who != "admin" and strict(store):
+        raise HTTPException(403, "Усиленный уровень безопасности: сейф виден только в веб-панели")
+    try:
+        return runner.vault.list()
+    except RuntimeError as e:
+        raise HTTPException(503, str(e))
+
+
+@app.get("/api/vault/audit")
+def vault_audit(n: int = 200, _: str = Depends(admin)):
+    return runner.vault.audit_log(min(max(n, 1), 2000))
+
+
+@app.put("/api/settings/security")
+def security(body: dict = Body(...), _: str = Depends(admin)):
+    """Only from the web panel: a phone, a PC token or the agent itself cannot lower the security level."""
+    level = body.get("level", store.settings().get("securityLevel") or "standard")
+    if level not in ("standard", "strict"):
+        raise HTTPException(400, "level: standard или strict")
+    store.set_protected("securityLevel", level)
+    if "hostShell" in body:
+        store.set_protected("hostShell", bool(body["hostShell"]) and level != "strict")
+    s = store.settings()
+    return {"securityLevel": s.get("securityLevel"), "hostShell": bool(s.get("hostShell"))}
 
 
 @app.put("/api/vault/{eid}")
-def vault_put(eid: str, body: dict = Body(...), _: str = Depends(auth)):
+def vault_put(eid: str, body: dict = Body(...), _: str = Depends(admin)):
     if not (body.get("name") or "").strip():
         raise HTTPException(400, "Нужно имя")
     return runner.vault.put({**body, "id": eid, "name": body["name"].strip()}, now_ms())
 
 
 @app.delete("/api/vault/{eid}")
-def vault_delete(eid: str, _: str = Depends(auth)):
+def vault_delete(eid: str, _: str = Depends(admin)):
     runner.vault.delete(eid)
     return {"ok": True}
 
@@ -875,14 +899,16 @@ async def inbox_answer(iid: str, body: dict = Body(...), _: str = Depends(auth))
     if not ans:
         raise HTTPException(400, "Пустой ответ")
     act, note = it.get("action") or {}, ""
+    if it.get("status") not in ("open", "snoozed") and act.get("type") in ("pc_exec", "host_exec", "ssh_exec"):
+        raise HTTPException(409, "Запрос уже закрыт")
     if act.get("type") == "enable_task" and sched.get(act.get("task") or ""):
         on = ans.casefold() == (it["options"] or ["Включить"])[0].casefold()
         sched.save({"enabled": on}, act["task"])
         note = " Автоматизация включена." if on else " Автоматизация осталась выключенной."
     bots.close(store, iid, "done", ans)
-    if act.get("type") == "pc_exec":
+    if act.get("type") in ("pc_exec", "host_exec", "ssh_exec"):
         if ans.casefold() == "выполнить":
-            asyncio.create_task(_approved_pc_exec(it, act))
+            asyncio.create_task(_approved_exec(it, act))
             return {"ok": True}
         note = " Команду не выполняй и не пытайся обойти подтверждение."
     if it.get("chat_id") and store.chat(it["chat_id"]) is not None:
@@ -890,13 +916,37 @@ async def inbox_answer(iid: str, body: dict = Body(...), _: str = Depends(auth))
     return {"ok": True}
 
 
-async def _approved_pc_exec(it: dict, act: dict):
+async def _approved_exec(it: dict, act: dict):
+    kind, where = act["type"], act.get("machine") or ""
     try:
-        out = runner.redact(await runner.remote.run(act["machine"], act["command"], act.get("cwd") or "", 600))
+        if kind == "pc_exec":
+            out = await runner.remote.run(where, act["command"], act.get("cwd") or "", 600)
+        elif kind == "ssh_exec":
+            from .vault import ssh_run
+            e = runner.vault.get(where)
+            if not e:
+                raise ValueError(f"в сейфе нет записи «{where}»")
+            runner.vault.audit(e.get("name") or where, "ssh_exec (подтверждено)")
+            out = await ssh_run(e, act["command"], 600, runner.vault.root / "ssh_known_hosts")
+        else:
+            from .devin_tools import ws_path
+            from .shells import run_cmd, shell_env
+            from .tools import STRICT_DENIED, strict
+            if strict(store):
+                raise ValueError(STRICT_DENIED)
+            if act.get("session"):
+                m = await runner.shells.start("" if act["session"] == "new" else act["session"], act["command"], ws_path(store, act.get("cwd") or ""),
+                                              it.get("chat_id"), shell_env(store))
+                out = f"Сессия {m['id']} запущена (pid {m['pid']}), читай её shell_output."
+            else:
+                code, b = await run_cmd(act["command"], ws_path(store, act.get("cwd") or ""), shell_env(store), config.SHELL_TIMEOUT)
+                out = ("Таймаут" if code is None else f"exit {code}") + "\n" + b.decode(errors="replace")
+        out = runner.redact(out)
     except Exception as e:
         out = f"Не выполнилась: {e}"
+    place = {"pc_exec": f"на «{where}»", "ssh_exec": f"по SSH на «{(runner.vault.get(where) or {}).get('name') or where}»", "host_exec": "на сервере вне VM"}[kind]
     if it.get("chat_id") and store.chat(it["chat_id"]) is not None:
-        runner.send(it["chat_id"], f"Пользователь подтвердил команду на «{act['machine']}»: `{act['command']}`. Результат:\n```\n{out[-6000:]}\n```")
+        runner.send(it["chat_id"], f"Пользователь подтвердил команду {place}: `{act['command']}`. Результат:\n```\n{out[-6000:]}\n```")
 
 
 @app.post("/api/inbox/{iid}/snooze")
@@ -1031,6 +1081,68 @@ async def market_install(body: dict = Body(...), _: str = Depends(auth)):
         raise HTTPException(400, str(e))
 
 
+async def _skill_package(src: str, body: dict, data: bytes = b"") -> dict:
+    """Unpack or clone into a temporary folder, list the skills; install them unless dry. Admin only: a package brings files and scripts."""
+    import tempfile
+    from . import skill_pkg as sp
+    from .vault import site_ok
+    only = [x for x in (body.get("only") or []) if x] or None
+    with tempfile.TemporaryDirectory() as t:
+        root = Path(t) / "pkg"
+        root.mkdir()
+        try:
+            if src == "zip":
+                await asyncio.to_thread(sp.unzip, data, root)
+            else:
+                url, ref, sec = sp.check_url(body.get("url") or ""), (body.get("ref") or "").strip(), (body.get("secret") or "").strip()
+                user = pw = ""
+                if sec:
+                    e = runner.vault.get(sec)
+                    if not e:
+                        raise sp.PackageError(f"В сейфе нет записи «{sec}»")
+                    if not site_ok(e, url):
+                        raise sp.PackageError(f"Запись «{e.get('name')}» не разрешена для этого адреса: добавьте его хост в поле «Сайты» записи")
+                    user, pw = e.get("user") or "git", e.get("secret") or ""
+                    runner.vault.audit(e.get("name") or sec, f"skill git clone {url.split('//', 1)[1].split('/', 1)[0]}", "panel")
+                root.rmdir()
+                await sp.clone(url, ref, root, user, pw)
+            found = await asyncio.to_thread(sp.scan, root)
+        except sp.PackageError as e:
+            raise HTTPException(400, str(e))
+        if not found:
+            raise HTTPException(400, "В пакете нет ни одного SKILL.md")
+        if body.get("dry"):
+            return {"skills": sp.public(found)}
+        res, missing = sp.install(store, found, only, body.get("enabled", True) is not False)
+    if src == "git" and body.get("save"):
+        repos = [r for r in store.settings().get("skillGitRepos") or [] if r.get("url") != body["url"]]
+        store.set_protected("skillGitRepos", repos + [{"url": body["url"], "ref": body.get("ref") or "", "secret": body.get("secret") or "", "only": only or []}])
+    return {"installed": res, "missing": missing}
+
+
+@app.post("/api/skills/import/zip")
+async def skill_import_zip(request: Request, dry: bool = False, enabled: bool = True, only: str = "", _: str = Depends(admin)):
+    from .skill_pkg import MAX_ZIP
+    data = bytearray()
+    async for chunk in request.stream():
+        data.extend(chunk)
+        if len(data) > MAX_ZIP:
+            raise HTTPException(413, f"ZIP больше {MAX_ZIP // 1_000_000} МБ")
+    return await _skill_package("zip", {"dry": dry, "enabled": enabled, "only": only.split(",") if only else None}, bytes(data))
+
+
+@app.post("/api/skills/import/git")
+async def skill_import_git(body: dict = Body(...), _: str = Depends(admin)):
+    return await _skill_package("git", body)
+
+
+@app.put("/api/skills/git-repos")
+def skill_git_repos(body: dict = Body(...), _: str = Depends(admin)):
+    keep = {r.get("url") for r in body.get("repos") or []}
+    store.set_protected("skillGitRepos", [r for r in store.settings().get("skillGitRepos") or [] if r.get("url") in keep])
+    return store.settings().get("skillGitRepos")
+
+
 @app.delete("/api/skills/{d}")
 def skill_del(d: str, _: str = Depends(auth)):
     store.delete_skill(d)
@@ -1043,8 +1155,9 @@ def usage_get(_: str = Depends(auth)):
 
 
 @app.get("/api/settings")
-def settings_get(_: str = Depends(auth)):
-    return store.settings()
+def settings_get(who: str = Depends(auth)):
+    s = store.settings()
+    return s if who == "admin" else {k: v for k, v in s.items() if k != "skillGitRepos"}  # vault entry names stay in the panel
 
 
 @app.put("/api/settings")

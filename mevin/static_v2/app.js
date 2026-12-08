@@ -400,7 +400,21 @@ function stepLine(m) {
   const st = m.toolStatus === "RUNNING" ? '<span class="spin st"></span>' : m.toolStatus === "ERROR" ? `<span class="st" style="color:var(--err)">${icon("error")}</span>` : "";
   const open = S.open.has(m.id);
   const body = open ? `<div class="stepbody"><pre>${esc(Object.entries(a).map(([k, x]) => `${k}: ${typeof x === "string" ? x : JSON.stringify(x)}`).join("\n").slice(0, 4000))}</pre>${m.content ? `<pre>${esc(m.content.slice(0, 12000))}</pre>` : ""}${(m.images || []).map(n => `<a href="/api/images/${encodeURIComponent(n)}" target="_blank"><img class="shot" src="/api/images/${encodeURIComponent(n)}" loading="lazy"></a>`).join("")}${m.toolName === "fs_write" && /\.(html?|svg)$/i.test(a.path || "") && a.content ? `<iframe class="pv" sandbox="allow-scripts" srcdoc="${esc(a.content)}"></iframe>` : ""}</div>` : "";
-  return `<div class="step" data-open="${esc(m.id)}">${icon(ic)}<span class="lbl">${esc(label)}</span>${v != null && v !== "" ? `<code>${esc(String(typeof v === "string" ? v : JSON.stringify(v)).replace(/\n/g, " ").slice(0, 160))}</code>` : ""}${st}</div>${body}`;
+  return `<div class="step" data-open="${esc(m.id)}">${icon(ic)}<span class="lbl">${esc(label)}</span>${v != null && v !== "" ? `<code>${esc(String(typeof v === "string" ? v : JSON.stringify(v)).replace(/\n/g, " ").slice(0, 160))}</code>` : ""}${st}</div>${m.progress && (m.toolStatus === "RUNNING" || open) ? checksCard(m.progress, m.toolStatus === "RUNNING") : ""}${body}`;
+}
+const CHECK_NAMES = {build: "Сборка", lint: "Линтер", test: "Тесты", custom: "Своя команда"};
+function checksCard(p, live) {
+  const st = p.steps || [], done = st.filter(x => !["pending", "running"].includes(x.status)).length;
+  const ic = {PASSED: ["check_circle", "var(--ok)"], FAILED: ["cancel", "var(--err)"], TIMEOUT: ["timer_off", "var(--err)"], NOT_RUN: ["schedule", "var(--dim)"], SKIPPED: ["block", "var(--dim)"], ERROR: ["error", "var(--err)"]};
+  const rows = st.map(x => {
+    const [k, sub] = x.step.split(":"), name = (CHECK_NAMES[k] || k) + (sub ? " · " + sub : "");
+    const right = x.status === "running" ? `${Math.round(+x.seconds || 0)} / ${Math.round(+x.limit || 0)} с` : x.status === "pending" ? "Ожидание" : x.status === "NOT_RUN" ? "не успели" : x.status === "SKIPPED" ? "пропущено" : `${+x.seconds || 0} с${x.resumed ? " · из прошлого прогона" : ""}`;
+    const mark = x.status === "running" ? '<span class="spin"></span>' : x.status === "pending" ? icon("radio_button_unchecked", "dim") : `<span style="color:${ic[x.status]?.[1] || "var(--dim)"}">${icon(ic[x.status]?.[0] || "help")}</span>`;
+    return `<div class="ckrow ${x.status === "pending" ? "dim" : ""}">${mark}<span class="grow">${esc(name)}</span><span class="dim small">${right}</span></div>`;
+  }).join("");
+  const head = live ? `${done}/${st.length}` : esc(p.status || "");
+  return `<div class="ckcard"><div class="row"><b class="grow">${esc(p.title || "Проверки")}</b><span class="dim small">${head} · ${Math.round(+p.elapsed || 0)} из ${Math.round(+p.budget || 0)} с</span></div>
+    <div class="ckbar"><i style="width:${st.length ? Math.round(done / st.length * 100) : 0}%"></i></div>${rows}${live && p.tail ? `<pre class="cktail">${esc(p.tail)}</pre>` : ""}</div>`;
 }
 function dur(ms) { const s = Math.max(1, Math.round(ms / 1000)); return s < 60 ? `${s}с` : s < 3600 ? `${Math.floor(s / 60)}м ${s % 60}с` : `${Math.floor(s / 3600)}ч ${Math.floor(s % 3600 / 60)}м`; }
 function lines(x) { return typeof x === "string" && x ? x.split("\n").length : 0; }
@@ -755,6 +769,18 @@ async function kbPage() {
     $("#kbS").onclick = async () => { await api(`/api/knowledge/${encodeURIComponent(k.name)}`, {method: "PUT", body: {...k, content: $("#kbT").value}}); closeDialog(); toast("Сохранено"); kbPage(); };
   });
 }
+function pkgDialog(title, skills, install) {
+  dialog(`<h3>${esc(title)}</h3><div class="muted small">Найдено навыков: ${skills.length}. Скрипты из пакета не запускаются при установке.</div>
+    <div style="max-height:50vh;overflow:auto;margin:10px 0">${skills.map((k, i) => `<label class="card row small" style="align-items:flex-start"><input type="checkbox" data-pk="${i}" checked>
+      <div class="grow" style="min-width:0"><b>${esc(k.name)}</b>${k.version ? ` <span class="dim">v${esc(k.version)}</span>` : ""} <span class="dim">${esc(k.path || "/")} · файлов ${+k.fileCount || 0}</span>
+      <div class="muted">${esc((k.description || "").slice(0, 240))}</div>${k.skipped?.length ? `<div class="dim">Пропущено: ${esc(k.skipped.slice(0, 5).join("; "))}${k.skipped.length > 5 ? "…" : ""}</div>` : ""}</div></label>`).join("")}</div>
+    <label class="row small"><input type="checkbox" id="pkEn" checked> Сразу включить</label>
+    <div class="row" style="justify-content:flex-end;gap:8px;margin-top:12px"><button class="btn ghost" onclick="closeDialog()">Отмена</button><button class="btn primary" id="pkGo">Установить</button></div>`);
+  $("#pkGo").onclick = async () => { const only = skills.filter((_, i) => $(`[data-pk="${i}"]`).checked).map(k => k.dir); if (!only.length) return toast("Ничего не выбрано");
+    $("#pkGo").disabled = true;
+    try { const x = await install(only, $("#pkEn").checked); toast("Установлено: " + x.installed.map(k => k.name + (k.updated ? " (обновлён)" : "")).join(", ")); closeDialog(); skillsPage("installed"); }
+    catch (e) { toast(e.message); $("#pkGo").disabled = false; } };
+}
 async function skillsPage(tab = S.skTab || "installed") {
   S.skTab = tab;
   const tabs = `<div class="row" style="gap:6px;margin-bottom:12px">${[["installed", "Установленные"], ["market", "Магазин Claude"]].map(([k, n]) => `<button class="btn ${k === tab ? "primary" : "ghost"} sm" data-sktab="${k}">${n}</button>`).join("")}</div>`;
@@ -762,8 +788,37 @@ async function skillsPage(tab = S.skTab || "installed") {
   if (tab === "installed") {
     const sk = await api("/api/skills");
     page("Навыки", `Установлено: ${sk.length}. В промпт они не попадают: агент находит нужные через skill_search и загружает через skill_load.`,
-      tabs + `<div class="search" style="margin:0 0 10px">${icon("search", "dim")}<input id="skQ" placeholder="Фильтр"></div><div id="skL"></div>`);
-    const draw = q => { $("#skL").innerHTML = sk.filter(k => !q || (k.name + " " + (k.description || "")).toLowerCase().includes(q)).slice(0, 300).map(k => `<div class="card row">${icon("bolt")}<div class="grow" style="min-width:0"><div style="font-weight:600">${esc(k.name)}</div><div class="muted small ell">${esc(k.description || "")}</div></div>
+      tabs + `<div class="row" style="gap:8px;margin:0 0 10px"><div class="search grow" style="margin:0">${icon("search", "dim")}<input id="skQ" placeholder="Фильтр"></div>
+      <button class="btn ghost sm" id="skZip">${icon("folder_zip")}Импорт ZIP</button><button class="btn ghost sm" id="skGit">${icon("cloud_download")}Из git</button><input type="file" id="skZipF" accept=".zip,application/zip" class="hidden"></div>
+      <div id="skRepos"></div><div id="skL"></div>`);
+    const st = await api("/api/settings").catch(() => ({}));
+    $("#skRepos").innerHTML = (st.skillGitRepos || []).map((r, i) => `<div class="card row small">${icon("lock", "dim")}<div class="grow ell">${esc(r.url)}${r.ref ? " · " + esc(r.ref) : ""}${r.secret ? ` · сейф: ${esc(r.secret)}` : ""}</div>
+      <button class="btn sm ghost" data-rup="${i}">${icon("sync")}Обновить</button><button class="ib" data-rdel="${i}" title="Убрать источник">${icon("close")}</button></div>`).join("");
+    $$("[data-rup]").forEach(b => b.onclick = async () => { const r = st.skillGitRepos[+b.dataset.rup]; b.disabled = true;
+      try { const x = await api("/api/skills/import/git", {method: "POST", body: {url: r.url, ref: r.ref, secret: r.secret, only: r.only}}); toast("Обновлено: " + (x.installed.map(k => k.name).join(", ") || "ничего") + (x.missing.length ? ". Нет в репозитории: " + x.missing.join(", ") : "")); skillsPage(); }
+      catch (e) { toast(e.message); b.disabled = false; } });
+    $$("[data-rdel]").forEach(b => b.onclick = async () => { const repos = st.skillGitRepos.filter((_, i) => i !== +b.dataset.rdel);
+      await api("/api/skills/git-repos", {method: "PUT", body: {repos}}); skillsPage(); });
+    $("#skZip").onclick = () => $("#skZipF").click();
+    $("#skZipF").onchange = async e => { const f = e.target.files[0]; if (!f) return; const buf = await f.arrayBuffer();
+      const send = async q => { const r = await fetch("/api/skills/import/zip?" + q, {method: "POST", body: buf, headers: {"Content-Type": "application/zip"}, credentials: "same-origin"});
+        const d = await r.json().catch(() => ({})); if (!r.ok) throw new Error(d.detail || r.statusText); return d; };
+      try { const p = await send("dry=1"); pkgDialog("ZIP: " + f.name, p.skills, async (only, enabled) => send(`enabled=${enabled ? 1 : 0}&only=${encodeURIComponent(only.join(","))}`)); }
+      catch (err) { toast(err.message); } e.target.value = ""; };
+    $("#skGit").onclick = async () => {
+      const v = await api("/api/vault").catch(() => []);
+      dialog(`<h3>Навыки из git-репозитория</h3><div class="muted small">HTTPS-адрес репозитория или магазина навыков. Для закрытого выберите запись сейфа: логин из поля «Пользователь», пароль или токен из секрета. В модель они не попадают, хост должен быть в «Сайтах» записи.</div>
+        <label class="field">Адрес<input id="gU" placeholder="https://git.company.ru/team/skills.git"></label><label class="field">Ветка или тег<input id="gR" placeholder="по умолчанию"></label>
+        <label class="field">Учётные данные<select id="gS"><option value="">Открытый репозиторий</option>${v.map(e => `<option value="${esc(e.name)}">${esc(e.name)}${e.user ? " · " + esc(e.user) : ""}</option>`).join("")}</select></label>
+        <label class="row small"><input type="checkbox" id="gSave" checked> Запомнить источник для обновлений</label>
+        <div class="row" style="justify-content:flex-end;gap:8px;margin-top:12px"><button class="btn ghost" onclick="closeDialog()">Отмена</button><button class="btn primary" id="gGo">Найти навыки</button></div>`);
+      $("#gGo").onclick = async () => { const b = {url: $("#gU").value.trim(), ref: $("#gR").value.trim(), secret: $("#gS").value}, save = $("#gSave").checked;
+        $("#gGo").disabled = true; $("#gGo").textContent = "Клонирую…";
+        try { const p = await api("/api/skills/import/git", {method: "POST", body: {...b, dry: true}});
+          pkgDialog(b.url, p.skills, (only, enabled) => api("/api/skills/import/git", {method: "POST", body: {...b, only, enabled, save}})); }
+        catch (e) { toast(e.message); $("#gGo").disabled = false; $("#gGo").textContent = "Найти навыки"; } };
+    };
+    const draw = q => { $("#skL").innerHTML = sk.filter(k => !q || (k.name + " " + (k.description || "")).toLowerCase().includes(q)).slice(0, 300).map(k => `<div class="card row">${icon("bolt")}<div class="grow" style="min-width:0"><div style="font-weight:600">${esc(k.name)}${k.version ? ` <span class="dim small">v${esc(k.version)}</span>` : ""}</div><div class="muted small ell">${esc(k.description || "")}</div></div>
       <label class="row small"><input type="checkbox" data-sken="${esc(k.dir)}" ${k.enabled ? "checked" : ""}>Вкл</label><button class="ib" data-skdel="${esc(k.dir)}" title="Удалить">${icon("delete")}</button></div>`).join("") || '<div class="dim small">Нет навыков</div>';
       $$("[data-sken]").forEach(c => c.onchange = () => api(`/api/skills/${encodeURIComponent(c.dataset.sken)}/enabled`, {method: "PUT", body: {enabled: c.checked}}).then(() => toast(c.checked ? "Включён" : "Выключен")));
       $$("[data-skdel]").forEach(b => b.onclick = async () => { if (confirm("Удалить навык?")) { await api(`/api/skills/${encodeURIComponent(b.dataset.skdel)}`, {method: "DELETE"}); skillsPage(); } }); };
@@ -802,17 +857,21 @@ async function skillsPage(tab = S.skTab || "installed") {
   load();
 }
 async function vaultPage() {
-  const vs = await api("/api/vault");
+  let vs;
+  try { vs = await api("/api/vault"); }
+  catch (e) { return page("Сейф", "", `<div class="card note block row">${icon("error")}<div class="grow">Сейф не открылся: ${esc(e.message)}</div><button class="btn sm" onclick="vaultPage()">Повторить</button></div>`); }
   const gh = vs.some(v => (v.name || "").toLowerCase().includes("github"));
   page("Сейф", "Секреты агента хранятся зашифрованными и вычищаются из вывода. Для git и PR нужна запись с именем github (тип token).",
     (gh ? "" : `<div class="card note block row">${icon("info")}<div class="grow">GitHub-токен не задан — git push и PR работать не будут.</div><button class="btn sm" id="addGh">Добавить</button></div>`) +
-    vs.map(v => `<div class="card row">${icon(v.kind === "ssh" ? "dns" : v.kind === "token" ? "key" : "password")}<div class="grow"><div style="font-weight:600">${esc(v.name)}</div><div class="muted small">${esc(v.kind)}${v.host ? " · " + esc(v.host) : ""}${v.description ? " · " + esc(v.description) : ""}</div></div><button class="ib" data-vdel="${esc(v.id)}">${icon("delete")}</button></div>`).join(""),
-    `<button class="btn sm primary" id="vAdd">${icon("add")}Добавить</button>`);
+    vs.map(v => `<div class="card row">${icon(v.kind === "ssh" ? "dns" : v.kind === "token" ? "key" : "password")}<div class="grow"><div style="font-weight:600">${esc(v.name)}</div><div class="muted small">${esc(v.kind)}${v.host ? " · " + esc(v.host) : ""}${v.domains ? " · сайты: " + esc(v.domains) : ""}${v.description ? " · " + esc(v.description) : ""}</div></div><button class="ib" data-vdel="${esc(v.id)}">${icon("delete")}</button></div>`).join(""),
+    `<button class="btn sm ghost" id="vLog">${icon("history")}Журнал</button><button class="btn sm primary" id="vAdd">${icon("add")}Добавить</button>`);
+  $("#vLog").onclick = async () => { const l = await api("/api/vault/audit").catch(e => (toast(e.message), [])); dialog(`<h3>Использование секретов</h3><div class="small" style="max-height:60vh;overflow:auto">${l.map(x => `<div class="row" style="gap:8px"><span class="dim">${new Date(x.t).toLocaleString("ru-RU")}</span><b>${esc(x.entry)}</b><span class="grow">${esc(x.use)}</span><span class="dim">${esc(x.who)}</span></div>`).join("") || "Пока пусто"}</div><div class="row" style="justify-content:flex-end"><button class="btn" onclick="closeDialog()">Закрыть</button></div>`); };
   const add = (name = "", kind = "token") => {
     dialog(`<h3>Новый секрет</h3><div class="grid2"><label class="field"><span>Имя</span><input id="vN" value="${esc(name)}"></label><label class="field"><span>Тип</span><select id="vK">${["token", "password", "ssh", "note"].map(k => `<option ${k === kind ? "selected" : ""}>${k}</option>`).join("")}</select></label></div>
-      <label class="field"><span>Хост / пользователь (для ssh)</span><input id="vH" placeholder="host"></label><label class="field"><span>Секрет</span><input id="vS" type="password"></label>
+      <label class="field"><span>Хост (для ssh)</span><input id="vH" placeholder="host"></label><label class="field"><span>Пользователь / логин</span><input id="vU"></label>
+      <label class="field"><span>Сайты, где можно вводить (для password): через запятую</span><input id="vD" placeholder="mail.company.ru, sso.company.ru"></label><label class="field"><span>Секрет</span><input id="vS" type="password"></label>
       <div class="row" style="justify-content:flex-end"><button class="btn ghost" onclick="closeDialog()">Отмена</button><button class="btn primary" id="vOk">Сохранить</button></div>`);
-    $("#vOk").onclick = async () => { await api(`/api/vault/v${Date.now().toString(36)}`, {method: "PUT", body: {name: $("#vN").value, kind: $("#vK").value, host: $("#vH").value, secret: $("#vS").value}}).catch(e => toast(e.message)); closeDialog(); vaultPage(); };
+    $("#vOk").onclick = async () => { await api(`/api/vault/v${Date.now().toString(36)}`, {method: "PUT", body: {name: $("#vN").value, kind: $("#vK").value, host: $("#vH").value, user: $("#vU").value, domains: $("#vD").value, secret: $("#vS").value}}).catch(e => toast(e.message)); closeDialog(); vaultPage(); };
   };
   $("#vAdd").onclick = () => add(); $("#addGh") && ($("#addGh").onclick = () => add("github", "token"));
   $$("[data-vdel]").forEach(b => b.onclick = async () => { if (confirm("Удалить секрет?")) { await api(`/api/vault/${b.dataset.vdel}`, {method: "DELETE"}); vaultPage(); } });
@@ -924,6 +983,8 @@ async function settingsPage() {
       <label class="field"><span>Публичный адрес для сайтов агента (site_publish)</span><input id="sPu" value="${esc(s.publicUrl || "")}" placeholder="https://devin.sf-family.ru"></label>
       <label class="field"><span>Бюджет памяти и знаний в промпте (символов на файл)</span><input id="sMem" type="number" value="${s.memoryChars || 6000}"></label>
       <label class="row small" style="margin:8px 0"><input type="checkbox" id="sTs" ${s.toolSelect !== false ? "checked" : ""}> Отбирать инструменты под шаг (меньше путаницы)</label>
+      <label class="field"><span>Уровень безопасности</span><select id="sSec"><option value="standard">Обычный</option><option value="strict" ${s.securityLevel === "strict" ? "selected" : ""}>Усиленный: без команд вне VM, любая SSH-команда и чужие секреты только с подтверждением/по назначению, список сейфа только в панели</option></select></label>
+      <label class="row small" style="margin:8px 0"><input type="checkbox" id="sHs" ${s.hostShell ? "checked" : ""} ${s.securityLevel === "strict" ? "disabled" : ""}> Команды на сервере вне VM без подтверждения (агент получит доступ к данным Mevin; без этого каждая такая команда ждёт вашего «Выполнить»)</label>
       <label class="row small" style="margin:8px 0"><input type="checkbox" id="sCr" ${s.critic !== false ? "checked" : ""}> Критик перед «готово»: сверка с требованиями задачи</label>
       <label class="row small" style="margin:8px 0"><input type="checkbox" id="sAt" ${s.autoTest !== false ? "checked" : ""}> Автопроверка после правок: синтаксис и тесты проекта</label>
       <label class="row small" style="margin:8px 0"><input type="checkbox" id="sLe" ${s.lessons !== false ? "checked" : ""}> Уроки после задач (lessons.md) и подсказки из них в похожих задачах</label>
@@ -970,7 +1031,8 @@ async function settingsPage() {
     drawPc();
   };
   $("#pAdd").onclick = () => { pull(); provs.push({id: "p" + Date.now().toString(36).slice(-5), name: "", type: "openai", enabled: true, models: []}); drawP(); };
-  $("#sS").onclick = async () => { S.settings = await api("/api/settings", {method: "PUT", body: {...s, model: $("#sM").value.trim(), contextChars: +$("#sC").value || 60000, vmLimits: {...(s.vmLimits || {}), memMb: +$("#vM").value || 3072, diskGb: +$("#vD").value || 6, procs: +$("#vP").value || 1024}, maxSteps: +$("#sSt").value || 30, agentName: $("#sN").value.trim() || s.agentName, sessionTools: $("#sT").checked, autoCompress: $("#sA").checked,
+  $("#sSec").onchange = () => { $("#sHs").disabled = $("#sSec").value === "strict"; };
+  $("#sS").onclick = async () => { await api("/api/settings/security", {method: "PUT", body: {level: $("#sSec").value, hostShell: $("#sHs").checked}}).catch(e => toast(e.message)); S.settings = await api("/api/settings", {method: "PUT", body: {...s, model: $("#sM").value.trim(), contextChars: +$("#sC").value || 60000, vmLimits: {...(s.vmLimits || {}), memMb: +$("#vM").value || 3072, diskGb: +$("#vD").value || 6, procs: +$("#vP").value || 1024}, maxSteps: +$("#sSt").value || 30, agentName: $("#sN").value.trim() || s.agentName, sessionTools: $("#sT").checked, autoCompress: $("#sA").checked,
     plannerModel: $("#sPl").value.trim(), fallbackModel: $("#sFb").value.trim(), ultraModel: $("#sUl").value.trim(), defaultMode: $("#sDm").value, diffReview: $("#sDr").checked, skillHints: $("#sSh").checked, inferenceController: $("#sIc").checked, fastModel: $("#sFm").value.trim(),
     thinkLevels: $("#sTl").value.split(/[\s,;]+/).map(Number).filter(x => x > 0), thinkStart: +$("#sTst").value || 1024, thinkMin: +$("#sTmn").value || 256, thinkMax: +$("#sTm").value || 4096,
     thinkMaxSec: +$("#sTsec").value || 0, thinkHardSec: +$("#sThs").value || 0, thinkNoProgressSteps: +$("#sTnp").value || 5, thinkEscalateAfter: +$("#sTea").value || 2, thinkArchFiles: +$("#sTaf").value || 4,

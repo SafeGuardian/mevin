@@ -508,8 +508,53 @@ async def project_dir(store, path: str, machine: str = "", remote=None, fresh: b
     return d, note
 
 
+CI_ENV = {"CI": "1", "FORCE_COLOR": "0", "NO_COLOR": "1", "PYTHONUNBUFFERED": "1"}  # non-interactive: no watch mode in jest/vitest, plain output
+
+
+def fingerprint(root: Path, cap: int = 50000) -> str:
+    """Cheap "did anything change" mark of a project: file count, sizes and newest mtime (skipping caches and dependencies)."""
+    n = size = newest = 0
+    for d, dirs, files in os.walk(root):
+        dirs[:] = [x for x in dirs if x not in SKIP_DIRS and not x.startswith(".mevin")]
+        for f in files:
+            try:
+                st = os.stat(os.path.join(d, f))
+            except OSError:
+                continue
+            n, size, newest = n + 1, size + st.st_size, max(newest, st.st_mtime_ns)
+            if n >= cap:
+                return f"{n}:{size}:{newest}:cap"
+    return f"{n}:{size}:{newest}"
+
+
+class RunState:
+    """The last run_checks of each project, saved after every step: a stopped or timed-out run continues from where it was."""
+
+    def __init__(self, d: Path):
+        self.d = d
+
+    def path(self, root, machine):
+        import hashlib
+        return self.d / (hashlib.sha1(f"{machine}|{root}".encode()).hexdigest()[:16] + ".json")
+
+    def load(self, root, machine):
+        try:
+            return json.loads(self.path(root, machine).read_text())
+        except (OSError, ValueError):
+            return None
+
+    def save(self, root, machine, state):
+        self.d.mkdir(parents=True, exist_ok=True)
+        p = self.path(root, machine)
+        tmp = p.with_suffix(".tmp")
+        tmp.write_text(json.dumps(state, ensure_ascii=False))
+        tmp.replace(p)
+
+
 def code_tools(store, remote=None, shell: bool = True) -> list:
+    from .tools import PROGRESS
     ix = index_of(store)
+    run_state = RunState(store.root / "checks")
     baselines = Baselines(store.root / "code_baselines.json")
 
     notes: dict = {}
@@ -715,18 +760,20 @@ def code_tools(store, remote=None, shell: bool = True) -> list:
         rows = "\n".join(f"  {p}: {kind} +{plus} −{minus}" for p, plus, minus, kind in r["files"])
         return f"Патч применён{where(a)}, синтаксис проверен:\n{rows}{sync}{types}\nТесты по изменённым файлам: run_checks scope=related; перед итогом — полный run_checks."
 
-    async def run_step(root: Path, machine: str, cmd: str, timeout: int) -> tuple:
+    async def run_step(root: Path, machine: str, cmd: str, timeout: float, on_out=None) -> tuple:
         """(exit code or None on timeout, output) for one command in the project folder, on the PC or this server's machine."""
+        timeout = max(1, int(timeout))
         if machine:
             folder, real = machine_folder(store, machine) or "", getattr(store, "_store", store)
             base = (real.workspace / folder).resolve() if folder else real.workspace.resolve()
             cwd = root.relative_to(base).as_posix() if root != base else ""
             out = await remote.run(machine, cmd, cwd, timeout)
             m = re.search(r"\n\[код выхода (-?\d+)\]$", out)
-            return (int(m[1]) if m else None), (out[:m.start()] if m else out)
-        from .shells import shell_env
+            body = out[:m.start()] if m else out
+            return (None if not m or body.rstrip().endswith("[время вышло]") else int(m[1])), body
+        from .shells import run_cmd, shell_env
         from .vm import vm_command, vm_guard, vm_ready
-        env, command = shell_env(store), cmd
+        env, command = {**shell_env(store), **CI_ENV}, cmd
         ws = store.workspace.resolve()
         if getattr(store, "jail", False) and not vm_ready(store):
             return 1, "Ошибка: команды субагента в worktree выполняются только в машине (VM), а её на этом сервере нет"
@@ -734,13 +781,9 @@ def code_tools(store, remote=None, shell: bool = True) -> list:
             await vm_guard(store)
             command, extra = vm_command(store, cmd, root.relative_to(ws).as_posix())
             env.update(extra)
-        p = await asyncio.create_subprocess_shell(command, cwd=root, env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
-        try:
-            out, _ = await asyncio.wait_for(p.communicate(), timeout)
-        except asyncio.TimeoutError:
-            p.kill()
-            return None, f"Не уложилось в {timeout} с"
-        return p.returncode, out.decode(errors="replace")
+        code, out = await run_cmd(command, root, env, timeout, on_out)
+        out = out.decode(errors="replace")
+        return (None, out[-6000:] + f"\nНе уложилось в {timeout} с: процесс и все дочерние остановлены") if code is None else (code, out)
 
     async def project_info(a):
         from . import checks
@@ -795,17 +838,56 @@ def code_tools(store, remote=None, shell: bool = True) -> list:
         if not steps:
             return ("run_checks: UNVERIFIED — не нашёл, как собирать и тестировать проект (нет pyproject/go.mod/package.json/Cargo.toml/pom.xml/CMakeLists/Makefile). "
                     "Передай command=… с командой проверки.")
-        results, timeout, broken, skipped = [], max(10, min(int(a.get("timeout") or 600), 1800)), set(), set()
+        budget = max(10, min(int(a.get("timeout") or 600), 1800))  # for the whole call, not per step
+        start, deadline = checks.now(), checks.now() + budget
+        results, broken, skipped = [], set(), set()
+        saved = run_state.load(root, m)
+        fp = await asyncio.to_thread(fingerprint, root)
+        reuse = saved if (a.get("resume", True) and saved and not saved.get("done") and saved.get("fp") == fp) else None
+        resumed = []
+        state = {"fp": fp, "steps": steps, "results": [], "done": False}
+        prog = {"title": "Проверки", "budget": budget, "steps": [{"step": k, "status": "pending"} for k in steps], "tail": ""}
+        show = PROGRESS.get()
+
+        def emit(final=False):
+            if show:
+                show({**prog, "steps": [dict(x) for x in prog["steps"]], "elapsed": round(checks.now() - start, 1), "final": final})
+
+        def row(key, **kw):
+            next(x for x in prog["steps"] if x["step"] == key).update(kw)
         for key, cmd in steps.items():
             kind, sub = ("test" if key == "custom" else key.split(":")[0]), dirs.get(key, "")
             if sub in broken:
                 skipped.add(sub)
+                row(key, status="SKIPPED", note="сборка не прошла")
                 continue  # tests of a project that does not build only repeat its errors
-            t0 = checks.now()
-            code, out = await run_step(root / sub, m, cmd, timeout)
-            r = checks.summarize(kind, cmd, code, out, checks.now() - t0, root / sub)
+            old = next((r for r in (reuse or {}).get("results", []) if r.get("step") == key and r.get("command") == cmd and r["status"] in ("PASSED", "FAILED")), None)
+            if old:
+                r = {**old, "resumed": True}
+                resumed.append(key)
+            else:
+                left = deadline - checks.now()
+                if left < 3:
+                    r = {"step": key, "kind": kind, "command": cmd, "exit": None, "seconds": 0, "status": "NOT_RUN", "note": "общий лимит времени вызова исчерпан"}
+                else:
+                    row(key, status="running", limit=round(left))
+                    t0, tail = checks.now(), bytearray()
+
+                    def on_out(chunk, key=key, t0=t0, tail=tail):
+                        tail.extend(chunk)
+                        del tail[:-2000]
+                        prog["tail"] = "\n".join(tail.decode(errors="replace").splitlines()[-6:])
+                        row(key, seconds=round(checks.now() - t0, 1))
+                        emit()
+                    emit()
+                    code, out = await run_step(root / sub, m, cmd, left, on_out)
+                    r = checks.summarize(kind, cmd, code, out, checks.now() - t0, root / sub)
             r["kind"], r["step"] = kind, key
             results.append(r)
+            row(key, status=r["status"], seconds=r.get("seconds"), **({"resumed": True} if r.get("resumed") else {}))
+            state["results"], state["fp"] = results, await asyncio.to_thread(fingerprint, root)  # what the steps themselves wrote is not an edit
+            run_state.save(root, m, state)
+            emit()
             if kind == "build" and r["status"] != "PASSED":
                 broken.add(sub)
         known = baselines.get(root)
@@ -825,7 +907,7 @@ def code_tools(store, remote=None, shell: bool = True) -> list:
             for r in red:
                 r["baseline"] = "первый прогон до правок: эти падения были до тебя, их исправление не обязательно"
         elif red and known is not None:
-            if scope == "full":
+            if scope == "full" and not any(r["status"] in ("TIMEOUT", "NOT_RUN") for r in tests):  # a suite cut by the budget: nothing known about it
                 baselines.put(root, (known & failed_all) | {t for t in known if unrun(t)})  # fixed ones are no longer exempt
             for r in red:
                 d = dirs.get(r["step"], "")
@@ -838,7 +920,14 @@ def code_tools(store, remote=None, shell: bool = True) -> list:
         if scope == "full" and tests and not skipped and (known is not None or not edited) and all(
                 r["status"] == "PASSED" and not r.get("failed") for r in tests):
             baselines.put(root, set())
-        status = checks.overall(results)
+        status = checks.overall([r for r in results if r["status"] != "NOT_RUN"])
+        unfinished = [r["step"] for r in results if r["status"] in ("TIMEOUT", "NOT_RUN")]
+        if unfinished and not any(r["status"] == "FAILED" for r in results):
+            status = "UNVERIFIED"  # ran out of time: nothing is known about these steps
+        state["done"] = not unfinished
+        run_state.save(root, m, state)
+        prog["status"] = status
+        emit(final=True)
         if status == "PASSED" and scope == "full" and set(want) >= {"build", "lint", "test"}:
             forget_changes(root)
         parts = []
@@ -847,7 +936,12 @@ def code_tools(store, remote=None, shell: bool = True) -> list:
             if r["kind"] == "test" and ("passed" in r):
                 x += f" {r['passed']} ok/{r['failed']} упало"
             parts.append(f"{r['step']} {x}")
-        head = f"run_checks: {status} ({scope}{where(a)}) — " + ", ".join(parts)
+        head = f"run_checks: {status} ({scope}{where(a)}, {round(checks.now() - start)} из {budget} с) — " + ", ".join(parts)
+        if resumed:
+            head += f"\nПродолжено с прерванного прогона: {', '.join(resumed)} взяты из него (файлы с тех пор не менялись)."
+        if unfinished:
+            head += (f"\nНе успели за общий лимит {budget} с: {', '.join(unfinished)}. Готовые шаги сохранены: повторный run_checks продолжит с них "
+                     "(или дай больше timeout, или scope=related / steps=[…]).")
         return head + "\n" + json.dumps({"status": status, "scope": scope, "results": results}, ensure_ascii=False, indent=1)
 
     mp = {"machine": P("string", "Компьютер пользователя из pc_list, если проект у него (путь — внутри его workspace)")}
@@ -878,7 +972,8 @@ def code_tools(store, remote=None, shell: bool = True) -> list:
                   "(после правки); перед итогом задачи — полный прогон. Работает на сервере и на ПК (machine=).",
                   {**base, "scope": P("string", "full (по умолчанию) или related"), "files": {"type": "array", "items": {"type": "string"}, "description": "Изменённые файлы для scope=related"},
                    "steps": {"type": "array", "items": {"type": "string"}, "description": "Подмножество build, lint, test (с вложенными проектами)"},
-                   "command": P("string", "Своя команда проверки вместо найденных"), "timeout": P("integer", "Секунд на шаг, до 1800")},
+                   "command": P("string", "Своя команда проверки вместо найденных"), "timeout": P("integer", "Секунд на весь вызов (все шаги вместе), по умолчанию 600, до 1800"),
+                   "resume": P("boolean", "true (по умолчанию) — продолжить прерванный прогон: готовые шаги не повторяются, если файлы не менялись")},
                   ["path"], warned(run_checks)),
         make_tool("code_deps", "Граф импортов проекта: что импортирует файл, кто импортирует его, какие библиотеки. Без file — все связи между файлами.",
                   {**base, "file": P("string", "Файл внутри проекта")}, ["path"], warned(code_deps)),
