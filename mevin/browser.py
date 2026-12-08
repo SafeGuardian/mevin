@@ -108,9 +108,11 @@ def browser_tools(br: Browser, key: str, vault=None) -> list:
             if not v:
                 return f"В vault нет записи «{a['secret']}»"
             if not site_ok(v, p.url):
-                return (f"Отказано: запись «{v.get('name')}» не разрешена для {p.url.split('?')[0][:120]}. "
+                return (f"Отказано: запись «{v.get('name')}» не разрешена для {p.url.split('?')[0].split('#')[0][:120]}. "
                         "Разрешённые сайты задаёт пользователь в «Сейфе» (поле «Сайты»). Не вводи этот секрет на эту страницу.")
-            vault.audit(v.get("name") or "", f"browser_type {p.url.split('?')[0][:120]}")
+            from urllib.parse import urlsplit
+            u = urlsplit(p.url)
+            vault.audit(v.get("name") or "", f"browser_type {u.scheme}://{u.hostname}{u.path}"[:160])
             text = v.get("user") if a.get("field") == "user" else v.get("secret", "")
         await e.fill(text or "", timeout=10000)
         if a.get("submit"):
