@@ -1,6 +1,7 @@
 """Skill packages from a local ZIP or a git repository (a store), private ones with login and password from the vault.
 Nothing from a package is executed: files are checked (paths, size, count, type) and stored as the skill's files."""
 import asyncio
+import hashlib
 import io
 import os
 import re
@@ -109,11 +110,12 @@ def scan(root: Path) -> list:
             if m:
                 ver = m[1]
                 break
-        sd, n = slug(s["name"]), 2
-        while any(x["dir"] == sd for x in out):
-            sd, n = f"{slug(s['name'])}-{n}", n + 1
-        out.append({"dir": sd, "name": s["name"], "description": s.get("description") or "", "version": ver,
+        out.append({"dir": slug(s["name"]), "name": s["name"], "description": s.get("description") or "", "version": ver,
                     "path": d.relative_to(root).as_posix() if d != root else "", "files": files, "skipped": skipped})
+    dup = {d for d in (x["dir"] for x in out) if sum(y["dir"] == d for y in out) > 1}
+    for s in out:  # same-named skills: id from the folder path, so it doesn't depend on what else the package holds
+        if s["dir"] in dup:
+            s["dir"] = slug(s["name"])[:52] + "-" + hashlib.sha1(s["path"].encode()).hexdigest()[:8]
     return out
 
 

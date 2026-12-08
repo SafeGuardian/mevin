@@ -95,14 +95,31 @@ def test_update_keeps_disabled_and_reports_missing(client):  # noqa: F811
     _login(client)
     data = _zip({"a/SKILL.md": MD.format(n="one"), "b/SKILL.md": MD.format(n="one"), "c/SKILL.md": b"---\nname: bad\n---\n\xff\xfe"})
     p = client.post("/api/skills/import/zip?dry=1", content=data).json()["skills"]
-    assert sorted(s["dir"] for s in p) == ["one", "one-2"]
-    client.post("/api/skills/import/zip?only=one-2", content=data)
-    main.store.set_skill_enabled("one-2", False)
-    r = client.post("/api/skills/import/zip?only=one-2,gone", content=data).json()
+    b = next(s["dir"] for s in p if s["path"] == "b")
+    assert len({s["dir"] for s in p}) == 2 and b.startswith("one-")
+    client.post(f"/api/skills/import/zip?only={b}", content=data)
+    main.store.set_skill_enabled(b, False)
+    data2 = _zip({"0/SKILL.md": MD.format(n="one"), "b/SKILL.md": MD.format(n="one")})
+    r = client.post(f"/api/skills/import/zip?only={b},gone", content=data2).json()
     assert r["missing"] == ["gone"] and r["installed"][0]["updated"]
-    assert [(s["dir"], s["enabled"]) for s in main.store.skills()] == [("one-2", False)]
+    assert [(s["dir"], s["enabled"]) for s in main.store.skills()] == [(b, False)]
+    long = "x" * 70
+    p = client.post("/api/skills/import/zip?dry=1", content=_zip({"a/SKILL.md": MD.format(n=long), "b/SKILL.md": MD.format(n=long)})).json()["skills"]
+    assert len({s["dir"] for s in p}) == 2 and all(len(s["dir"]) <= 64 for s in p)
 
 
 def test_device_settings_hide_git_sources(client):  # noqa: F811
     main.store.set_protected("skillGitRepos", [{"url": "https://git.x/y", "secret": "corp-git"}])
     assert "skillGitRepos" not in client.get("/api/settings", headers=pair(client)).json()
+
+
+def test_missing_key_keeps_server_up(tmp_path, monkeypatch):
+    from mevin.vault import Vault
+    for k in ("MEVIN_VAULT_KEY", "MEVIN_SECRET", "MIRAGE_SECRET"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("MEVIN_VAULT_KEY_FILE", str(tmp_path / "k" / "vault.key"))
+    Vault(tmp_path).put({"id": "a", "name": "a", "secret": "x"}, 1)
+    (tmp_path / "k" / "vault.key").unlink()
+    v = Vault(tmp_path)
+    with pytest.raises(RuntimeError, match="Нет ключа"):
+        v.list()
