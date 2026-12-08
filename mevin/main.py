@@ -1078,6 +1078,68 @@ async def market_install(body: dict = Body(...), _: str = Depends(auth)):
         raise HTTPException(400, str(e))
 
 
+async def _skill_package(src: str, body: dict, data: bytes = b"") -> dict:
+    """Unpack or clone into a temporary folder, list the skills; install them unless dry. Admin only: a package brings files and scripts."""
+    import tempfile
+    from . import skill_pkg as sp
+    from .vault import site_ok
+    only = [x for x in (body.get("only") or []) if x] or None
+    with tempfile.TemporaryDirectory() as t:
+        root = Path(t) / "pkg"
+        root.mkdir()
+        try:
+            if src == "zip":
+                await asyncio.to_thread(sp.unzip, data, root)
+            else:
+                url, ref, sec = sp.check_url(body.get("url") or ""), (body.get("ref") or "").strip(), (body.get("secret") or "").strip()
+                user = pw = ""
+                if sec:
+                    e = runner.vault.get(sec)
+                    if not e:
+                        raise sp.PackageError(f"В сейфе нет записи «{sec}»")
+                    if not site_ok(e, url):
+                        raise sp.PackageError(f"Запись «{e.get('name')}» не разрешена для этого адреса: добавьте его хост в поле «Сайты» записи")
+                    user, pw = e.get("user") or "git", e.get("secret") or ""
+                    runner.vault.audit(e.get("name") or sec, f"skill git clone {url.split('//', 1)[1].split('/', 1)[0]}", "panel")
+                root.rmdir()
+                await sp.clone(url, ref, root, user, pw)
+            found = await asyncio.to_thread(sp.scan, root)
+        except sp.PackageError as e:
+            raise HTTPException(400, str(e))
+        if not found:
+            raise HTTPException(400, "В пакете нет ни одного SKILL.md")
+        if body.get("dry"):
+            return {"skills": sp.public(found)}
+        res = sp.install(store, found, only, body.get("enabled", True) is not False)
+    if src == "git" and body.get("save"):
+        repos = [r for r in store.settings().get("skillGitRepos") or [] if r.get("url") != body["url"]]
+        store.set_protected("skillGitRepos", repos + [{"url": body["url"], "ref": body.get("ref") or "", "secret": body.get("secret") or "", "only": only or []}])
+    return {"installed": res}
+
+
+@app.post("/api/skills/import/zip")
+async def skill_import_zip(request: Request, dry: bool = False, enabled: bool = True, only: str = "", _: str = Depends(admin)):
+    from .skill_pkg import MAX_ZIP
+    data = bytearray()
+    async for chunk in request.stream():
+        data.extend(chunk)
+        if len(data) > MAX_ZIP:
+            raise HTTPException(413, f"ZIP больше {MAX_ZIP // 1_000_000} МБ")
+    return await _skill_package("zip", {"dry": dry, "enabled": enabled, "only": only.split(",") if only else None}, bytes(data))
+
+
+@app.post("/api/skills/import/git")
+async def skill_import_git(body: dict = Body(...), _: str = Depends(admin)):
+    return await _skill_package("git", body)
+
+
+@app.put("/api/skills/git-repos")
+def skill_git_repos(body: dict = Body(...), _: str = Depends(admin)):
+    keep = {r.get("url") for r in body.get("repos") or []}
+    store.set_protected("skillGitRepos", [r for r in store.settings().get("skillGitRepos") or [] if r.get("url") in keep])
+    return store.settings().get("skillGitRepos")
+
+
 @app.delete("/api/skills/{d}")
 def skill_del(d: str, _: str = Depends(auth)):
     store.delete_skill(d)

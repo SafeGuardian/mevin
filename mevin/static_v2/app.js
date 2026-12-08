@@ -769,6 +769,18 @@ async function kbPage() {
     $("#kbS").onclick = async () => { await api(`/api/knowledge/${encodeURIComponent(k.name)}`, {method: "PUT", body: {...k, content: $("#kbT").value}}); closeDialog(); toast("Сохранено"); kbPage(); };
   });
 }
+function pkgDialog(title, skills, install) {
+  dialog(`<h3>${esc(title)}</h3><div class="muted small">Найдено навыков: ${skills.length}. Скрипты из пакета не запускаются при установке.</div>
+    <div style="max-height:50vh;overflow:auto;margin:10px 0">${skills.map((k, i) => `<label class="card row small" style="align-items:flex-start"><input type="checkbox" data-pk="${i}" checked>
+      <div class="grow" style="min-width:0"><b>${esc(k.name)}</b>${k.version ? ` <span class="dim">v${esc(k.version)}</span>` : ""} <span class="dim">${esc(k.path || "/")} · файлов ${+k.fileCount || 0}</span>
+      <div class="muted">${esc((k.description || "").slice(0, 240))}</div>${k.skipped?.length ? `<div class="dim">Пропущено: ${esc(k.skipped.slice(0, 5).join("; "))}${k.skipped.length > 5 ? "…" : ""}</div>` : ""}</div></label>`).join("")}</div>
+    <label class="row small"><input type="checkbox" id="pkEn" checked> Сразу включить</label>
+    <div class="row" style="justify-content:flex-end;gap:8px;margin-top:12px"><button class="btn ghost" onclick="closeDialog()">Отмена</button><button class="btn primary" id="pkGo">Установить</button></div>`);
+  $("#pkGo").onclick = async () => { const only = skills.filter((_, i) => $(`[data-pk="${i}"]`).checked).map(k => k.dir); if (!only.length) return toast("Ничего не выбрано");
+    $("#pkGo").disabled = true;
+    try { const x = await install(only, $("#pkEn").checked); toast("Установлено: " + x.installed.map(k => k.name + (k.updated ? " (обновлён)" : "")).join(", ")); closeDialog(); skillsPage("installed"); }
+    catch (e) { toast(e.message); $("#pkGo").disabled = false; } };
+}
 async function skillsPage(tab = S.skTab || "installed") {
   S.skTab = tab;
   const tabs = `<div class="row" style="gap:6px;margin-bottom:12px">${[["installed", "Установленные"], ["market", "Магазин Claude"]].map(([k, n]) => `<button class="btn ${k === tab ? "primary" : "ghost"} sm" data-sktab="${k}">${n}</button>`).join("")}</div>`;
@@ -776,8 +788,37 @@ async function skillsPage(tab = S.skTab || "installed") {
   if (tab === "installed") {
     const sk = await api("/api/skills");
     page("Навыки", `Установлено: ${sk.length}. В промпт они не попадают: агент находит нужные через skill_search и загружает через skill_load.`,
-      tabs + `<div class="search" style="margin:0 0 10px">${icon("search", "dim")}<input id="skQ" placeholder="Фильтр"></div><div id="skL"></div>`);
-    const draw = q => { $("#skL").innerHTML = sk.filter(k => !q || (k.name + " " + (k.description || "")).toLowerCase().includes(q)).slice(0, 300).map(k => `<div class="card row">${icon("bolt")}<div class="grow" style="min-width:0"><div style="font-weight:600">${esc(k.name)}</div><div class="muted small ell">${esc(k.description || "")}</div></div>
+      tabs + `<div class="row" style="gap:8px;margin:0 0 10px"><div class="search grow" style="margin:0">${icon("search", "dim")}<input id="skQ" placeholder="Фильтр"></div>
+      <button class="btn ghost sm" id="skZip">${icon("folder_zip")}Импорт ZIP</button><button class="btn ghost sm" id="skGit">${icon("cloud_download")}Из git</button><input type="file" id="skZipF" accept=".zip,application/zip" class="hidden"></div>
+      <div id="skRepos"></div><div id="skL"></div>`);
+    const st = await api("/api/settings").catch(() => ({}));
+    $("#skRepos").innerHTML = (st.skillGitRepos || []).map((r, i) => `<div class="card row small">${icon("lock", "dim")}<div class="grow ell">${esc(r.url)}${r.ref ? " · " + esc(r.ref) : ""}${r.secret ? ` · сейф: ${esc(r.secret)}` : ""}</div>
+      <button class="btn sm ghost" data-rup="${i}">${icon("sync")}Обновить</button><button class="ib" data-rdel="${i}" title="Убрать источник">${icon("close")}</button></div>`).join("");
+    $$("[data-rup]").forEach(b => b.onclick = async () => { const r = st.skillGitRepos[+b.dataset.rup]; b.disabled = true;
+      try { const x = await api("/api/skills/import/git", {method: "POST", body: {url: r.url, ref: r.ref, secret: r.secret, only: r.only}}); toast("Обновлено: " + x.installed.map(k => k.name).join(", ")); skillsPage(); }
+      catch (e) { toast(e.message); b.disabled = false; } });
+    $$("[data-rdel]").forEach(b => b.onclick = async () => { const repos = st.skillGitRepos.filter((_, i) => i !== +b.dataset.rdel);
+      await api("/api/skills/git-repos", {method: "PUT", body: {repos}}); skillsPage(); });
+    $("#skZip").onclick = () => $("#skZipF").click();
+    $("#skZipF").onchange = async e => { const f = e.target.files[0]; if (!f) return; const buf = await f.arrayBuffer();
+      const send = async q => { const r = await fetch("/api/skills/import/zip?" + q, {method: "POST", body: buf, headers: {"Content-Type": "application/zip"}, credentials: "same-origin"});
+        const d = await r.json().catch(() => ({})); if (!r.ok) throw new Error(d.detail || r.statusText); return d; };
+      try { const p = await send("dry=1"); pkgDialog("ZIP: " + f.name, p.skills, async (only, enabled) => send(`enabled=${enabled ? 1 : 0}&only=${encodeURIComponent(only.join(","))}`)); }
+      catch (err) { toast(err.message); } e.target.value = ""; };
+    $("#skGit").onclick = async () => {
+      const v = await api("/api/vault").catch(() => []);
+      dialog(`<h3>Навыки из git-репозитория</h3><div class="muted small">HTTPS-адрес репозитория или магазина навыков. Для закрытого выберите запись сейфа: логин из поля «Пользователь», пароль или токен из секрета. В модель они не попадают, хост должен быть в «Сайтах» записи.</div>
+        <label class="field">Адрес<input id="gU" placeholder="https://git.company.ru/team/skills.git"></label><label class="field">Ветка или тег<input id="gR" placeholder="по умолчанию"></label>
+        <label class="field">Учётные данные<select id="gS"><option value="">Открытый репозиторий</option>${v.map(e => `<option value="${esc(e.name)}">${esc(e.name)}${e.user ? " · " + esc(e.user) : ""}</option>`).join("")}</select></label>
+        <label class="row small"><input type="checkbox" id="gSave" checked> Запомнить источник для обновлений</label>
+        <div class="row" style="justify-content:flex-end;gap:8px;margin-top:12px"><button class="btn ghost" onclick="closeDialog()">Отмена</button><button class="btn primary" id="gGo">Найти навыки</button></div>`);
+      $("#gGo").onclick = async () => { const b = {url: $("#gU").value.trim(), ref: $("#gR").value.trim(), secret: $("#gS").value}, save = $("#gSave").checked;
+        $("#gGo").disabled = true; $("#gGo").textContent = "Клонирую…";
+        try { const p = await api("/api/skills/import/git", {method: "POST", body: {...b, dry: true}});
+          pkgDialog(b.url, p.skills, (only, enabled) => api("/api/skills/import/git", {method: "POST", body: {...b, only, enabled, save}})); }
+        catch (e) { toast(e.message); $("#gGo").disabled = false; $("#gGo").textContent = "Найти навыки"; } };
+    };
+    const draw = q => { $("#skL").innerHTML = sk.filter(k => !q || (k.name + " " + (k.description || "")).toLowerCase().includes(q)).slice(0, 300).map(k => `<div class="card row">${icon("bolt")}<div class="grow" style="min-width:0"><div style="font-weight:600">${esc(k.name)}${k.version ? ` <span class="dim small">v${esc(k.version)}</span>` : ""}</div><div class="muted small ell">${esc(k.description || "")}</div></div>
       <label class="row small"><input type="checkbox" data-sken="${esc(k.dir)}" ${k.enabled ? "checked" : ""}>Вкл</label><button class="ib" data-skdel="${esc(k.dir)}" title="Удалить">${icon("delete")}</button></div>`).join("") || '<div class="dim small">Нет навыков</div>';
       $$("[data-sken]").forEach(c => c.onchange = () => api(`/api/skills/${encodeURIComponent(c.dataset.sken)}/enabled`, {method: "PUT", body: {enabled: c.checked}}).then(() => toast(c.checked ? "Включён" : "Выключен")));
       $$("[data-skdel]").forEach(b => b.onclick = async () => { if (confirm("Удалить навык?")) { await api(`/api/skills/${encodeURIComponent(b.dataset.skdel)}`, {method: "DELETE"}); skillsPage(); } }); };

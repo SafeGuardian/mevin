@@ -13,7 +13,7 @@ from pathlib import Path
 
 from . import config
 
-PROTECTED = ("avatarPath", "onboarded", "hostShell", "securityLevel")
+PROTECTED = ("avatarPath", "onboarded", "hostShell", "securityLevel", "skillGitRepos")
 DEFAULT_SETTINGS = {
     "baseUrl": "", "apiKey": "", "model": "", "temperature": None,
     "reasoningEffort": "auto", "maxSteps": 30, "maxRunMinutes": 120, "contextChars": 60000, "autoCompress": True,
@@ -297,7 +297,9 @@ class Store:
         for d in sorted(self.skills_dir.iterdir()) if self.skills_dir.exists() else []:
             f = d / "SKILL.md"
             if d.is_dir() and f.exists():
-                out.append({**parse_skill(f.read_text("utf-8"), d.name), "dir": d.name, "enabled": d.name not in dis})
+                m = next((re.search(r'["\']?version["\']?\s*[:=]\s*["\']?([\w.+-]+)', x.read_text("utf-8", "replace"))
+                          for x in (d / "manifest.yaml", d / "manifest.yml", d / "manifest.json") if x.is_file()), None)
+                out.append({**parse_skill(f.read_text("utf-8"), d.name), "dir": d.name, "enabled": d.name not in dis, "version": m[1] if m else ""})
         return out
 
     def skill_files(self, dir_name: str) -> dict:
@@ -313,7 +315,7 @@ class Store:
             for rel, data in files.items():
                 f = d / safe_rel(rel)
                 f.parent.mkdir(parents=True, exist_ok=True)
-                f.write_bytes(base64.b64decode(data) if b64 else data.encode())
+                f.write_bytes(data if isinstance(data, bytes) else base64.b64decode(data) if b64 else data.encode())
             self.set_skill_enabled(dir_name, enabled, touch=False)
             self.touch("skill", dir_name, updated_at)
         return dir_name
