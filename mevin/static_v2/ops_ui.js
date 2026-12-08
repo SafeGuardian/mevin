@@ -181,7 +181,7 @@ function graph(host,steps,o){
         pos[id]={x:Math.max(0,ox+dx),y:Math.max(0,oy+dy)};n.style.left=pos[id].x+"px";n.style.top=pos[id].y+"px";edges();};
       const up=ev=>{removeEventListener("pointermove",mv);removeEventListener("pointerup",up);
         if(out){tmp.setAttribute("d","");const t=document.elementFromPoint(ev.clientX,ev.clientY)?.closest(".wfnode")?.dataset.id;const s=steps.find(x=>x.id===t);
-          if(s&&t!==id){if(id===TRIG)s.after=[];else if(reach(steps,id,t))toast("Связь создаст цикл");else if(!s.after.includes(id))s.after.push(id);o.onChange?.();}return;}
+          if(s&&t!==id){if(id===TRIG){if(s.after.length)toast("Сначала удалите входящие связи шага");}else if(reach(steps,id,t))toast("Связь создаст цикл");else if(!s.after.includes(id))s.after.push(id);o.onChange?.();}return;}
         if(moved){if(key){saved[id]=pos[id];localStorage[key]=JSON.stringify(saved);}}else o.onSelect?.(id);};
       addEventListener("pointermove",mv);addEventListener("pointerup",up);};});
 }
