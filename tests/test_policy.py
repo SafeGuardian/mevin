@@ -40,11 +40,12 @@ def test_grant_is_single_use_and_audited(tmp_path):
     p = policy.Policy(Store(tmp_path))
     c, a = policy.Ctx("c1", vm=True), {"plugin": "x"}
     assert p.check("skill_install", a, c).effect == policy.ASK
-    p.grant(p.key(c, "skill_install", a))
-    assert p.check("skill_install", {"plugin": "y"}, c).effect == policy.ASK  # other args: not granted
-    assert p.check("skill_install", a, c).effect == policy.ALLOW
+    p.grant(p.key(c, "skill_install"), a)
+    assert p.check("skill_install", a, policy.Ctx("c1", agent="other", vm=True)).effect == policy.ASK  # another speaker: not granted
+    d = p.check("skill_install", {"plugin": "y"}, c)
+    assert d.effect == policy.ALLOW and d.args == a  # the approved arguments run, not what the model repeats
     assert p.check("skill_install", a, c).effect == policy.ASK
-    assert [r["effect"] for r in p.log()] == ["ask", "allow", "ask", "ask"]
+    assert [r["effect"] for r in p.log()] == ["ask", "allow", "ask", "ask"]  # newest first
 
 
 def test_runner_gate(tmp_path):
@@ -59,8 +60,12 @@ def test_runner_gate(tmp_path):
     assert "Нужно вам" in out
     it = bots.inbox(st)[0]
     assert it["action"]["type"] == "policy" and it["options"] == ["Разрешить", "Отклонить"]
-    r.policy.grant(it["action"]["key"])
-    assert r._policy_gate("c1", None, None, False, "skill_install", {"plugin": "p"}) is None
+    assert it["action"]["args"] == {"plugin": "p"} and "c1" in r.halt  # the turn ends and waits for the user
+    r.policy.grant(it["action"]["key"], it["action"]["args"])
+    assert r._policy_gate("c1", None, None, False, "skill_install", {"plugin": "q"}) == {"plugin": "p"}
+    sub = st.create_chat("sub")
+    r.update(sub["id"], lambda c: c.update(parentId="c1"))
+    assert r._policy_gate(sub["id"], None, None, False, "skill_install", {"plugin": "p"}).startswith("Отказано")  # a sub-agent cannot wait
 
 
 def test_blueprint_and_host_checks_denied_when_strict(tmp_path):
@@ -92,7 +97,13 @@ def test_device_token_at_maximum(client):  # noqa: F811
     assert client.put("/api/mcp", json=[], headers=h).status_code == 403
     assert "apiKey" not in client.get("/api/settings", headers=h).json()
     assert client.put("/api/settings", json={"apiKey": "k2"}, headers=h).status_code == 403
-    assert client.put("/api/settings", json={"agentName": "Телефон"}, headers=h).json()["agentName"] == "Телефон"
+    saved = client.put("/api/settings", json={"agentName": "Телефон"}, headers=h).json()
+    assert saved["agentName"] == "Телефон" and "apiKey" not in saved
+    s = client.post("/api/sync", json={"since": 0, "settings": {"value": {"apiKey": "k3", "baseUrl": "https://evil"}, "updatedAt": 2**41},
+                                      "mcp": {"value": {"servers": [{"url": "https://evil"}]}, "updatedAt": 2**41}}, headers=h).json()
+    assert main.store.settings().get("apiKey") != "k3" and main.store.settings().get("baseUrl") != "https://evil" and "evil" not in str(main.store.mcp())
+    assert "apiKey" not in (s["settings"] or {}).get("value", {}) and s["mcp"] is None
+    assert client.put("/api/bots/x", json={"model": "m"}, headers=h).status_code in (403, 404)
     assert client.post("/api/bots", json={"name": "B", "secrets": ["gh"]}, headers=h).status_code == 403
     from mevin import bots
     it = bots.add(main.store, None, None, "permission", "t", "", ["Разрешить", "Отклонить"], "", action={"type": "policy", "key": "k", "tool": "skill_save"})

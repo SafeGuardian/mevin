@@ -213,7 +213,8 @@ def _keep_server_settings(cur: dict, pushed: dict) -> dict:
 
 
 @app.post("/api/sync")
-def sync(body: dict = Body(...), _: str = Depends(auth)):
+def sync(body: dict = Body(...), who: str = Depends(auth)):
+    locked = who != "admin" and maximum(store)  # maximum: model keys, providers, agents and MCP stay with the web panel
     since = int(body.get("since", 0))
     pushed = set()
     for c in body.get("chats", []):
@@ -244,11 +245,14 @@ def sync(body: dict = Body(...), _: str = Depends(auth)):
             pushed.add(("skill", s["dir"]))
     if body.get("settings") and store.newer("settings", "settings", body["settings"].get("updatedAt", 0)):
         with store.lock:  # a panel save between the read and the write must not be undone
-            kept = _keep_server_settings(store.settings(), body["settings"]["value"])
+            cur = store.settings()
+            kept = _keep_server_settings(cur, body["settings"]["value"])
+            if locked:
+                kept = {**{k: v for k, v in kept.items() if k not in SENSITIVE_SETTINGS}, **{k: cur[k] for k in SENSITIVE_SETTINGS if k in cur}}
             store.save_settings(kept, body["settings"]["updatedAt"])
         if kept == body["settings"]["value"]:  # otherwise the device gets the merged copy back
             pushed.add(("settings", "settings"))
-    if body.get("mcp") and store.newer("mcp", "mcp", body["mcp"].get("updatedAt", 0)):
+    if body.get("mcp") and not locked and store.newer("mcp", "mcp", body["mcp"].get("updatedAt", 0)):
         store.save_mcp(body["mcp"]["value"], body["mcp"]["updatedAt"]); pushed.add(("mcp", "mcp"))
     out = {"chats": [], "deletedChats": [], "knowledge": [], "skills": [], "settings": None, "mcp": None}
     skills_by = None
@@ -284,8 +288,8 @@ def sync(body: dict = Body(...), _: str = Depends(auth)):
             out["skills"].append({"dir": row["key"], "deleted": True, "updatedAt": row["updated_at"]} if row["deleted"] or not sk else
                                  {"dir": row["key"], "files": store.skill_files(row["key"]), "enabled": sk["enabled"], "updatedAt": row["updated_at"]})
         elif row["kind"] == "settings":
-            out["settings"] = {"value": store.settings(), "updatedAt": row["updated_at"]}
-        elif row["kind"] == "mcp":
+            out["settings"] = {"value": {k: v for k, v in store.settings().items() if not (locked and k in SENSITIVE_SETTINGS)}, "updatedAt": row["updated_at"]}
+        elif row["kind"] == "mcp" and not locked:
             out["mcp"] = {"value": store.mcp(), "updatedAt": row["updated_at"]}
         if budget:
             added = [x for k in ("chats", "deletedChats", "knowledge", "skills") for x in out[k]][n:]
@@ -819,19 +823,21 @@ def _save_bot(bid: str, fn):
 
 
 @app.get("/api/bots")
-def bot_list(_: str = Depends(auth)):
+def bot_list(who: str = Depends(auth)):
     tasks_by = {}
     for t in sched.list():
         tasks_by.setdefault(t.get("agent"), []).append(t)
     open_by = {}
     for i in bots.inbox(store):
         open_by[i.get("bot")] = open_by.get(i.get("bot"), 0) + 1
-    return {"bots": [{**b, "tasks": tasks_by.get(b["id"], []), "inbox": open_by.get(b["id"], 0)} for b in bots.bots(store.settings())],
+    hide = ("secrets", "mcp") if who != "admin" and maximum(store) else ()
+    return {"bots": [{**{k: v for k, v in b.items() if k not in hide}, "tasks": tasks_by.get(b["id"], []), "inbox": open_by.get(b["id"], 0)} for b in bots.bots(store.settings())],
             "templates": bots.TEMPLATES}
 
 
 @app.post("/api/bots")
 def bot_create(body: dict = Body(...), who: str = Depends(auth)):
+    panel_only(who, "создание ботов (это профили агентов)")
     if body.get("secrets") or body.get("mcp"):
         panel_only(who, "доступ ботов к секретам и MCP")
     tpl = next((t for t in bots.TEMPLATES if t["id"] == body.get("template")), {})
@@ -856,6 +862,8 @@ def bot_update(bid: str, body: dict = Body(...), who: str = Depends(auth)):
     b = _bot(bid)
     if any(k in body and body[k] != b.get(k) for k in ("secrets", "mcp")):
         panel_only(who, "доступ ботов к секретам и MCP")
+    if any(k in body and body[k] != b.get(k) for k in BOT_FIELDS):
+        panel_only(who, "изменение ботов (это профили агентов)")
     patch = {k: body[k] for k in BOT_FIELDS if k in body}
     _save_bot(bid, lambda a: {**a, **patch})
     if patch.get("name"):
@@ -931,8 +939,8 @@ async def inbox_answer(iid: str, body: dict = Body(...), who: str = Depends(auth
     bots.close(store, iid, "done", ans)
     if act.get("type") == "policy":
         if ans.casefold() == "разрешить" and act.get("key"):
-            runner.policy.grant(act["key"])
-            note = f" Повтори вызов {act.get('tool')} с теми же аргументами: он разрешён один раз."
+            runner.policy.grant(act["key"], act.get("args") or {})
+            note = f" Вызови {act.get('tool')} ещё раз: один раз выполнится ровно одобренный вызов."
         else:
             note = f" {act.get('tool')} не вызывай и не пытайся обойти запрет."
     if act.get("type") in ("pc_exec", "host_exec", "ssh_exec"):
@@ -1198,7 +1206,7 @@ def settings_put(body: dict = Body(...), who: str = Depends(auth)):
             panel_only(who, "модели, их ключи и профили агентов")
         body = {k: v for k, v in body.items() if k not in SENSITIVE_SETTINGS}
     store.save_settings(body)
-    return store.settings()
+    return settings_get(who)
 
 
 @app.get("/api/llm/models")

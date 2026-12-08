@@ -930,11 +930,17 @@ class Runner:
         if d.effect == policy.DENY:
             return "Отказано политикой безопасности: " + d.reason
         if d.effect == policy.ASK:
-            shown = json.dumps({k: (v if len(str(v)) < 400 else str(v)[:400] + "…") for k, v in args.items()}, ensure_ascii=False, indent=1)
+            if (self.store.chat(chat_id) or {}).get("parentId"):
+                # A sub-agent cannot pause for the user: its parent waits for its result (and a worktree is committed only then).
+                return (f"Отказано политикой безопасности: «{d.reason}» требует подтверждения пользователя, а субагент его ждать не может. "
+                        "Не делай этого; в итоге напиши главному агенту, что нужно сделать и с какими аргументами.")
+            shown = json.dumps(args, ensure_ascii=False, indent=1)  # in full: the approval runs exactly these arguments
             it = bots.add(self.store, bot_id, chat_id, "permission", f"Разрешить агенту: {d.reason}", f"`{name}`\n```json\n{self.redact(shown)}\n```",
-                          ["Разрешить", "Отклонить"], "", action={"type": "policy", "key": self.policy.key(ctx, name, args), "tool": name})
+                          ["Разрешить", "Отклонить"], "", action={"type": "policy", "key": self.policy.key(ctx, name), "tool": name, "args": args})
+            self.block(chat_id, f"Подтверждение в «Нужно вам»: {d.reason}")
             return (f"Максимальный уровень безопасности: «{d.reason}» требует подтверждения пользователя (id {it['id']} в «Нужно вам»). "
-                    "Когда он разрешит, придёт сообщение; тогда повтори этот же вызов с теми же аргументами. Не обходи подтверждение другими инструментами.")
+                    f"Заверши ход. Когда он разрешит, придёт сообщение; тогда вызови {name} ещё раз: выполнится ровно то, что он одобрил. "
+                    "Не обходи подтверждение другими инструментами.")
         return d.args or None
 
     def _interrupted(self, cid):
@@ -1194,6 +1200,8 @@ class Runner:
                             def show(p, mid=tm["id"]):
                                 if time.monotonic() - last_p[0] >= 1 or p.get("final"):
                                     last_p[0] = time.monotonic()
+                                    if maximum(self.store):
+                                        p = {k: self.redact(v) if isinstance(v, str) else v for k, v in p.items()}
                                     self.set_msg(chat_id, mid, progress=p)
                             ptok = PROGRESS.set(show)
                             try:

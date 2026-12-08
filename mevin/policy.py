@@ -53,8 +53,8 @@ ASK_TOOLS = {
 }
 
 
-def _key(chat: str, tool: str, args: dict) -> str:
-    return hashlib.sha256(json.dumps([chat, tool, args], sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()
+def _key(chat: str, agent: str | None, tool: str) -> str:
+    return hashlib.sha256(json.dumps([chat, agent or "", tool], ensure_ascii=False).encode()).hexdigest()
 
 
 def decide(tool: str, args: dict, ctx: Ctx) -> Decision:
@@ -91,7 +91,7 @@ def _refs(refs) -> dict:
 class Policy:
     def __init__(self, store, redact=lambda t: t):
         self.store, self.redact = store, redact
-        self.grants: dict[str, float] = {}
+        self.grants: dict[str, tuple[float, dict]] = {}
         self.lock = threading.Lock()
 
     @property
@@ -100,23 +100,25 @@ class Policy:
 
     def check(self, tool: str, args: dict, ctx: Ctx) -> Decision:
         d = decide(tool, args, ctx)
-        if d.effect == ASK and self.take(_key(ctx.chat, tool, args)):
-            d = Decision(ALLOW, d.rule, "подтверждено пользователем")
+        if d.effect == ASK and (ok := self.take(_key(ctx.chat, ctx.agent, tool))) is not None:
+            d = Decision(ALLOW, d.rule, "подтверждено пользователем", ok)  # runs exactly the call the user saw, whatever the model repeats
         self.audit(tool, args, ctx, d)
         return d
 
-    def grant(self, key: str):
+    def grant(self, key: str, args: dict):
+        """One approved call: this chat, this agent, this tool, with the arguments shown to the user."""
         with self.lock:
-            self.grants[key] = time.time() + GRANT_TTL
+            self.grants[key] = (time.time() + GRANT_TTL, dict(args or {}))
 
-    def take(self, key: str) -> bool:
+    def take(self, key: str) -> dict | None:
         with self.lock:
             now = time.time()
-            self.grants = {k: t for k, t in self.grants.items() if t > now}
-            return self.grants.pop(key, None) is not None
+            self.grants = {k: g for k, g in self.grants.items() if g[0] > now}
+            g = self.grants.pop(key, None)
+            return g[1] if g else None
 
-    def key(self, ctx: Ctx, tool: str, args: dict) -> str:
-        return _key(ctx.chat, tool, args)
+    def key(self, ctx: Ctx, tool: str) -> str:
+        return _key(ctx.chat, ctx.agent, tool)
 
     def audit(self, tool: str, args: dict, ctx: Ctx, d: Decision):
         what = {k: (v if isinstance(v, (int, float, bool)) else self.redact(str(v))[:200]) for k, v in (args or {}).items() if k not in ("content", "body", "patch")}
