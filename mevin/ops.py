@@ -296,7 +296,7 @@ class Engines:
                     self.active.pop(url)
                 self.changed.notify_all()
 
-    def event(self, body):
+    def event(self, body, source=None):
         self.require("events")
         kind = bounded(body.get("kind"), 80, "event kind")
         if not re.fullmatch(r"[a-zA-Z0-9_.-]+", kind):
@@ -305,9 +305,14 @@ class Engines:
         data = body.get("data", {})
         if not isinstance(data, dict) or len(data) > 30 or any(not isinstance(k, str) or len(k) > 80 or not isinstance(v, (str, bool, int, float, type(None))) or len(str(v)) > 500 for k, v in data.items()):
             raise ValueError("Event data must be a small flat object")
-        item = {"id": key, "kind": kind, "data": data, "at": now()}
+        if source is None and key.startswith("source:"):
+            raise ValueError("Reserved event ID namespace")
+        item = {"id": key, "kind": kind, "data": data, "at": now(), "source": source or "admin"}
         fresh = self.put("event", key, item, unique=True)
-        return (item if fresh else self.get("event", key)), fresh
+        old = item if fresh else self.get("event", key)
+        if not fresh and (old["kind"] != kind or old["data"] != data or old.get("source","admin") != item["source"]):
+            raise ValueError("Event ID already used with different content")
+        return old, fresh
 
     @staticmethod
     def schedule_hash(task):
@@ -320,14 +325,14 @@ class Engines:
             self.put("workflow",w["id"],w)
             return w
 
-    def publish(self, body, scheduler):
+    def publish(self, body, scheduler, source=None):
         self.require("events")
         from .ops_workflow import create_runs, advance
         with self.store.lock:
             db=self.db
             db.execute("BEGIN IMMEDIATE")
             try:
-                event,fresh=self.event(body)
+                event,fresh=self.event(body,source)
                 runs=create_runs(self,event) if fresh and self.on("workflows") else []
                 db.execute("COMMIT")
             except BaseException:

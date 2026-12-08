@@ -34,7 +34,7 @@ def test_event_idempotency_and_schedule_change(tmp_path):
     e.workflow({"title":"w","event":"mail","enabled":True,"steps":[{"type":"record","title":"Review"},{"type":"dispatch","task":"s"}]}, sched)
     event, fresh = e.event({"id":"a","kind":"mail","data":{"text":"untrusted"}})
     assert fresh and e.dispatch(event,sched)[0]["status"] == "running"
-    assert not e.event({"id":"a","kind":"mail"})[1]
+    assert not e.event({"id":"a","kind":"mail","data":{"text":"untrusted"}})[1]
     e.dispatch(event,sched)
     assert calls == ["s"] and len(e.list("task")) == 1
     t["prompt"] = "changed"
@@ -164,3 +164,29 @@ def test_dag_cycle_is_rejected(tmp_path):
         e.workflow({"title":"cycle","event":"x","steps":[
             {"id":"a","type":"record","title":"a","after":["b"]},
             {"id":"b","type":"record","title":"b","after":["a"]}]},None)
+
+
+def test_ingress_scoped_replay_and_revoke(tmp_path):
+    from mevin.ops_events import create,ingest,revoke,public,RateLimited
+    from mevin.ops import now
+    _,e=make(tmp_path,tasks=True,events=True,workflows=True)
+    source=create(e,{"title":"mail","kinds":["mail"],"perMinute":1})
+    key,auth=source["id"],"Bearer "+source["token"]
+    e.workflow({"title":"admin only","event":"mail","enabled":True,"steps":[{"type":"record","title":"admin"}]},None)
+    e.workflow({"title":"source","event":"mail","source":key,"enabled":True,"steps":[{"type":"record","title":"source"}]},None)
+    body={"id":"1","kind":"mail","timestamp":now(),"data":{"untrusted":"ignored"}}
+    r=ingest(e,key,auth,body,None)
+    assert r["new"] and len(e.list("task"))==1 and e.list("task")[0]["title"]=="source"
+    assert not ingest(e,key,auth,body,None)["new"]
+    with pytest.raises(ValueError):
+        ingest(e,key,auth,{**body,"data":{"changed":True}},None)
+    with pytest.raises(RateLimited):
+        ingest(e,key,auth,{**body,"id":"2"},None)
+    with pytest.raises(PermissionError):
+        ingest(e,key,auth,{**body,"kind":"other"},None)
+    with pytest.raises(PermissionError):
+        ingest(e,key,"Bearer wrong",body,None)
+    assert "token_hash" not in public(e.get("source",key))
+    revoke(e,key)
+    with pytest.raises(PermissionError):
+        ingest(e,key,auth,body,None)

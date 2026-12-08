@@ -121,8 +121,9 @@ def admin(who: str = Depends(auth)) -> str:
     return who
 
 
-from .ops_api import router_for
+from .ops_api import router_for, ingress_for
 app.include_router(router_for(lambda: (runner.engines, sched), admin))
+app.include_router(ingress_for(lambda: (runner.engines, sched)))
 
 
 @app.post("/mcp")

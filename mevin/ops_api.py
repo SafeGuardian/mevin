@@ -2,7 +2,7 @@
 import asyncio
 import json
 import time
-from fastapi import APIRouter, Body, Depends, HTTPException
+from fastapi import APIRouter, Body, Depends, HTTPException, Request
 from fastapi.responses import Response
 
 from . import llm
@@ -68,6 +68,25 @@ def router_for(get, admin):
         e, _ = get()
         run(e.require, "workflows")
         return {"ok": e.delete("workflow", key)}
+
+    @router.get("/sources")
+    def sources():
+        from .ops_events import public
+        e,_=get()
+        run(e.require,"events")
+        return [public(x) for x in e.list("source")]
+
+    @router.post("/sources")
+    def source_create(body: dict = Body(...)):
+        from .ops_events import create
+        e,_=get()
+        return run(create,e,body)
+
+    @router.delete("/sources/{key}")
+    def source_revoke(key: str):
+        from .ops_events import revoke
+        e,_=get()
+        return run(revoke,e,key)
 
     @router.post("/events")
     async def event(body: dict = Body(...)):
@@ -157,4 +176,32 @@ def router_for(get, admin):
         e.put("benchmark", result["id"], result)
         return result
 
+    return router
+
+
+def ingress_for(get):
+    router=APIRouter(prefix="/api/ops/ingress")
+
+    @router.post("/{source}")
+    async def receive(source: str,request: Request):
+        from .ops_events import ingest,authenticate,MAX_BODY,RateLimited
+        e,sched=get()
+        auth=request.headers.get("authorization","")
+        try:
+            authenticate(e,source,auth)
+        except PermissionError:
+            raise HTTPException(403,"Event ingress unavailable or invalid credentials") from None
+        data=bytearray()
+        async for chunk in request.stream():
+            if len(data)+len(chunk)>MAX_BODY:
+                raise HTTPException(413,"Event body too large")
+            data.extend(chunk)
+        try:
+            return ingest(e,source,auth,json.loads(data),sched)
+        except RateLimited:
+            raise HTTPException(429,"Event source rate limit exceeded") from None
+        except PermissionError:
+            raise HTTPException(403,"Event source not permitted") from None
+        except (ValueError,TypeError):
+            raise HTTPException(400,"Invalid or conflicting event") from None
     return router

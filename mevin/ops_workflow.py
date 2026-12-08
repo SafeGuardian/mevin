@@ -54,14 +54,19 @@ def compile_workflow(engine, body, scheduler, key=None):
     kind=bounded(body.get("event"),80,"event")
     if not re.fullmatch(r"[a-zA-Z0-9_.-]+",kind):
         raise ValueError("Invalid event kind")
-    return {"id":key or ident(),"title":bounded(body.get("title"),240,"title"),"event":kind,
+    source=body.get("source","admin")
+    if source!="admin":
+        src=engine.get("source",source) if isinstance(source,str) else None
+        if not src or not src["enabled"] or kind not in src["kinds"]:
+            raise ValueError("Choose an enabled source authorized for this event")
+    return {"id":key or ident(),"title":bounded(body.get("title"),240,"title"),"event":kind,"source":source,
             "condition":condition,"steps":clean,"enabled":body.get("enabled") is True}
 
 def create_runs(engine,event):
     engine.require("workflows")
     out=[]
     for w in sorted(engine.list("workflow"),key=lambda x:x["id"]):
-        if not w["enabled"] or w["event"]!=event["kind"]:
+        if not w["enabled"] or w["event"]!=event["kind"] or w.get("source","admin")!=event.get("source","admin"):
             continue
         c=w.get("condition")
         if c is not None:
@@ -91,7 +96,7 @@ def advance(engine,run,scheduler):
     if run["status"] in TERMINAL or not engine.on("workflows"):
         return run
     w=run.get("definition")
-    if not w or engine.get("workflow",run["workflow"])!=w:
+    if not w or engine.get("workflow",run["workflow"])!=w or (w.get("source","admin")!="admin" and not (engine.get("source",w["source"]) or {}).get("enabled")):
         run["status"]="unverified"
         save(engine,run)
         return run
