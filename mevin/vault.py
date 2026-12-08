@@ -41,11 +41,14 @@ class Vault:
     def __init__(self, root: Path):
         self.root = Path(root)
         self.path = self.root / "vault.enc"
+        self.err = "Хранилище секретов требует pip install 'mevin[vault]'"
         try:
             from cryptography.fernet import Fernet
             self.f = Fernet(_key(self.root))
         except ImportError:
             self.f = None  # secrets need mevin[vault]; everything else works without it
+        except RuntimeError as e:
+            self.f, self.err = None, str(e)  # missing key: Mevin starts, the vault reports why it is closed
         self.lock = threading.Lock()
 
     def _load(self) -> list:
@@ -60,7 +63,7 @@ class Vault:
 
     def _need(self):
         if self.f is None:
-            raise RuntimeError("Хранилище секретов требует pip install 'mevin[vault]'")
+            raise RuntimeError(self.err)
 
     def _save(self, items: list):
         self._need()

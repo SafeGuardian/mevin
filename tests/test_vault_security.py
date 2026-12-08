@@ -170,7 +170,7 @@ def test_vault_never_makes_a_new_key_for_an_existing_vault(tmp_path, monkeypatch
     v.put({"id": "a", "name": "a", "secret": "x"}, 1)
     (tmp_path / "vault.key").unlink()
     with pytest.raises(RuntimeError, match="Нет ключа"):
-        Vault(tmp_path)
+        Vault(tmp_path).list()
     assert not (tmp_path / "vault.key").exists()
     monkeypatch.setenv("MEVIN_VAULT_KEY", "other")
     with pytest.raises(RuntimeError, match="перезапустите"):
