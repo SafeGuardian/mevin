@@ -55,7 +55,7 @@ delegate_task disable_task fs_delete fs_edit fs_list fs_mkdir fs_read fs_rename 
 github_pr_comments github_pr_diff github_pr_reply github_pr_review grep kb_read kb_write list_tasks memory_update message_user needs_you pc_exec
 pc_list pc_sync plan_update playbook_list playbook_read playbook_save project_info repo_map run_checks schedule_task shell_exec shell_input
 shell_kill shell_list shell_output shell_start site_publish skill_install skill_load skill_market_search skill_save skill_search ssh_exec ssh_upload
-task_record task_records task_update memory_record memory_search artifact_capture artifact_records vault_list vm_clean vm_status wait web_fetch workspace_clean workspace_drop workspace_list workspace_merge workspace_usage
+task_record task_records task_update task_propose memory_record memory_search artifact_capture artifact_records vault_list vm_clean vm_status wait web_fetch workspace_clean workspace_drop workspace_list workspace_merge workspace_usage
 """.split())
 ASK_TOOLS = {
     "skill_install": "установить навык из магазина",
