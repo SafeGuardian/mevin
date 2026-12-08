@@ -813,7 +813,7 @@ class Runner:
                 async with gate:
                     resolved = llm.resolve(s)
                     async with self.engines.provider_slot(resolved):
-                        r = await llm.chat({**s, "_ops_no_proxy": self.engines.on("data_policy")}, messages, specs, on_delta, effort, s.get("temperature"))
+                        r = await llm.chat({**s, "_ops_guard": self.engines.data_guard, "_ops_no_proxy": self.engines.on("data_policy")}, messages, specs, on_delta, effort, s.get("temperature"))
                 self.store.add_usage(s.get("model", ""), r.get("usage"), r.get("perf"), inference.endpoint(s))
                 return r
             except (httpx.TransportError, llm.LlmError) as e:
@@ -953,7 +953,10 @@ class Runner:
     async def _loop(self, chat_id, task_title, depth=0, speaker=None) -> str:
         s = self.store.settings()
         group = members_of(s, self.store.chat(chat_id) or {}) if speaker else None
-        prof = agent_of(s, speaker if speaker else (self.store.chat(chat_id) or {}).get("agentId"))
+        selected = speaker if speaker else (self.store.chat(chat_id) or {}).get("agentId")
+        prof = agent_of(s, selected)
+        if self.engines.on("permissions") and selected not in (None, "", MAIN) and not prof:
+            raise PermissionError("Unknown agent profile; refusing to fall back to main")
         tag = {"agentId": speaker, "author": next((g[1] for g in group if g[0] == speaker), "")} if speaker else {}
         if prof and (prof.get("model") or "").strip():
             s = {**s, "model": prof["model"].strip()}
@@ -1241,7 +1244,7 @@ class Runner:
                     text += guard.note(call["name"], call["arguments"], status, text)
                     self.set_msg(chat_id, tm["id"], touch=True, toolStatus=status, content=text)
                     self.update(chat_id, lambda c: c.update(task=smart.task_state(c.get("task"), call["name"], call["arguments"], status, text)), touch=False)
-                    self.engines.metric(call["name"], status, time.monotonic() - started)
+                    self.engines.metric(call["name"] if call["name"] in by else "(unknown)", status, time.monotonic() - started)
                     oks.append(status == "DONE")
                 oks: list = []
                 # Sub-agent calls from one reply run in parallel; everything else stays sequential.

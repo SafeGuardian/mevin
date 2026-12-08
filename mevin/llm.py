@@ -185,6 +185,9 @@ class LlmError(Exception):
 async def chat(settings: dict, messages: list, tools: list, on_delta=None, reasoning_effort: str | None = None, temperature=None) -> dict:
     """Streams an OpenAI-compatible chat completion; returns {content, reasoning, tool_calls, finish}."""
     settings = resolve(settings)
+    guard = settings.get("_ops_guard")
+    if callable(guard):
+        settings["_ops_no_proxy"] = bool(guard(settings))
     if settings.get("providerType") == "gigacode":
         return await gigacode_chat(settings, messages, tools, on_delta)
     if not (settings.get("baseUrl") or "").strip() or not settings.get("model"):

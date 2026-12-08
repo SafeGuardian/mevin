@@ -96,6 +96,21 @@ class Scheduler:
                 self.runner.task_done(tid, status)
         return self.runner.send(t["chat_id"], t["prompt"], task_title=t["title"], on_done=done)
 
+    def dispatch_workflow(self, task: dict):
+        """Start the reviewed schedule's prompt in a fresh chat; never reuse an old schedule chat."""
+        if len(self.runner.running()) >= 8:
+            return None
+        aid = task.get("agent")
+        if aid and not any(a.get("id") == aid for a in self.store.settings().get("agents") or []):
+            return None
+        c = self.store.create_chat(task["title"])
+        if aid:
+            self.runner.update(c["id"], lambda x: x.update(agentId=aid))
+        # The stored prompt is administrator-reviewed. Do not mix in event data or expand macros.
+        if not self.runner.send(c["id"], task["prompt"], task_title=task["title"], system=True):
+            return None
+        return c["id"]
+
     async def loop(self):
         while True:
             try:

@@ -1018,7 +1018,9 @@ def tasks(_: str = Depends(auth)):
 
 
 @app.post("/api/tasks")
-def task_create(body: dict = Body(...), _: str = Depends(auth)):
+def task_create(body: dict = Body(...), who: str = Depends(auth)):
+    if who != "admin" and runner.engines.on("workflows"):
+        raise HTTPException(403, "Workflow schedules are managed by the administrator")
     try:
         t = sched.save(body)
     except ValueError as e:
@@ -1029,7 +1031,9 @@ def task_create(body: dict = Body(...), _: str = Depends(auth)):
 
 
 @app.put("/api/tasks/{tid}")
-def task_update(tid: str, body: dict = Body(...), _: str = Depends(auth)):
+def task_update(tid: str, body: dict = Body(...), who: str = Depends(auth)):
+    if who != "admin" and runner.engines.on("workflows"):
+        raise HTTPException(403, "Workflow schedules are managed by the administrator")
     if not sched.get(tid):
         raise HTTPException(404, "Нет задачи")
     try:
@@ -1039,7 +1043,9 @@ def task_update(tid: str, body: dict = Body(...), _: str = Depends(auth)):
 
 
 @app.delete("/api/tasks/{tid}")
-def task_delete(tid: str, _: str = Depends(auth)):
+def task_delete(tid: str, who: str = Depends(auth)):
+    if who != "admin" and runner.engines.on("workflows"):
+        raise HTTPException(403, "Workflow schedules are managed by the administrator")
     sched.delete(tid)
     return {"ok": True}
 

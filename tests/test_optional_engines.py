@@ -30,7 +30,7 @@ def test_event_idempotency_and_schedule_change(tmp_path):
     _, e = make(tmp_path, tasks=True, events=True, workflows=True)
     t = {"id":"s", "prompt":"fixed", "agent":"bot", "title":"S", "chat_id":"c", "enabled":True}
     calls = []
-    sched = SimpleNamespace(get=lambda k: t, run_now=lambda k: calls.append(k) or True)
+    sched = SimpleNamespace(get=lambda k: t, dispatch_workflow=lambda task: calls.append(task["id"]) or "fresh-chat")
     e.workflow({"title":"w","event":"mail","enabled":True,"steps":[{"type":"record","title":"Review"},{"type":"dispatch","task":"s"}]}, sched)
     event, fresh = e.event({"id":"a","kind":"mail","data":{"text":"untrusted"}})
     assert fresh and e.dispatch(event,sched)[0]["status"] == "dispatched"
@@ -111,3 +111,23 @@ def test_admin_only_new_routes(client):
     assert client.put("/api/ops/config",json={"modules":{"tasks":True}}).status_code==200
     assert client.put("/api/ops/tasks/new",json={"title":"Test"}).status_code==200
     assert len(client.get("/api/ops/records/task").json())==1
+
+
+def test_workflow_fresh_session(tmp_path):
+    from mevin.scheduler import Scheduler
+    st, e = make(tmp_path, events=True, workflows=True)
+    old = st.create_chat("old")
+    calls = []
+    runner = SimpleNamespace(running=lambda: [], send=lambda cid, text, **kw: calls.append((cid,text,kw)) or True)
+    sched = Scheduler(st, runner)
+    task = {"title":"review", "prompt":"fixed task", "chat_id":old["id"]}
+    cid = sched.dispatch_workflow(task)
+    assert cid != old["id"]
+    assert calls == [(cid,"fixed task",{"task_title":"review","system":True})]
+
+def test_model_guard_before_transport(tmp_path):
+    from mevin import llm
+    _, e = make(tmp_path)
+    e.store.set_protected("optionalEngines", validate_config({"modules":{"data_policy":True},"endpoints":["https://approved.example/v1"]}))
+    with pytest.raises(PermissionError):
+        asyncio.run(llm.chat({"model":"x","baseUrl":"https://denied.example/v1","_ops_guard":e.data_guard},[],[]))

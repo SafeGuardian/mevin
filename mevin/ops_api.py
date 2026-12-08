@@ -140,7 +140,7 @@ def router_for(get, admin):
             try:
                 async def call():
                     async with e.provider_slot(resolved):
-                        return await llm.chat({**s, "_ops_no_proxy": e.on("data_policy")}, [{"role":"user","content":prompt}], [], reasoning_effort="none", temperature=0)
+                        return await llm.chat({**s, "_ops_guard": e.data_guard, "_ops_no_proxy": e.on("data_policy")}, [{"role":"user","content":prompt}], [], reasoning_effort="none", temperature=0)
                 r = await asyncio.wait_for(call(), 45)
                 ok = not r.get("tool_calls") and (r.get("content") or "").strip() == expected
                 status = "passed" if ok else "failed"

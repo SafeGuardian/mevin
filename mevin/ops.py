@@ -247,11 +247,12 @@ class Engines:
 
     def data_guard(self, resolved):
         if not self.on("data_policy"):
-            return
+            return False
         if resolved.get("providerType") == "gigacode" or resolved.get("proxy"):
             raise PermissionError("Data policy: CLI and custom proxies are not permitted")
         if endpoint(resolved.get("baseUrl") or "") not in settings(self.store).get("endpoints", []):
             raise PermissionError("Data policy: model endpoint not permitted")
+        return True
 
     @asynccontextmanager
     async def provider_slot(self, resolved):
@@ -350,6 +351,8 @@ class Engines:
         self.require("workflows")
         results = []
         for w in self.list("workflow"):
+            if len(results) >= 10:
+                break  # bounded fan-out per published event
             if not self.on("workflows"):
                 break
             if not w["enabled"] or w["event"] != event["kind"]:
@@ -365,8 +368,8 @@ class Engines:
             try:
                 for i, step in enumerate(w["steps"]):
                     self.require("workflows")
-                    if not (self.get("workflow", w["id"]) or {}).get("enabled"):
-                        raise PermissionError("Workflow disabled")
+                    if self.get("workflow", w["id"]) != w:
+                        raise PermissionError("Workflow changed or disabled")
                     if step["type"] == "record":
                         t = self.task({"title": step["title"], "priority": step["priority"], "source": event["id"]},
                                       hashlib.sha256(dump([key, i]).encode()).hexdigest())
@@ -375,10 +378,11 @@ class Engines:
                         t = scheduler.get(step["task"])
                         if not t or not t["enabled"] or self.schedule_hash(t) != step["hash"]:
                             raise ValueError("Schedule changed; re-approve workflow configuration")
-                        # No event payload is sent to the model. The preconfigured schedule is dispatched as-is.
-                        if not scheduler.run_now(t["id"]):
-                            raise ValueError("Schedule busy or unavailable")
-                        run["steps"].append({"type": "dispatch", "id": t["id"]})
+                        # Fresh session: do not inherit mutable history of the schedule's previous run.
+                        chat = scheduler.dispatch_workflow(t)
+                        if not chat:
+                            raise ValueError("Dispatch unavailable")
+                        run["steps"].append({"type": "dispatch", "id": t["id"], "chat": chat})
                     self.put("workflow_run", key, run)
                 run["status"] = "dispatched" if w["steps"][-1]["type"] == "dispatch" else "done"
             except (ValueError, PermissionError):
