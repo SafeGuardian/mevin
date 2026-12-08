@@ -24,6 +24,14 @@
   given to such commands.
 - **Security level.** **Settings → Security level → Enhanced**: no commands outside the VM at all, every SSH command
   needs your approval, a secret given to a bot is not available to the main agent or other bots, and the vault list
-  is visible only in the web panel. Only the panel can change the level.
+  is visible only in the web panel; `blueprint_apply` and `run_checks` do not run on the host. Only the panel can
+  change the level (`MEVIN_SECURITY` can raise it, never lower it).
+- **Maximum level.** Everything from Enhanced, plus the Policy Engine (`mevin/policy.py`): every agent tool call gets
+  ALLOW / ASK / DENY before it runs, and each decision goes to `policy_audit.jsonl` (**Settings → Policy log**).
+  ASK (installing or saving a skill, `ssh_upload`, secrets in a command's environment) creates an inbox item; an
+  approval allows that exact call once, for 30 minutes. A sub-agent of a bot runs with the same bot's rights only.
+  Every tool result is redacted of vault values. Passwords are typed only on HTTPS pages, when the field's frame and
+  its form's target are allowed sites too. Phone and PC tokens cannot read or change model keys, providers, agent
+  profiles, MCP servers or bot secret access, and cannot answer approvals: only the web panel can.
 - **Approvals.** Dangerous PC and SSH commands need your approval; the model cannot approve them itself.
 - **Back up** the data folder, and keep `vault.key` and `mevin.env` private (`chmod 600`).
