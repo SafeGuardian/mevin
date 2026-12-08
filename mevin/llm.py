@@ -43,7 +43,7 @@ def headers_for(s: dict) -> dict:
 
 
 def client(s: dict, timeout) -> httpx.AsyncClient:
-    return httpx.AsyncClient(timeout=timeout, proxy=(s.get("proxy") or "").strip() or None)
+    return httpx.AsyncClient(timeout=timeout, proxy=(s.get("proxy") or "").strip() or None, trust_env=not s.get("_ops_no_proxy", False))
 
 
 CHAT_MODES = {"chat", "responses", "completion"}

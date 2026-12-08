@@ -73,6 +73,7 @@ async def lifespan(app):
     w.cancel()
     tg.cancel()
     runner.shells.close()
+    runner.engines.close()
 
 
 app = FastAPI(title="Mirage Agent Server", lifespan=lifespan)
@@ -116,6 +117,10 @@ def admin(who: str = Depends(auth)) -> str:
     if who != "admin":
         raise HTTPException(403, "Только из веб-панели")
     return who
+
+
+from .ops_api import router_for
+app.include_router(router_for(lambda: (runner.engines, sched), admin))
 
 
 @app.post("/mcp")
@@ -288,7 +293,7 @@ def sync(body: dict = Body(...), who: str = Depends(auth)):
             out["skills"].append({"dir": row["key"], "deleted": True, "updatedAt": row["updated_at"]} if row["deleted"] or not sk else
                                  {"dir": row["key"], "files": store.skill_files(row["key"]), "enabled": sk["enabled"], "updatedAt": row["updated_at"]})
         elif row["kind"] == "settings":
-            out["settings"] = {"value": {k: v for k, v in store.settings().items() if not (locked and k in SENSITIVE_SETTINGS)}, "updatedAt": row["updated_at"]}
+            out["settings"] = {"value": {k: v for k, v in store.settings().items() if k != "optionalEngines" and not (locked and k in SENSITIVE_SETTINGS)}, "updatedAt": row["updated_at"]}
         elif row["kind"] == "mcp" and not locked:
             out["mcp"] = {"value": store.mcp(), "updatedAt": row["updated_at"]}
         if budget:
@@ -1227,7 +1232,7 @@ def usage_get(_: str = Depends(auth)):
 @app.get("/api/settings")
 def settings_get(who: str = Depends(auth)):
     s = store.settings()
-    hide = ("skillGitRepos", *(SENSITIVE_SETTINGS if maximum(store) else ()))
+    hide = ("skillGitRepos", "optionalEngines", *(SENSITIVE_SETTINGS if maximum(store) else ()))
     return s if who == "admin" else {k: v for k, v in s.items() if k not in hide}  # vault entry names (and at maximum, model keys) stay in the panel
 
 

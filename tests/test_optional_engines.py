@@ -1,0 +1,79 @@
+import asyncio
+import os
+from types import SimpleNamespace
+import pytest
+from mevin.ops import Engines, validate_config
+from mevin.store import Store
+
+def make(tmp_path, **mods):
+    st = Store(tmp_path)
+    st.set_protected("optionalEngines", validate_config({"modules": mods}))
+    return st, Engines(st)
+
+def test_disabled_and_protected(tmp_path):
+    st, e = make(tmp_path)
+    assert not (tmp_path / "operations.db").exists()
+    with pytest.raises(PermissionError):
+        e.task({"title": "test"})
+    st.save_settings({"optionalEngines": {"modules": {"tasks": True}}})
+    assert not e.on("tasks")
+
+def test_tasks_scoped(tmp_path):
+    _, e = make(tmp_path, tasks=True)
+    t = e.task({"title":"Mail", "priority":"P1", "due":"2026-12-10"}, owner="a")
+    assert e.task({"state":"done"}, t["id"], "a")["state"] == "done"
+    with pytest.raises(PermissionError):
+        e.task({"title":"bad"}, t["id"], "b")
+
+def test_event_idempotency_and_schedule_change(tmp_path):
+    _, e = make(tmp_path, tasks=True, events=True, workflows=True)
+    t = {"id":"s", "prompt":"fixed", "agent":"bot", "title":"S", "chat_id":"c", "enabled":True}
+    calls = []
+    sched = SimpleNamespace(get=lambda k: t, run_now=lambda k: calls.append(k) or True)
+    e.workflow({"title":"w","event":"mail","enabled":True,"steps":[{"type":"record","title":"Review"},{"type":"dispatch","task":"s"}]}, sched)
+    event, fresh = e.event({"id":"a","kind":"mail","data":{"text":"untrusted"}})
+    assert fresh and e.dispatch(event,sched)[0]["status"] == "dispatched"
+    assert not e.event({"id":"a","kind":"mail"})[1]
+    e.dispatch(event,sched)
+    assert calls == ["s"] and len(e.list("task")) == 1
+    t["prompt"] = "changed"
+    event, _ = e.event({"id":"b","kind":"mail"})
+    assert e.dispatch(event,sched)[0]["status"] == "failed"
+    assert calls == ["s"]
+
+def test_permission_and_endpoint(tmp_path):
+    st, e = make(tmp_path)
+    st.set_protected("optionalEngines", validate_config({"modules":{"permissions":True,"data_policy":True},
+        "permissions":{"bot":["fs_read","delegate_task"]},"endpoints":["https://local.example/v1"]}))
+    assert e.permission("bot","fs_read")
+    assert not e.permission("bot","delegate_task") and not e.permission("other","fs_read")
+    e.data_guard({"baseUrl":"https://local.example/v1"})
+    with pytest.raises(PermissionError):
+        e.data_guard({"baseUrl":"https://other.example/v1"})
+
+@pytest.mark.skipif(not hasattr(os,"O_NOFOLLOW"),reason="POSIX")
+def test_artifact_no_symlinks(tmp_path):
+    st, e = make(tmp_path, artifacts=True)
+    (st.workspace / "report.txt").write_text("ok")
+    (tmp_path / "private.txt").write_text("secret")
+    (st.workspace / "link.txt").symlink_to(tmp_path / "private.txt")
+    with pytest.raises(OSError):
+        e.capture("link.txt")
+    with pytest.raises(ValueError):
+        e.capture("../private.txt")
+    a = e.capture("report.txt")
+    assert e.artifact(a["id"])[1] == b"ok"
+    (st.root / "operations-artifacts" / a["id"]).write_text("changed")
+    with pytest.raises(ValueError):
+        e.artifact(a["id"])
+
+def test_provider_quota(tmp_path):
+    st, e = make(tmp_path)
+    st.set_protected("optionalEngines", validate_config({"modules":{"providers":True},
+        "providerLimits":{"http://localhost:8000/v1":{"concurrency":1,"dailyCalls":1}}}))
+    async def call():
+        async with e.provider_slot({"baseUrl":"http://localhost:8000/v1"}):
+            pass
+    asyncio.run(call())
+    with pytest.raises(PermissionError):
+        asyncio.run(call())

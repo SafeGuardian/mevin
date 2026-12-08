@@ -1,0 +1,142 @@
+"""Administrator-only management API for optional engines."""
+import asyncio
+import json
+import time
+from fastapi import APIRouter, Body, Depends, HTTPException
+from fastapi.responses import Response
+
+from . import llm
+from .ops import MODULES, settings, validate_config, dump, ident, now
+
+def router_for(get, admin):
+    router = APIRouter(prefix="/api/ops", dependencies=[Depends(admin)])
+
+    def run(fn, *args, **kw):
+        try:
+            return fn(*args, **kw)
+        except PermissionError as e:
+            raise HTTPException(403, str(e)) from e
+        except KeyError as e:
+            raise HTTPException(404, "Record not found") from e
+        except (ValueError, TypeError, OSError) as e:
+            raise HTTPException(400, str(e) if not isinstance(e, OSError) else "Filesystem operation failed") from e
+
+    @router.get("/config")
+    def config():
+        e, _ = get()
+        return {"available": MODULES, "config": settings(e.store)}
+
+    @router.put("/config")
+    def configure(body: dict = Body(...)):
+        e, _ = get()
+        conf = run(validate_config, body)
+        e.store.set_protected("optionalEngines", conf)
+        return conf
+
+    @router.get("/records/{kind}")
+    def records(kind: str):
+        e, _ = get()
+        mod = {"task":"tasks", "event":"events", "workflow":"workflows", "workflow_run":"workflows",
+               "artifact":"artifacts", "benchmark":"benchmark"}.get(kind)
+        if not mod:
+            raise HTTPException(404, "Unknown record type")
+        run(e.require, mod)
+        return e.list(kind)
+
+    @router.put("/tasks/{key}")
+    def task(key: str, body: dict = Body(...)):
+        e, _ = get()
+        if len(key) > 128:
+            raise HTTPException(400, "Invalid ID")
+        return run(e.task, body, key if key != "new" else None)
+
+    @router.delete("/tasks/{key}")
+    def task_delete(key: str):
+        e, _ = get()
+        run(e.require, "tasks")
+        return {"ok": e.delete("task", key)}
+
+    @router.put("/workflows/{key}")
+    def workflow(key: str, body: dict = Body(...)):
+        e, sched = get()
+        if len(key) > 128:
+            raise HTTPException(400, "Invalid ID")
+        return run(e.workflow, body, sched, key if key != "new" else None)
+
+    @router.delete("/workflows/{key}")
+    def workflow_delete(key: str):
+        e, _ = get()
+        run(e.require, "workflows")
+        return {"ok": e.delete("workflow", key)}
+
+    @router.post("/events")
+    async def event(body: dict = Body(...)):
+        e, sched = get()
+        item, fresh = run(e.event, body)
+        # Dispatch only fresh events; interrupted runs need explicit human reconciliation.
+        runs = run(e.dispatch, item, sched) if fresh and e.on("workflows") else []
+        return {"event": item, "new": fresh, "runs": runs}
+
+    @router.post("/artifacts")
+    def capture(body: dict = Body(...)):
+        e, _ = get()
+        return run(e.capture, body.get("path"))
+
+    @router.get("/artifacts/{key}")
+    def download(key: str):
+        e, _ = get()
+        item, data = run(e.artifact, key)
+        return Response(data, media_type="application/octet-stream", headers={
+            "Content-Disposition": f'attachment; filename="{item["id"]}.bin"',
+            "X-Content-Type-Options": "nosniff", "Cache-Control": "no-store"})
+
+    @router.get("/inspector")
+    def inspector():
+        e, _ = get()
+        run(e.require, "inspector")
+        with e.store.lock:
+            return dict(e.inspect)
+
+    @router.get("/metrics")
+    def metrics():
+        e, _ = get()
+        return run(e.metrics)
+
+    @router.get("/snapshot")
+    def snapshot():
+        e, _ = get()
+        return Response(dump(run(e.snapshot)), media_type="application/json",
+                        headers={"Content-Disposition": 'attachment; filename="mevin-operations.json"', "Cache-Control": "no-store"})
+
+    @router.post("/benchmark")
+    async def benchmark(body: dict = Body(...)):
+        e, _ = get()
+        run(e.require, "benchmark")
+        # Only fixed, synthetic prompts; no chat history, tools or secrets.
+        model = body.get("model")
+        if not isinstance(model, str) or not model.strip() or len(model) > 200:
+            raise HTTPException(400, "Choose a model")
+        s = {**e.store.settings(), "model": model}
+        resolved = llm.resolve(s)
+        if resolved.get("providerType") == "gigacode":
+            raise HTTPException(400, "Benchmark uses HTTP model endpoints only")
+        cases = [("Return only the integer 17 + 25.", "42"), ("Return only the word BLUE in lowercase.", "blue"),
+                 ("Return only the integer: how many items are in [2, 4, 6]?", "3")]
+        result = {"id": ident(), "model": model, "at": now(), "cases": []}
+        for prompt, expected in cases:
+            run(e.require, "benchmark")
+            start = time.monotonic()
+            try:
+                async def call():
+                    async with e.provider_slot(resolved):
+                        return await llm.chat({**s, "_ops_no_proxy": e.on("data_policy")}, [{"role":"user","content":prompt}], [], reasoning_effort="none", temperature=0)
+                r = await asyncio.wait_for(call(), 45)
+                ok = not r.get("tool_calls") and (r.get("content") or "").strip() == expected
+                status = "passed" if ok else "failed"
+            except (Exception, asyncio.TimeoutError):
+                status = "unverified"
+            result["cases"].append({"status": status, "milliseconds": int((time.monotonic()-start)*1000)})
+        e.put("benchmark", result["id"], result)
+        return result
+
+    return router

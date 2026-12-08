@@ -357,6 +357,8 @@ def add_chat_usage(c: dict, u: dict):
 class Runner:
     def __init__(self, store: Store):
         self.store = store
+        from .ops import Engines
+        self.engines = Engines(store)
         self.browser = Browser(store.root)
         self.vault = Vault(store.root)
         self.sched = None
@@ -809,7 +811,9 @@ class Runner:
                 if gate.locked() and notice_cb:
                     notice_cb("В очереди к модели: она занята другими чатами…")
                 async with gate:
-                    r = await llm.chat(s, messages, specs, on_delta, effort, s.get("temperature"))
+                    resolved = llm.resolve(s)
+                    async with self.engines.provider_slot(resolved):
+                        r = await llm.chat({**s, "_ops_no_proxy": self.engines.on("data_policy")}, messages, specs, on_delta, effort, s.get("temperature"))
                 self.store.add_usage(s.get("model", ""), r.get("usage"), r.get("perf"), inference.endpoint(s))
                 return r
             except (httpx.TransportError, llm.LlmError) as e:
@@ -1003,6 +1007,11 @@ class Runner:
                 tools += session_tools(self, chat_id, depth, shell=s.get("shellTool", True) and not jroot, vault=vault, confirm=ask_exec)
             if self.sched and s.get("scheduleTool", True) and depth == 0:
                 tools += task_tools(self.sched, s.get("agents") or [], prof)
+            profile_id = prof["id"] if prof else None
+            if not jroot:
+                tools += self.engines.task_tools(profile_id, chat_id)
+            self.engines.catalog(chat_id, profile_id, tools)
+            tools = [t for t in tools if self.engines.permission(profile_id, t.name)]
             by = {t.name: t for t in tools}
             specs = [t.spec() for t in tools]
             last, guard, critic_rounds, nudges, ctx_retry, empty_retries = "", smart.LoopGuard(), 0, 0, False, 0
@@ -1180,13 +1189,16 @@ class Runner:
                             continue
                     return last
                 async def run_call(call):
+                    started = time.monotonic()
                     tm = msg("tool", by[call["name"]].description[:60] if call["name"] in by else call["name"], toolCallId=call["id"], toolName=call["name"], toolArgs=call["arguments"], toolStatus="RUNNING")
                     self.update(chat_id, lambda c: c["messages"].append(tm))
                     status, text = "DONE", ""
                     try:
                         tool = by.get(call["name"])
                         args, bad = smart.validate(tool, call["arguments"]) if tool else ({}, "")
-                        if tool is None:
+                        if not self.engines.permission(profile_id, call["name"]):
+                            status, text = "DENIED", "Инструмент запрещён политикой профиля"
+                        elif tool is None:
                             status, text = "ERROR", f"Неизвестный инструмент {call['name']}. Доступны: {', '.join(sorted(by))[:1500]}"
                         elif bad:
                             status, text = "ERROR", bad
@@ -1225,6 +1237,7 @@ class Runner:
                     text += guard.note(call["name"], call["arguments"], status, text)
                     self.set_msg(chat_id, tm["id"], touch=True, toolStatus=status, content=text)
                     self.update(chat_id, lambda c: c.update(task=smart.task_state(c.get("task"), call["name"], call["arguments"], status, text)), touch=False)
+                    self.engines.metric(call["name"], status, time.monotonic() - started)
                     oks.append(status == "DONE")
                 oks: list = []
                 # Sub-agent calls from one reply run in parallel; everything else stays sequential.
