@@ -769,11 +769,21 @@ async function kbPage() {
     $("#kbS").onclick = async () => { await api(`/api/knowledge/${encodeURIComponent(k.name)}`, {method: "PUT", body: {...k, content: $("#kbT").value}}); closeDialog(); toast("Сохранено"); kbPage(); };
   });
 }
+const skPerm = k => (k.tools?.length || k.permissions?.length || k.scripts) ? `<div class="dim small">${[k.tools?.length ? "инструменты: " + k.tools.join(", ") : "", k.permissions?.length ? "разрешения: " + k.permissions.join(", ") : "", k.scripts ? "есть скрипты" : ""].filter(Boolean).map(esc).join(" · ")}</div>` : "";
+async function skillVersions(d) {
+  const vs = await api(`/api/skills/${encodeURIComponent(d)}/versions`).catch(e => (toast(e.message), []));
+  dialog(`<h3>Версии навыка ${esc(d)}</h3><div class="muted small">Прежние версии сохраняются при каждом обновлении, хранятся последние 10. Возврат тоже сохраняет текущую версию.</div>
+    <div style="max-height:50vh;overflow:auto;margin:10px 0">${vs.map(v => `<div class="card row small"><div class="grow">${new Date(v.t).toLocaleString("ru-RU")}${v.version ? ` · v${esc(v.version)}` : ""} · файлов ${v.files}<div class="dim ell">${esc(v.description)}</div></div><button class="btn sm ghost" data-skrv="${esc(v.id)}">${icon("restore")}Вернуть</button></div>`).join("") || '<div class="dim small">Прежних версий нет</div>'}</div>
+    <div class="row" style="justify-content:flex-end"><button class="btn" onclick="closeDialog()">Закрыть</button></div>`);
+  $$("[data-skrv]").forEach(b => b.onclick = async () => { b.disabled = true;
+    try { await api(`/api/skills/${encodeURIComponent(d)}/versions/${b.dataset.skrv}/restore`, {method: "POST"}); toast("Версия возвращена"); closeDialog(); skillsPage("installed"); }
+    catch (e) { toast(e.message); b.disabled = false; } });
+}
 function pkgDialog(title, skills, install) {
   dialog(`<h3>${esc(title)}</h3><div class="muted small">Найдено навыков: ${skills.length}. Скрипты из пакета не запускаются при установке.</div>
     <div style="max-height:50vh;overflow:auto;margin:10px 0">${skills.map((k, i) => `<label class="card row small" style="align-items:flex-start"><input type="checkbox" data-pk="${i}" checked>
       <div class="grow" style="min-width:0"><b>${esc(k.name)}</b>${k.version ? ` <span class="dim">v${esc(k.version)}</span>` : ""} <span class="dim">${esc(k.path || "/")} · файлов ${+k.fileCount || 0}</span>
-      <div class="muted">${esc((k.description || "").slice(0, 240))}</div>${k.skipped?.length ? `<div class="dim">Пропущено: ${esc(k.skipped.slice(0, 5).join("; "))}${k.skipped.length > 5 ? "…" : ""}</div>` : ""}</div></label>`).join("")}</div>
+      <div class="muted">${esc((k.description || "").slice(0, 240))}</div>${skPerm(k)}${k.skipped?.length ? `<div class="dim">Пропущено: ${esc(k.skipped.slice(0, 5).join("; "))}${k.skipped.length > 5 ? "…" : ""}</div>` : ""}</div></label>`).join("")}</div>
     <label class="row small"><input type="checkbox" id="pkEn" checked> Сразу включить</label>
     <div class="row" style="justify-content:flex-end;gap:8px;margin-top:12px"><button class="btn ghost" onclick="closeDialog()">Отмена</button><button class="btn primary" id="pkGo">Установить</button></div>`);
   $("#pkGo").onclick = async () => { const only = skills.filter((_, i) => $(`[data-pk="${i}"]`).checked).map(k => k.dir); if (!only.length) return toast("Ничего не выбрано");
@@ -789,7 +799,7 @@ async function skillsPage(tab = S.skTab || "installed") {
     const sk = await api("/api/skills");
     page("Навыки", `Установлено: ${sk.length}. В промпт они не попадают: агент находит нужные через skill_search и загружает через skill_load.`,
       tabs + `<div class="row" style="gap:8px;margin:0 0 10px"><div class="search grow" style="margin:0">${icon("search", "dim")}<input id="skQ" placeholder="Фильтр"></div>
-      <button class="btn ghost sm" id="skZip">${icon("folder_zip")}Импорт ZIP</button><button class="btn ghost sm" id="skGit">${icon("cloud_download")}Из git</button><input type="file" id="skZipF" accept=".zip,application/zip" class="hidden"></div>
+      <button class="btn ghost sm" id="skZip">${icon("folder_zip")}Импорт ZIP</button><button class="btn ghost sm" id="skGit">${icon("cloud_download")}Из git</button><a class="btn ghost sm" href="/api/skills/export" download>${icon("download")}Экспорт ZIP</a><input type="file" id="skZipF" accept=".zip,application/zip" class="hidden"></div>
       <div id="skRepos"></div><div id="skL"></div>`);
     const st = await api("/api/settings").catch(() => ({}));
     $("#skRepos").innerHTML = (st.skillGitRepos || []).map((r, i) => `<div class="card row small">${icon("lock", "dim")}<div class="grow ell">${esc(r.url)}${r.ref ? " · " + esc(r.ref) : ""}${r.secret ? ` · сейф: ${esc(r.secret)}` : ""}</div>
@@ -818,9 +828,11 @@ async function skillsPage(tab = S.skTab || "installed") {
           pkgDialog(b.url + (p.commit ? " @ " + p.commit.slice(0, 12) : ""), p.skills, (only, enabled) => api("/api/skills/import/git", {method: "POST", body: {...b, only, enabled, save, commit: p.commit}})); }
         catch (e) { toast(e.message); $("#gGo").disabled = false; $("#gGo").textContent = "Найти навыки"; } };
     };
-    const draw = q => { $("#skL").innerHTML = sk.filter(k => !q || (k.name + " " + (k.description || "")).toLowerCase().includes(q)).slice(0, 300).map(k => `<div class="card row">${icon("bolt")}<div class="grow" style="min-width:0"><div style="font-weight:600">${esc(k.name)}${k.version ? ` <span class="dim small">v${esc(k.version)}</span>` : ""}</div><div class="muted small ell">${esc(k.description || "")}</div></div>
+    const draw = q => { $("#skL").innerHTML = sk.filter(k => !q || (k.name + " " + (k.description || "")).toLowerCase().includes(q)).slice(0, 300).map(k => `<div class="card row">${icon("bolt")}<div class="grow" style="min-width:0"><div style="font-weight:600">${esc(k.name)}${k.version ? ` <span class="dim small">v${esc(k.version)}</span>` : ""}</div><div class="muted small ell">${esc(k.description || "")}</div>${skPerm(k)}</div>
+      <button class="ib" data-skver="${esc(k.dir)}" title="Версии">${icon("history")}</button><a class="ib" href="/api/skills/export?dirs=${encodeURIComponent(k.dir)}" download title="Экспорт ZIP">${icon("download")}</a>
       <label class="row small"><input type="checkbox" data-sken="${esc(k.dir)}" ${k.enabled ? "checked" : ""}>Вкл</label><button class="ib" data-skdel="${esc(k.dir)}" title="Удалить">${icon("delete")}</button></div>`).join("") || '<div class="dim small">Нет навыков</div>';
       $$("[data-sken]").forEach(c => c.onchange = () => api(`/api/skills/${encodeURIComponent(c.dataset.sken)}/enabled`, {method: "PUT", body: {enabled: c.checked}}).then(() => toast(c.checked ? "Включён" : "Выключен")));
+      $$("[data-skver]").forEach(b => b.onclick = () => skillVersions(b.dataset.skver));
       $$("[data-skdel]").forEach(b => b.onclick = async () => { if (confirm("Удалить навык?")) { await api(`/api/skills/${encodeURIComponent(b.dataset.skdel)}`, {method: "DELETE"}); skillsPage(); } }); };
     draw(""); $("#skQ").oninput = e => draw(e.target.value.trim().toLowerCase()); bindTabs(); return;
   }
