@@ -123,3 +123,28 @@ def test_missing_key_keeps_server_up(tmp_path, monkeypatch):
     v = Vault(tmp_path)
     with pytest.raises(RuntimeError, match="Нет ключа"):
         v.list()
+
+
+def test_generated_id_never_clashes_with_a_name(tmp_path):
+    import hashlib
+    gen = "one-" + hashlib.sha1(b"a").hexdigest()[:8]
+    for k, n in (("a", "one"), ("b", "one"), ("c", gen)):
+        (tmp_path / k).mkdir()
+        (tmp_path / k / "SKILL.md").write_text(MD.format(n=n))
+    assert len({s["dir"] for s in skill_pkg.scan(tmp_path)}) == 3
+
+
+def test_vault_opens_when_key_returns(tmp_path, monkeypatch):
+    from mevin.vault import Vault
+    for k in ("MEVIN_VAULT_KEY", "MEVIN_SECRET", "MIRAGE_SECRET"):
+        monkeypatch.delenv(k, raising=False)
+    kf = tmp_path / "k" / "vault.key"
+    monkeypatch.setenv("MEVIN_VAULT_KEY_FILE", str(kf))
+    Vault(tmp_path).put({"id": "a", "name": "a", "secret": "x"}, 1)
+    key = kf.read_bytes()
+    kf.unlink()
+    v = Vault(tmp_path)
+    with pytest.raises(RuntimeError):
+        v.list()
+    kf.write_bytes(key)
+    assert [e["name"] for e in v.list()] == ["a"]

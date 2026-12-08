@@ -113,9 +113,14 @@ def scan(root: Path) -> list:
         out.append({"dir": slug(s["name"]), "name": s["name"], "description": s.get("description") or "", "version": ver,
                     "path": d.relative_to(root).as_posix() if d != root else "", "files": files, "skipped": skipped})
     dup = {d for d in (x["dir"] for x in out) if sum(y["dir"] == d for y in out) > 1}
-    for s in out:  # same-named skills: id from the folder path, so it doesn't depend on what else the package holds
-        if s["dir"] in dup:
-            s["dir"] = slug(s["name"])[:52] + "-" + hashlib.sha1(s["path"].encode()).hexdigest()[:8]
+    gen = [s for s in out if s["dir"] in dup]
+    for s in gen:  # same-named skills: id from the folder path, so it doesn't depend on what else the package holds
+        s["dir"] = slug(s["name"])[:52] + "-" + hashlib.sha1(s["path"].encode()).hexdigest()[:8]
+    for s in gen:
+        if sum(x["dir"] == s["dir"] for x in out) > 1:  # a generated id equal to another skill's name
+            s["dir"] = slug(s["name"])[:40] + "-" + hashlib.sha1(s["path"].encode()).hexdigest()[:20]
+    if len({x["dir"] for x in out}) < len(out):
+        raise PackageError("В пакете навыки с совпадающими id, переименуйте их")
     return out
 
 
