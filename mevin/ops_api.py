@@ -116,6 +116,12 @@ def router_for(get, admin):
         with e.store.lock:
             return run(advance,e,run(decide,e,rid,nid,body["approve"]),sched)
 
+    @router.post("/runs/{rid}/cancel")
+    def cancel_run(rid: str):
+        from .ops_workflow import cancel
+        e,_=get()
+        return run(cancel,e,rid)
+
     @router.post("/artifacts")
     def capture(body: dict = Body(...)):
         e, _ = get()

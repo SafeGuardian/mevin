@@ -277,3 +277,15 @@ def test_workflow_requires_verified_result(tmp_path):
     finish(e,runs[0]["id"],"a","fresh","ok")
     e.workflow_tick(sched)
     assert e.get("workflow_run",runs[0]["id"])["status"]=="unverified"
+
+
+def test_cancel_workflow_preserves_uncertainty(tmp_path):
+    from mevin.ops_workflow import cancel
+    _,e=make(tmp_path,events=True,workflows=True)
+    t={"id":"s","prompt":"test","agent":None,"title":"T","chat_id":"c","enabled":True}
+    sched=SimpleNamespace(get=lambda k:t,dispatch_workflow=lambda task,**kw:"fresh")
+    e.workflow({"title":"w","event":"test","enabled":True,"steps":[
+        {"id":"a","type":"dispatch","task":"s"},{"id":"b","type":"approval","title":"Next"}]},sched)
+    _,_,runs=e.publish({"id":"e","kind":"test"},sched)
+    r=cancel(e,runs[0]["id"])
+    assert r["status"]=="cancelled" and r["nodes"]["a"]["status"]=="unverified" and r["nodes"]["b"]["status"]=="cancelled"

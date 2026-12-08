@@ -1,93 +1,117 @@
-# Optional engines (experimental)
+# Optional engines
 
 [← Documentation](../README.md#documentation) · [Security](security.md)
 
-The V2 **Движки** page configures independent opt-in modules. All modules default to disabled. The new API is administrator-only. Disable modules without deleting their stored data. The operations database is created on first use; enabling modules does not migrate old memory or chats.
+Open **Движки** in V2. Every new module is disabled by default. No operations database is created until a module needs storage. Enable only the modules needed for your deployment; configuration changes require a panel administrator.
 
-| Module | Implemented scope |
+| Module | Scope |
 |---|---|
-| tasks | Persistent obligations, P0–P3, status, due date, source; agent tools scoped to its profile |
-| events | Explicit administrator event publication with a stable unique ID |
-| workflows | Flat conditional workflows with record steps and an optional final dispatch of an existing enabled schedule |
-| artifacts | Admin capture/download/delete of selected regular workspace files with SHA-256 integrity |
-| inspector | Last actual tool registration snapshot by chat, with profile/maximum eligibility |
-| observability | Aggregate tool handler status, counts and elapsed time (not a success verifier) |
-| permissions | Explicit per-profile tool allowlist in the agent dispatcher, default deny when enabled |
-| providers | Configured HTTP endpoint concurrency and daily runner-call quota |
-| data_policy | Explicit HTTP(S) model base URL allowlist, no CLI or proxy in guarded calls |
-| benchmark | Three fixed synthetic exact-answer cases, no repository or private data |
-| memory | Scoped sourced notes, confidence, expiry and keyword retrieval; not semantic embeddings |
+| tasks | Profile-scoped obligations, P0–P3, deadlines, status, filtering, editing |
+| events | Durable administrator events and narrowly scoped external publishers |
+| workflows | Persisted dependency graph (DAG), record/dispatch/approval nodes, restart handling |
+| artifacts | Register workspace files, list, download, delete, SHA-256 |
+| inspector | Registered/unregistered tools and profile-policy eligibility |
+| observability | Aggregate tool count/status/duration; no stored arguments or output |
+| permissions | Explicit per-profile allowlist, deny by default when enabled |
+| providers | HTTP endpoint concurrency and daily physical request-attempt quota |
+| data_policy | Exact HTTP(S) model base URL allowlist, no CLI or proxies in guarded calls |
+| benchmark | Fixed synthetic code reasoning, structured output and tool-call tests |
+| memory | Profile-scoped notes, source, confidence, expiry, local BM25/trigram retrieval |
 | backup | Local offline backup/restore and metadata export |
 
-## Configuration
+## Configuration and security
 
-Use the checkboxes in the panel. Advanced JSON example for the config endpoint:
+Use the configuration section in the V2 panel. Example:
 
 ~~~json
 {
   "modules": {"tasks":true,"memory":true,"inspector":true,"permissions":true,"data_policy":true},
-  "permissions": {"main":["task_record","task_records","memory_record","memory_search","fs_read"],"bot-id":["task_record","task_records"]},
+  "permissions": {"main":["task_record","task_records","task_update","memory_record","memory_search","fs_read"],"bot-id":["task_record","task_records"]},
   "endpoints":["http://127.0.0.1:8080/v1"],
   "providerLimits":{}
 }
 ~~~
 
-Do not enable permissions until the intended tool sets are entered. Delegation and cross-profile automation tools are blocked when this experimental allowlist is enabled. It is not OS-level RBAC or tenant isolation. The endpoint policy is not a firewall; browser, shell, PC and MCP calls are outside the model endpoint guard. The provider quota counts guarded model-call attempts, not billable tokens or internal protocol retries. The benchmark makes real HTTP model calls when explicitly started; use a local endpoint if cost matters.
+**Permissions mode deliberately rejects ordinary device tokens:** legacy device tokens have no per-profile identity. Use the web panel when this module is enabled. Do not enable it without configuring allowed tools. Cross-profile delegation and automation tools are blocked in this mode. Workflow mode also prevents agent and device changes to schedules. The control plane is protected when permissions, providers, model policy or workflows are enabled.
 
-## Events and workflows
+The model policy covers the runtime's main, fallback, planner, critic and other in-context model calls. Provider quotas count physical HTTP chat request attempts, including protocol retries; they are not billing limits and do not count all model metadata discovery requests. Concurrency is per configured endpoint within one Mevin process. Existing requests cannot be revoked after transmission. Do not run multiple workers against the same data directory expecting distributed rate limits.
 
-Enable events and workflows; enable tasks if the workflow records obligations. Configure an enabled workflow with an exact event kind and optional flat equality condition, for example:
+## Events and workflow
+
+Enable events and workflows; enable tasks for record nodes. Use the editor to define a workflow with up to 20 nodes. Node IDs are unique and dependencies must be acyclic. If omitted, dependencies default to the previous step. For example:
 
 ~~~json
 {
   "title":"Mail review",
   "event":"mail.received",
+  "source":"admin",
   "condition":{"field":"urgent","equals":true},
   "enabled":true,
-  "steps":[{"type":"record","title":"Review urgent mail","priority":"P1"}]
+  "steps":[
+    {"id":"review","type":"approval","title":"Review incoming alert","after":[]},
+    {"id":"record","type":"record","title":"Review urgent mail","priority":"P1","after":["review"]}
+  ]
 }
 ~~~
 
-Publish an event with a unique id and small flat data object via the panel or administrator API. Payload data is not interpolated into prompts or commands. An optional final step {"type":"dispatch","task":"schedule-id"} dispatches the reviewed prompt of a preconfigured enabled schedule in a fresh session; changes to its prompt, assigned profile ID, title or chat binding invalidate the saved workflow. Device tokens cannot create, edit or delete schedules while workflows are enabled. Profile configuration and the agent's other resources remain administrator-managed trust assumptions. A maximum of ten matching workflows is processed per event, and new dispatch is refused when eight chats are already running. Dispatch is not evidence that the agent succeeded. Duplicate event IDs do not launch the workflow again. Interrupted or uncertain dispatches require operator reconciliation. There are no external signed webhooks, file watchers, automatic mail connectors, arbitrary DAGs or exactly-once guarantees in this version.
+Publish a unique event ID with a small flat data object. Event acceptance and run planning are one database transaction. The graph is persisted; safe record nodes are idempotent. Dispatch nodes start the reviewed prompt of an existing enabled schedule in a fresh session, without event interpolation or macro expansion. Set requireVerified to true to require the runtime critic's PASSED verdict. A normal completion is not independent proof of success; use an approval node before important downstream actions.
 
-## Artifacts and memory
+Schedule edits invalidate the reviewed definition. A failed or uncertain node blocks downstream execution. A restart never automatically replays an uncertain agent dispatch: the run becomes unverified. Cancellation stops future workflow steps, not necessarily an already running agent or remote process; inspect the chat separately. Pending approval and queued record nodes can survive a restart. There are no exactly-once guarantees for external side effects.
 
-Capture a workspace-relative file from the panel, then download it at GET /api/ops/artifacts/{id}. No symlinks, hidden paths or hard-linked source files; regular supported files only, 20 MiB per artifact, 200 MiB store quota. Downloads are attachments, not executable previews. Artifact contents may still contain confidential data; review before sharing. Delete using the corresponding DELETE endpoint.
+### External publishers
 
-The optional task and memory tools use profile IDs supplied by the runtime. Notes include a stable source and optional expiry; retrieval is keyword-based and returns up to 20 scoped notes. Admin can list/delete notes. Legacy knowledge/memory remains unchanged. Model-created records are untrusted and do not confer permission.
+Create a source in **Источники** with explicit event types and minute/day limits. Its random bearer token is shown once; only a hash is stored. Use HTTPS and keep the token private. Publish via POST /api/ops/ingress/{sourceId}, Authorization: Bearer token, with a JSON body:
 
-## Backup
+~~~json
+{"id":"unique-message-id","kind":"mail.received","timestamp":1796756400000,"data":{"urgent":true}}
+~~~
 
-Stop Mevin cleanly before using the local CLI. The backup module must be enabled for creation. Archive files contain sensitive settings and chat data, and are not encrypted.
+Use the actual current Unix timestamp in milliseconds. The replay window is five minutes. IDs are scoped to the publisher and conflicts are rejected. A source can trigger only workflows explicitly bound to its ID; administrator workflows do not match external publishers. Revoke the source to block new requests. The publisher cannot read chats, tools, workflows or administrative records. Mail/GitHub/monitoring-specific connectors are not bundled; an authorized external publisher can use this generic endpoint.
+
+## Artifacts, tasks and memory
+
+Register a workspace-relative file using the panel or artifact_capture. Download through the admin UI. Hidden paths, symlinks, hard-linked source files and unsupported types are rejected; limits are 20 MiB per file and 200 MiB total. A subagent registers files in its own workspace. Download attachments are integrity-checked, not executable previews. Review confidential files before sharing.
+
+Task tools are task_record, task_records, task_update. Source identity deduplicates records within a profile. Task and memory lists do not grant permission to perform any action. Memory retrieval ranks local text with BM25 and character trigrams; no embeddings or external data transfer. Expired notes are excluded from retrieval, not deleted. Legacy memory is unchanged.
+
+## Benchmark and telemetry
+
+The quick suite uses four fixed cases; standard uses seven, including synthetic code trace, bug localization, patch reasoning, JSON output and a tool call. Model output is never executed as code and the synthetic tool is not dispatched. Results include individual verdicts, elapsed time, token usage and available model timings. The tests are a reproducible smoke benchmark, not a substitute for an end-to-end coding evaluation. Only one benchmark runs at a time. Every call may cost money if you choose a paid model.
+
+## Offline backup
+
+Stop Mevin cleanly first. Backup creation requires the backup module enabled. The archive contains sensitive settings and chat data and is NOT encrypted.
 
 ~~~sh
 mevin backup create --offline --archive /secure/mevin-backup.zip
 mevin backup restore --offline --archive /secure/mevin-backup.zip --target /secure/mevin-restored
 ~~~
 
-By default the archive includes selected configuration, SQLite databases (nonempty WAL is rejected), encrypted vault, knowledge, chats, files and registered artifact files. It excludes the vault key, environment file, VM and workspace (use --workspace to include ordinary workspace files, with no symlinks). It is not a byte-for-byte server image; keep original key material and environment separately. Restore creates a new directory, never replaces an existing one; archive paths and content digests are validated. File executable bits are not preserved. A .restore-incomplete marker means the restored directory must not be used. Only restore trusted archives: digests are integrity checks, not signatures. Metadata export in the panel is not a complete backup.
+Selected configuration, SQLite databases, encrypted vault, knowledge, chats, files and artifacts are included. Nonempty SQLite WAL files are rejected. Vault key, environment, VM and workspace are excluded by default; use --workspace for ordinary workspace files. Symlinks are not copied; hard-linked files are rejected. Owner-executable files are restored with mode 0700; other files with 0600. Keep the original vault key separately. Restore never overwrites a destination; a .restore-incomplete marker means it must not be used. Only restore trusted archives; digests are not signatures. Rotate restored device and event-source credentials before exposing a clone. The metadata export is not a complete backup.
 
-## API quick reference
+## API
 
-All routes start with /api/ops and require a panel administrator session. Disabled module routes reject use.
+Except for scoped ingress, all /api/ops routes require a panel administrator. Disabled modules reject use.
 
 | Method | Route |
 |---|---|
 | GET / PUT | /config |
-| GET | /records/{kind} |
-| PUT / DELETE | /tasks/{id} |
-| PUT / DELETE | /workflows/{id} |
-| POST | /events |
+| GET | /records/{kind} (q, state, priority, owner, limit, offset) |
+| PUT / DELETE | /tasks/{id}, /workflows/{id} |
+| GET / POST | /sources |
+| DELETE | /sources/{id} |
+| POST | /events, /ingress/{sourceId} |
+| POST | /runs/{id}/nodes/{nodeId}/decision, /runs/{id}/cancel |
 | POST | /artifacts |
 | GET / DELETE | /artifacts/{id} |
 | DELETE | /memory/{id} |
-| GET | /inspector, /metrics, /snapshot |
+| GET | /inspector, /metrics, /providers, /snapshot |
 | POST | /benchmark |
 
-Use "new" for creation of tasks and workflows. Record kinds: task, event, workflow, workflow_run, artifact, memory, benchmark. The basic panel provides module configuration, creation and JSON views; richer record editors and visual workflow designer are future work.
+Use new for creation of a task or workflow. Record kinds are task, event, workflow, workflow_run, artifact, memory, benchmark. Storage is bounded; hitting a record limit rejects new entries. Plan retention before high-volume ingestion.
 
-## Security review and unfinished work
+## Boundaries and future work
 
-These engines reduce default capability and avoid arbitrary workflow code execution. They do not address every pre-existing security boundary. A compromised server user can still read process-accessible data. Profile tool permissions do not prevent arbitrary code within an allowed shell or trusted MCP integration. Existing clients, chat history and scheduled jobs still require independent review. The inspector represents registered tools, not live authorization for every argument; its snapshot can be stale. The database is local, unencrypted, and bounded by record counts; protect it like the rest of the data directory.
+This is an opt-in single-user runtime, not an OS or tenant isolation boundary. An allowed shell or trusted MCP tool can execute arbitrary code; the endpoint allowlist is not a network firewall. Inspector eligibility is a snapshot, not a grant for arbitrary arguments. The database is local and unencrypted. Protect the data directory, back up offline, review sources and agent profiles, and run the CI/security tests before deployment.
 
-Not implemented here: isolated Vault Service, native remote workspace isolation, embedding-based memory, event source adapters, resumable DAGs and full coding benchmark suites. Run negative tests and integration tests before merging this experimental branch.
+Independent Vault Service, native remote workspace isolation, full egress firewall, semantic embedding retrieval, connector-specific adapters, long-term retention and sandboxed end-to-end coding benchmarks remain separate work. The core modules do not depend on these unfinished features.

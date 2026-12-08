@@ -238,9 +238,16 @@ class Engines:
         if not self.on("inspector"):
             return
         from . import policy
-        rows = [{"name": t.name, "allowed": self.permission(profile, t.name) and
-                 (not policy.maximum(self.store) or t.name in policy.KNOWN or t.name.startswith("mcp_")),
-                 "description": t.description[:200]} for t in tools]
+        rows=[]
+        for t in tools:
+            allowed=self.permission(profile,t.name)
+            known=not policy.maximum(self.store) or t.name in policy.KNOWN or t.name.startswith("mcp_")
+            rows.append({"name":t.name,"allowed":allowed and known,"registered":True,
+                         "reason":("profile policy" if not allowed else "maximum policy" if not known else "registered; arguments checked at execution"),
+                         "description":t.description[:200]})
+        registered={t.name for t in tools}
+        rows.extend({"name":n,"allowed":False,"registered":False,"reason":"not registered in this session (configuration, dependencies or runtime scope)"}
+                    for n in sorted(policy.KNOWN-registered))
         with self.store.lock:
             self.inspect.pop(chat, None)
             self.inspect[chat] = {"profile": profile or "main", "at": now(), "tools": rows}

@@ -213,3 +213,23 @@ def tick(engine,scheduler):
     for run in engine.list("workflow_run"):
         if run["status"] not in TERMINAL:
             advance(engine,run,scheduler)
+
+
+def cancel(engine,rid):
+    """Cancel future steps, without claiming to have stopped an already running agent."""
+    engine.require("workflows")
+    with engine.store.lock:
+        r=engine.get("workflow_run",rid)
+        if not r:
+            raise KeyError(rid)
+        if r["status"] in TERMINAL:
+            raise ValueError("Workflow already terminal")
+        for n in r.get("nodes",{}).values():
+            if n["status"] in ("pending","waiting"):
+                n["status"]="cancelled"
+            elif n["status"] in ("dispatching","running"):
+                n.update(status="unverified",reason="Future steps cancelled; check agent session separately")
+        r["status"]="cancelled"
+        r["steps"]=[{"id":x["id"],"type":x["type"],**r["nodes"][x["id"]]} for x in r.get("definition",{}).get("steps",[])]
+        save(engine,r)
+        return r

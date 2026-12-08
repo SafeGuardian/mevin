@@ -769,32 +769,85 @@ async function enginesPage() {
     const names={tasks:"Реестр задач",events:"События",workflows:"Workflow",artifacts:"Артефакты",inspector:"Инспектор инструментов",observability:"Метрики",permissions:"Разрешения профилей",providers:"Лимиты провайдеров",data_policy:"Политика модельных адресов",benchmark:"Бенчмарк",backup:"Резервирование",memory:"Память v2"};
     const conf={...config,modules:{...(config.modules||{})}};
     const toggles=available.map(k=>'<label class="row" style="padding:6px 0"><input type="checkbox" data-engine="'+esc(k)+'" '+(conf.modules[k]?"checked":"")+'><span>'+esc(names[k]||k)+'</span><span class="grow"></span><span class="muted small">'+esc(k)+'</span></label>').join("");
-    page("Дополнительные движки","Экспериментальные модули. По умолчанию выключены. Меняются только администратором.",
-      '<div class="card">'+toggles+
+    page("Дополнительные движки","Независимые модули, выключенные по умолчанию. Управление администратором.",
+      '<details class="card"><summary><b>Конфигурация модулей</b></summary>'+toggles+
       '<label class="field"><span>Точные списки инструментов по ID профиля (JSON)</span><textarea id="ePerm">'+esc(JSON.stringify(conf.permissions||{},null,2))+'</textarea></label>'+
       '<label class="field"><span>Разрешённые base URL (JSON)</span><textarea id="eUrls">'+esc(JSON.stringify(conf.endpoints||[],null,2))+'</textarea></label>'+
       '<label class="field"><span>Лимиты по base URL (JSON: concurrency, dailyCalls)</span><textarea id="eLimits">'+esc(JSON.stringify(conf.providerLimits||{},null,2))+'</textarea></label>'+
-      '<button class="btn primary" id="eSave">Сохранить</button></div><div class="card"><div class="row" style="flex-wrap:wrap" id="eActions"></div><div id="eRows"></div></div>');
-    $("#eSave").onclick=async()=>{try{const mods=Object.fromEntries($$("[data-engine]").map(x=>[x.dataset.engine,x.checked]));await api("/api/ops/config",{method:"PUT",body:{modules:mods,permissions:JSON.parse($("#ePerm").value),endpoints:JSON.parse($("#eUrls").value),providerLimits:JSON.parse($("#eLimits").value)}});toast("Сохранено");enginesPage();}catch(e){toast(e.message);}};
-    const buttons=$("#eActions"), show=data=>{const out=$("#eRows");if(out){out.innerHTML="";const pre=document.createElement("pre");pre.style.whiteSpace="pre-wrap";pre.style.overflowWrap="anywhere";pre.textContent=JSON.stringify(data,null,2);out.append(pre);}};
-    const button=(label,fn)=>{const b=document.createElement("button");b.className="btn sm";b.textContent=label;b.onclick=fn;buttons.append(b);};
-    const read=async p=>{try{show(await api("/api/ops/"+p));}catch(e){toast(e.message);}};
-    const edit=(label,path,method,body)=>{dialog("<h3>"+esc(label)+"</h3><textarea id='eBody' style='width:100%;min-height:180px'>"+esc(JSON.stringify(body,null,2))+"</textarea><button class='btn primary' id='eGo'>Выполнить</button>");
-      $("#eGo").onclick=async()=>{const go=$("#eGo");go.disabled=true;try{const r=await api("/api/ops/"+path,{method,body:JSON.parse($("#eBody").value)});closeDialog();show(r);}catch(e){toast(e.message);go.disabled=false;}};};
-    const views={tasks:["task","Задачи"],events:["event","События"],workflows:["workflow","Сценарии"],artifacts:["artifact","Артефакты"],memory:["memory","Память"],benchmark:["benchmark","Бенчмарки"]};
-    Object.entries(views).filter(([k])=>conf.modules[k]).forEach(([k,v])=>button(v[1],()=>read("records/"+v[0])));
-    if(conf.modules.workflows)button("Запуски",()=>read("records/workflow_run"));
-    if(conf.modules.inspector)button("Инспектор",()=>read("inspector"));
-    if(conf.modules.observability)button("Метрики",()=>read("metrics"));
+      '<p class="muted small">Permissions отключает обычные device-токены; сначала настройте списки инструментов.</p>'+
+      '<button class="btn primary" id="eSave">Сохранить</button></details><div class="card"><div class="row" style="flex-wrap:wrap" id="eActions"></div><div id="eRows" style="margin-top:12px"></div></div>');
+    $("#eSave").onclick=async()=>{try{const mods=Object.fromEntries($$("[data-engine]").map(x=>[x.dataset.engine,x.checked]));
+      if(mods.permissions&&!conf.modules.permissions&&!confirm("Включение Permission Engine ограничит инструменты и отключит обычные device-токены. Продолжить?"))return;
+      await api("/api/ops/config",{method:"PUT",body:{modules:mods,permissions:JSON.parse($("#ePerm").value),endpoints:JSON.parse($("#eUrls").value),providerLimits:JSON.parse($("#eLimits").value)}});toast("Сохранено");enginesPage();}catch(e){toast(e.message);}};
+    const buttons=$("#eActions"),out=$("#eRows");
+    const button=(label,fn,root=buttons,primary=false)=>{const b=document.createElement("button");b.className="btn sm"+(primary?" primary":"");b.textContent=label;b.onclick=async()=>{try{await fn();}catch(e){toast(e.message);}};root.append(b);return b;};
+    const card=(title,subtitle)=>{const e=document.createElement("div");e.className="card";const h=document.createElement("b");h.textContent=title;e.append(h);if(subtitle){const p=document.createElement("div");p.className="muted small";p.textContent=subtitle;e.append(p);}out.append(e);return e;};
+    const detail=(root,data)=>{const x=document.createElement("details"),s=document.createElement("summary"),p=document.createElement("pre");s.textContent="Подробности";p.style.whiteSpace="pre-wrap";p.style.overflowWrap="anywhere";p.textContent=JSON.stringify(data,null,2);x.append(s,p);root.append(x);};
+    const show=data=>{out.innerHTML="";detail(out,data);out.firstChild.open=true;};
+    const edit=(label,path,method,body,refresh)=>{dialog("<h3>"+esc(label)+"</h3><textarea id='eBody' style='width:100%;min-height:180px'>"+esc(JSON.stringify(body,null,2))+"</textarea><button class='btn primary' id='eGo'>Сохранить</button>");
+      $("#eGo").onclick=async()=>{const go=$("#eGo");go.disabled=true;try{const r=await api("/api/ops/"+path,{method,body:JSON.parse($("#eBody").value)});closeDialog();if(refresh)await refresh(r);else show(r);}catch(e){toast(e.message);go.disabled=false;}};};
+    const remove=async(path,refresh)=>{if(confirm("Удалить запись?")){await api("/api/ops/"+path,{method:"DELETE"});await refresh();}};
+    const select=(id,values,value)=>'<select id="'+id+'">'+values.map(x=>'<option value="'+esc(x)+'" '+(x===value?"selected":"")+'>'+esc(x)+'</option>').join("")+'</select>';
+    let taskPage=0;
+    const tasks=async()=>{const oldQ=$("#eTaskQ")?.value||"",oldState=$("#eTaskState")?.value||"";
+      out.innerHTML='<div class="row"><input id="eTaskQ" placeholder="Поиск" value="'+esc(oldQ)+'">'+select("eTaskState",["","open","waiting","done","cancelled"],oldState)+'<button class="btn sm" id="eTaskFind">Найти</button><button class="btn sm primary" id="eTaskNew">Новая</button></div>';
+      $("#eTaskFind").onclick=()=>{taskPage=0;tasks().catch(e=>toast(e.message));};$("#eTaskNew").onclick=()=>taskForm({});
+      const q=new URLSearchParams({q:oldQ,state:oldState,limit:"50",offset:String(taskPage*50)});
+      const rows=await api("/api/ops/records/task?"+q);if(!out.isConnected)return;
+      for(const t of rows){const c=card(t.priority+" · "+t.title,t.state+" · "+(t.due||"Без срока")+" · "+t.owner);if(t.details){const p=document.createElement("p");p.textContent=t.details;c.append(p);}button("Изменить",()=>taskForm(t),c);button("Удалить",()=>remove("tasks/"+encodeURIComponent(t.id),tasks),c);}
+      button("←",async()=>{taskPage=Math.max(0,taskPage-1);await tasks();},out).disabled=taskPage===0;
+      button("→",async()=>{taskPage++;await tasks();},out).disabled=rows.length<50;
+    };
+    const taskForm=t=>{dialog('<h3>Задача</h3><label class="field"><span>Название</span><input id="etTitle" value="'+esc(t.title||"")+'"></label>'+
+      '<label class="field"><span>Приоритет</span>'+select("etPriority",["P0","P1","P2","P3"],t.priority||"P2")+'</label><label class="field"><span>Статус</span>'+select("etState",["open","waiting","done","cancelled"],t.state||"open")+'</label>'+
+      '<label class="field"><span>Срок</span><input type="date" id="etDue" value="'+esc(t.due||"")+'"></label><label class="field"><span>Описание</span><textarea id="etDetails">'+esc(t.details||"")+'</textarea></label>'+
+      '<label class="field"><span>Источник</span><input id="etSource" value="'+esc(t.source||"")+'"></label><button class="btn primary" id="etSave">Сохранить</button>');
+      $("#etSave").onclick=async()=>{try{await api("/api/ops/tasks/"+encodeURIComponent(t.id||"new"),{method:"PUT",body:{title:$("#etTitle").value,priority:$("#etPriority").value,state:$("#etState").value,due:$("#etDue").value,details:$("#etDetails").value,source:$("#etSource").value}});closeDialog();await tasks();}catch(e){toast(e.message);}};};
+    const sources=async()=>{const rows=await api("/api/ops/sources");out.innerHTML="";button("Новый источник",()=>edit("Источник событий","sources","POST",{title:"",kinds:["mail.received"],perMinute:10,perDay:200},async r=>{
+      dialog('<h3>Токен источника — показан один раз</h3><p class="muted">Сохраните в защищённом месте. Используйте Authorization: Bearer.</p><input readonly style="width:100%" value="'+esc(r.token)+'"><p class="small">'+esc("/api/ops/ingress/"+r.id)+'</p><button class="btn" id="esDone">Закрыть</button>');$("#esDone").onclick=()=>{closeDialog();sources().catch(e=>toast(e.message));};
+    }),out,true);
+      rows.forEach(s=>{const c=card(s.title,(s.enabled?"Активен":"Отозван")+" · "+s.kinds.join(", ")+" · "+s.perMinute+"/мин");detail(c,s);if(s.enabled)button("Отозвать",()=>remove("sources/"+encodeURIComponent(s.id),sources),c);});};
+    const workflows=async()=>{const rows=await api("/api/ops/records/workflow");out.innerHTML="";button("Новый workflow",()=>workflowForm({}),out,true);
+      rows.forEach(w=>{const c=card(w.title,(w.enabled?"Активен":"Выключен")+" · "+w.event+" · "+w.steps.length+" шагов");const p=document.createElement("p");p.textContent=w.steps.map(x=>x.id+": "+x.type).join(" → ");c.append(p);button("Редактировать",()=>workflowForm(w),c);button("Удалить",()=>remove("workflows/"+encodeURIComponent(w.id),workflows),c);});};
+    const workflowForm=async w=>{const src=conf.modules.events?await api("/api/ops/sources"):[],sched=await api("/api/tasks");let steps=(w.steps||[]).map(x=>({...x}));let serial=steps.length;
+      const opts=(xs,val)=>xs.map(x=>'<option value="'+esc(x.id)+'" '+(x.id===val?"selected":"")+'>'+esc(x.title||x.id)+'</option>').join("");
+      dialog('<h3>Workflow · зависимости шагов</h3><label class="field"><span>Название</span><input id="ewTitle" value="'+esc(w.title||"")+'"></label>'+
+        '<label class="field"><span>Тип события</span><input id="ewEvent" value="'+esc(w.event||"mail.received")+'"></label><label class="field"><span>Источник</span><select id="ewSource">'+opts([{id:"admin",title:"Администратор"},...src.filter(x=>x.enabled)],w.source||"admin")+'</select></label>'+
+        '<label class="field"><span>Поле условия (необязательно)</span><input id="ewField" value="'+esc(w.condition?.field||"")+'"></label><label class="field"><span>Равенство (JSON)</span><input id="ewEquals" value="'+esc(JSON.stringify(w.condition?.equals??true))+'"></label>'+
+        '<label class="row"><input id="ewEnabled" type="checkbox" '+(w.enabled?"checked":"")+'> Активен</label><div id="ewNodes"></div><div class="row"><button class="btn sm" id="ewAdd">+ Шаг</button><button class="btn primary" id="ewSave">Сохранить</button></div>');
+      const sync=()=>{steps=$$("#ewNodes .ewNode").map(n=>{const get=k=>n.querySelector('[data-k="'+k+'"]');const type=get("type").value;
+        const x={id:get("id").value,after:get("after").value.split(",").map(s=>s.trim()).filter(Boolean),type};
+        if(type==="dispatch"){x.task=get("task").value;x.requireVerified=get("verified").checked;}else{x.title=get("title").value;if(type==="record")x.priority=get("priority").value;}return x;});};
+      const draw=()=>{$("#ewNodes").innerHTML=steps.map((x,i)=>'<div class="card ewNode"><div class="row"><b>Шаг '+(i+1)+'</b><span class="grow"></span><button class="btn sm" data-remove="'+i+'">Удалить</button></div>'+
+        '<label class="field"><span>ID шага</span><input data-k="id" value="'+esc(x.id)+'"></label><label class="field"><span>После (ID через запятую)</span><input data-k="after" value="'+esc((x.after||[]).join(", "))+'"></label>'+
+        '<label class="field"><span>Тип</span><select data-k="type">'+["record","approval","dispatch"].map(t=>'<option '+(t===x.type?"selected":"")+'>'+t+'</option>').join("")+'</select></label>'+
+        (x.type==="dispatch"?'<label class="field"><span>Расписание</span><select data-k="task">'+opts(sched.filter(t=>t.enabled),x.task)+'</select></label><label class="row"><input type="checkbox" data-k="verified" '+(x.requireVerified?"checked":"")+'> Требовать PASSED</label>':
+        '<label class="field"><span>Название действия</span><input data-k="title" value="'+esc(x.title||"")+'"></label>'+(x.type==="record"?'<label class="field"><span>Приоритет</span><select data-k="priority">'+["P0","P1","P2","P3"].map(t=>'<option '+(t===(x.priority||"P2")?"selected":"")+'>'+t+'</option>').join("")+'</select></label>':""))+'</div>').join("");
+        $$("#ewNodes [data-remove]").forEach(b=>b.onclick=()=>{sync();steps.splice(+b.dataset.remove,1);draw();});
+        $$("#ewNodes [data-k=type]").forEach((s,i)=>s.onchange=()=>{const wanted=s.value;s.value=steps[i].type;sync();steps[i]={id:steps[i].id,after:steps[i].after,type:wanted};draw();});};
+      $("#ewAdd").onclick=()=>{sync();steps.push({id:"step"+(++serial),type:"record",after:steps.length?[steps[steps.length-1].id]:[],title:"",priority:"P2"});draw();};
+      $("#ewSave").onclick=async()=>{try{sync();const field=$("#ewField").value.trim();await api("/api/ops/workflows/"+encodeURIComponent(w.id||"new"),{method:"PUT",body:{title:$("#ewTitle").value,event:$("#ewEvent").value,source:$("#ewSource").value,condition:field?{field,equals:JSON.parse($("#ewEquals").value)}:null,enabled:$("#ewEnabled").checked,steps}});closeDialog();await workflows();}catch(e){toast(e.message);}};draw();};
+    const runs=async()=>{const rows=await api("/api/ops/records/workflow_run");out.innerHTML="";button("Обновить",runs,out);
+      rows.forEach(r=>{const c=card(r.definition?.title||r.workflow,r.status+" · "+new Date(r.at).toLocaleString("ru-RU"));for(const [id,n] of Object.entries(r.nodes||{})){const row=document.createElement("div");row.className="row";const label=document.createElement("span");label.textContent=id+" · "+n.status+(n.verification?" · "+n.verification:"");row.append(label);c.append(row);
+        if(n.chat){const a=document.createElement("a");a.textContent="Чат";a.href="#chat/"+encodeURIComponent(n.chat);row.append(a);}
+        if(n.status==="waiting"&&!["done","failed","unverified","cancelled"].includes(r.status)){for(const approve of [true,false])button(approve?"Подтвердить":"Отклонить",async()=>{if(confirm("Применить решение к шагу "+id+"?")){await api("/api/ops/runs/"+encodeURIComponent(r.id)+"/nodes/"+encodeURIComponent(id)+"/decision",{method:"POST",body:{approve}});await runs();}},row);}
+      }detail(c,r);if(!["done","failed","unverified","cancelled"].includes(r.status))button("Отменить дальнейшие шаги",async()=>{if(confirm("Уже запущенный агент может продолжать работу. Отменить дальнейшие шаги?")){await api("/api/ops/runs/"+encodeURIComponent(r.id)+"/cancel",{method:"POST",body:{}});await runs();}},c);});};
+    const artifacts=async()=>{const rows=await api("/api/ops/records/artifact");out.innerHTML="";button("Зарегистрировать файл",()=>edit("Артефакт","artifacts","POST",{path:"report.pdf"},artifacts),out,true);rows.forEach(r=>{const c=card(r.name,Math.round(r.size/1024)+" КБ · "+(r.owner||"admin"));const a=document.createElement("a");a.className="btn sm";a.textContent="Скачать";a.href="/api/ops/artifacts/"+encodeURIComponent(r.id);c.append(a);button("Удалить",()=>remove("artifacts/"+encodeURIComponent(r.id),artifacts),c);detail(c,r);});};
+    const memory=async()=>{const rows=await api("/api/ops/records/memory");out.innerHTML="";rows.forEach(r=>{const c=card(r.source,r.owner+" · "+r.confidence+(r.expires?" · до "+r.expires:""));const p=document.createElement("p");p.textContent=r.text;c.append(p);button("Удалить",()=>remove("memory/"+encodeURIComponent(r.id),memory),c);});};
+    const simple=async(path,formatter)=>{const rows=await api("/api/ops/"+path);out.innerHTML="";if(!Array.isArray(rows)){show(rows);return;}rows.forEach(r=>{const [h,s]=formatter(r);detail(card(h,s),r);});};
+    if(conf.modules.tasks)button("Задачи",tasks);
+    if(conf.modules.events){button("Источники",sources);button("События",()=>simple("records/event",r=>[r.kind,r.source+" · "+r.id]));button("Опубликовать",()=>edit("Событие","events","POST",{id:"",kind:"mail.received",data:{}}));}
+    if(conf.modules.workflows){button("Сценарии",workflows);button("Запуски",runs);}
+    if(conf.modules.artifacts)button("Артефакты",artifacts);
+    if(conf.modules.memory)button("Память",memory);
+    if(conf.modules.providers)button("Провайдеры",()=>simple("providers",r=>[r.endpoint,r.calls+"/"+r.dailyCalls+" запросов · активных "+r.active+"/"+r.concurrency]));
+    if(conf.modules.inspector)button("Инспектор",async()=>{const rs=await api("/api/ops/inspector");out.innerHTML="";for(const [id,r] of Object.entries(rs)){const c=card(r.profile,id+" · "+new Date(r.at).toLocaleString("ru-RU"));detail(c,r.tools);}});
+    if(conf.modules.observability)button("Метрики",()=>simple("metrics",r=>[r.tool+" · "+r.status,r.count+" вызовов · среднее "+Math.round(r.total_ms/Math.max(r.count,1))+" мс"]));
+    if(conf.modules.benchmark){button("Бенчмарки",()=>simple("records/benchmark",r=>[r.model,r.status+" · "+(r.cases||[]).filter(x=>x.status==="passed").length+"/"+(r.cases||[]).length]));button("Запустить тест",()=>{if(confirm("Тест делает реальные запросы к выбранной модели. Продолжить?"))edit("Бенчмарк","benchmark","POST",{model:S.settings.model||"",suite:"standard",timeout:30});});}
     if(conf.modules.backup){const a=document.createElement("a");a.className="btn sm";a.href="/api/ops/snapshot";a.textContent="Экспорт метаданных";buttons.append(a);}
-    const forms=[
-      ["tasks","Новая задача","tasks/new","PUT",{title:"",priority:"P2",details:"",due:""}],
-      ["events","Опубликовать событие","events","POST",{id:"",kind:"mail.received",data:{}}],
-      ["workflows","Новый workflow","workflows/new","PUT",{title:"",event:"mail.received",enabled:false,steps:[{type:"record",title:"Проверить почту",priority:"P2"}]}],
-      ["artifacts","Сохранить файл","artifacts","POST",{path:"report.pdf"}],
-      ["benchmark","Запустить 3 синтетических теста","benchmark","POST",{model:S.settings.model||""}]
-    ];
-    forms.filter(x=>conf.modules[x[0]]).forEach(([mod,label,p,method,body])=>button(label,()=>edit(label,p,method,body)));
+    if(conf.modules.tasks)await tasks();
+    else if(conf.modules.workflows)await runs();
+    else if(!Object.values(conf.modules).some(Boolean)){out.textContent="Все модули выключены. Откройте конфигурацию и включите нужные.";}
   } catch(e){page("Дополнительные движки","",'<div class="card">'+esc(e.message)+'</div>');}
 }
 async function kbPage() {
