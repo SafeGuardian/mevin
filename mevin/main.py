@@ -24,7 +24,7 @@ from .scheduler import Scheduler
 from . import bots
 from . import remote as remote_mod
 from .store import Store, new_id, now_ms, safe_rel
-from .tools import strict
+from .tools import maximum, strict
 
 logging.basicConfig(level=logging.INFO)
 store: Store = None  # type: ignore
@@ -101,6 +101,15 @@ def auth(request: Request) -> str:
     if v and hmac.compare_digest(_sign(v), c) and int(v.split(":")[1]) > time.time():
         return "admin"
     raise HTTPException(401, "Нужен вход")
+
+
+def panel_only(who: str, what: str):
+    """Maximum level: a phone or PC token cannot change what decides where data and secrets go."""
+    if who != "admin" and maximum(store):
+        raise HTTPException(403, f"Максимальный уровень безопасности: {what} — только в веб-панели")
+
+
+SENSITIVE_SETTINGS = ("baseUrl", "apiKey", "fallbackBaseUrl", "fallbackApiKey", "providers", "agents")
 
 
 def admin(who: str = Depends(auth)) -> str:
@@ -338,11 +347,11 @@ def vault_audit(n: int = 200, _: str = Depends(admin)):
 def security(body: dict = Body(...), _: str = Depends(admin)):
     """Only from the web panel: a phone, a PC token or the agent itself cannot lower the security level."""
     level = body.get("level", store.settings().get("securityLevel") or "standard")
-    if level not in ("standard", "strict"):
-        raise HTTPException(400, "level: standard или strict")
+    if level not in ("standard", "strict", "maximum"):
+        raise HTTPException(400, "level: standard, strict или maximum")
     store.set_protected("securityLevel", level)
-    if "hostShell" in body:
-        store.set_protected("hostShell", bool(body["hostShell"]) and level != "strict")
+    if "hostShell" in body or level != "standard":
+        store.set_protected("hostShell", bool(body.get("hostShell")) and level == "standard")
     s = store.settings()
     return {"securityLevel": s.get("securityLevel"), "hostShell": bool(s.get("hostShell"))}
 
@@ -822,7 +831,9 @@ def bot_list(_: str = Depends(auth)):
 
 
 @app.post("/api/bots")
-def bot_create(body: dict = Body(...), _: str = Depends(auth)):
+def bot_create(body: dict = Body(...), who: str = Depends(auth)):
+    if body.get("secrets") or body.get("mcp"):
+        panel_only(who, "доступ ботов к секретам и MCP")
     tpl = next((t for t in bots.TEMPLATES if t["id"] == body.get("template")), {})
     name = (body.get("name") or tpl.get("name") or "").strip()[:60]
     if not name:
@@ -841,8 +852,10 @@ def bot_create(body: dict = Body(...), _: str = Depends(auth)):
 
 
 @app.put("/api/bots/{bid}")
-def bot_update(bid: str, body: dict = Body(...), _: str = Depends(auth)):
-    _bot(bid)
+def bot_update(bid: str, body: dict = Body(...), who: str = Depends(auth)):
+    b = _bot(bid)
+    if any(k in body and body[k] != b.get(k) for k in ("secrets", "mcp")):
+        panel_only(who, "доступ ботов к секретам и MCP")
     patch = {k: body[k] for k in BOT_FIELDS if k in body}
     _save_bot(bid, lambda a: {**a, **patch})
     if patch.get("name"):
@@ -893,19 +906,35 @@ def _inbox(iid: str) -> dict:
     return it
 
 
+APPROVALS = ("pc_exec", "host_exec", "ssh_exec", "policy")
+
+
+@app.get("/api/policy/audit")
+def policy_audit(n: int = 200, _: str = Depends(admin)):
+    return runner.policy.log(min(max(n, 1), 2000))
+
+
 @app.post("/api/inbox/{iid}/answer")
-async def inbox_answer(iid: str, body: dict = Body(...), _: str = Depends(auth)):
+async def inbox_answer(iid: str, body: dict = Body(...), who: str = Depends(auth)):
     it, ans = _inbox(iid), str(body.get("answer") or "").strip()
     if not ans:
         raise HTTPException(400, "Пустой ответ")
     act, note = it.get("action") or {}, ""
-    if it.get("status") not in ("open", "snoozed") and act.get("type") in ("pc_exec", "host_exec", "ssh_exec"):
+    if act.get("type") in APPROVALS:
+        panel_only(who, "подтверждение команд и действий агента")
+    if it.get("status") not in ("open", "snoozed") and act.get("type") in APPROVALS:
         raise HTTPException(409, "Запрос уже закрыт")
     if act.get("type") == "enable_task" and sched.get(act.get("task") or ""):
         on = ans.casefold() == (it["options"] or ["Включить"])[0].casefold()
         sched.save({"enabled": on}, act["task"])
         note = " Автоматизация включена." if on else " Автоматизация осталась выключенной."
     bots.close(store, iid, "done", ans)
+    if act.get("type") == "policy":
+        if ans.casefold() == "разрешить" and act.get("key"):
+            runner.policy.grant(act["key"])
+            note = f" Повтори вызов {act.get('tool')} с теми же аргументами: он разрешён один раз."
+        else:
+            note = f" {act.get('tool')} не вызывай и не пытайся обойти запрет."
     if act.get("type") in ("pc_exec", "host_exec", "ssh_exec"):
         if ans.casefold() == "выполнить":
             asyncio.create_task(_approved_exec(it, act))
@@ -1157,11 +1186,17 @@ def usage_get(_: str = Depends(auth)):
 @app.get("/api/settings")
 def settings_get(who: str = Depends(auth)):
     s = store.settings()
-    return s if who == "admin" else {k: v for k, v in s.items() if k != "skillGitRepos"}  # vault entry names stay in the panel
+    hide = ("skillGitRepos", *(SENSITIVE_SETTINGS if maximum(store) else ()))
+    return s if who == "admin" else {k: v for k, v in s.items() if k not in hide}  # vault entry names (and at maximum, model keys) stay in the panel
 
 
 @app.put("/api/settings")
-def settings_put(body: dict = Body(...), _: str = Depends(auth)):
+def settings_put(body: dict = Body(...), who: str = Depends(auth)):
+    if who != "admin" and maximum(store):
+        cur = store.settings()
+        if any(k in body and body[k] != cur.get(k) for k in SENSITIVE_SETTINGS):
+            panel_only(who, "модели, их ключи и профили агентов")
+        body = {k: v for k, v in body.items() if k not in SENSITIVE_SETTINGS}
     store.save_settings(body)
     return store.settings()
 
@@ -1226,12 +1261,14 @@ def chat_model(cid: str, body: dict = Body(...), _: str = Depends(auth)):
 
 
 @app.get("/api/mcp")
-def mcp_get(_: str = Depends(auth)):
+def mcp_get(who: str = Depends(auth)):
+    panel_only(who, "MCP-серверы")
     return store.mcp()
 
 
 @app.put("/api/mcp")
-def mcp_put(body: list = Body(...), _: str = Depends(auth)):
+def mcp_put(body: list = Body(...), who: str = Depends(auth)):
+    panel_only(who, "MCP-серверы")
     store.save_mcp(body)
     return store.mcp()
 

@@ -781,6 +781,10 @@ def code_tools(store, remote=None, shell: bool = True) -> list:
             await vm_guard(store)
             command, extra = vm_command(store, cmd, root.relative_to(ws).as_posix())
             env.update(extra)
+        else:
+            from .tools import STRICT_DENIED, strict
+            if strict(store):
+                return 1, STRICT_DENIED
         code, out = await run_cmd(command, root, env, timeout, on_out)
         out = out.decode(errors="replace")
         return (None, out[-6000:] + f"\nНе уложилось в {timeout} с: процесс и все дочерние остановлены") if code is None else (code, out)

@@ -247,9 +247,7 @@ from .vm import VM_HINT, vm_ready  # noqa: E402
 LEVELS = ["low", "medium", "high"]
 
 
-def strict(store) -> bool:
-    """Enhanced security level, set only in the web panel."""
-    return store.settings().get("securityLevel") == "strict" or os.environ.get("MEVIN_SECURITY") == "strict"
+from .policy import maximum, strict  # noqa: E402,F401  levels: standard < strict < maximum, set only in the web panel
 
 
 import contextvars  # noqa: E402
@@ -512,6 +510,8 @@ def build_tools(store: Store, vault=None, confirm=None) -> list:
     async def blueprint_apply(a):
         if getattr(store, "jail", False):
             return "Ошибка: blueprint_apply недоступен субагенту в worktree"
+        if strict(store):
+            return "Ошибка: усиленный уровень безопасности, blueprint_apply выполняет команды на сервере вне VM и поэтому запрещён"
         bp = store.read_kb("blueprint.md") or ""
         blocks = re.findall(r"```(?:bash|sh)\n(.*?)```", bp, re.S)
         if not blocks:
