@@ -62,6 +62,12 @@ class Vault:
             raise RuntimeError("Ключ не подходит к сейфу. Если выполняли mevin vault rekey, перезапустите Mevin, чтобы он взял новый ключ")
 
     def _need(self):
+        if self.f is None and "pip install" not in self.err:
+            try:  # the key may be back (file restored): no restart needed
+                from cryptography.fernet import Fernet
+                self.f = Fernet(_key(self.root))
+            except RuntimeError as e:
+                self.err = str(e)
         if self.f is None:
             raise RuntimeError(self.err)
 
