@@ -133,7 +133,7 @@ class Shells:
                     put(rest)
                     break
                 rest += chunk
-                cut = rest.rfind(b"\n") + 1 if len(rest) < 65536 else len(rest)  # whole lines: a secret split between chunks is still found
+                cut = rest.rfind(b"\n") + 1 if len(rest) < 65536 else len(rest) - 8192  # whole lines, or keep an overlap: a secret split between chunks is still found
                 put(rest[:cut])
                 rest = rest[cut:]
                 if lp.stat().st_size > MAX_LOG:
