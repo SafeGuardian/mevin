@@ -10,20 +10,25 @@ from pathlib import Path
 
 from .tools import P, make_tool
 
-PUBLIC = ("id", "name", "kind", "host", "port", "user", "description", "updatedAt")
+PUBLIC = ("id", "name", "kind", "host", "port", "user", "description", "domains", "updatedAt")
 KINDS = ("ssh", "password", "token", "note")
 
 
+def _key_file(kf: Path) -> str:
+    if not kf.exists():
+        kf.parent.mkdir(parents=True, exist_ok=True)
+        kf.write_bytes(os.urandom(32).hex().encode())
+        kf.chmod(0o600)
+    return kf.read_text().strip()
+
+
 def _key(root: Path) -> bytes:
+    """Own vault key first (MEVIN_VAULT_KEY, or the file MEVIN_VAULT_KEY_FILE kept outside the data folder);
+    then, for vaults made before it, the session secret or vault.key next to the vault."""
     from cryptography.hazmat.primitives import hashes
     from cryptography.hazmat.primitives.kdf.hkdf import HKDF
-    sec = os.environ.get("MEVIN_SECRET") or os.environ.get("MIRAGE_SECRET")
-    if not sec:
-        kf = root / "vault.key"
-        if not kf.exists():
-            kf.write_bytes(os.urandom(32).hex().encode())
-            kf.chmod(0o600)
-        sec = kf.read_text().strip()
+    sec = os.environ.get("MEVIN_VAULT_KEY") or (_key_file(Path(os.environ["MEVIN_VAULT_KEY_FILE"]).expanduser()) if os.environ.get("MEVIN_VAULT_KEY_FILE") else "")
+    sec = sec or os.environ.get("MEVIN_SECRET") or os.environ.get("MIRAGE_SECRET") or _key_file(root / "vault.key")
     raw = HKDF(algorithm=hashes.SHA256(), length=32, salt=b"mirage-vault", info=b"v1").derive(sec.encode())
     return base64.urlsafe_b64encode(raw)
 
@@ -86,8 +91,60 @@ class Vault:
         with self.lock:
             return [e["secret"] for e in self._load() if len(e.get("secret") or "") >= 4]
 
+    def audit(self, entry: str, use: str, who: str = ""):
+        """Who used which entry for what; never the value."""
+        import time
+        p = self.root / "vault_audit.jsonl"
+        with self.lock:
+            with p.open("a") as f:
+                f.write(json.dumps({"t": int(time.time() * 1000), "entry": entry, "use": use, "who": who or "agent"}, ensure_ascii=False) + "\n")
+            if p.stat().st_size > 1 << 20:
+                p.write_text("\n".join(p.read_text().splitlines()[-2000:]) + "\n")
+            p.chmod(0o600)
 
-def secret_env(vault: Vault, refs) -> dict:
+    def audit_log(self, n: int = 200) -> list:
+        p = self.root / "vault_audit.jsonl"
+        lines = p.read_text().splitlines()[-n:] if p.exists() else []
+        return [json.loads(x) for x in reversed(lines) if x.strip()]
+
+
+def rekey(root: Path, key_file: Path) -> int:
+    """Re-encrypts the vault with its own key in key_file (made when missing); returns the number of entries."""
+    old = Vault(root)
+    old._need()
+    with old.lock:
+        items = old._load()
+    os.environ["MEVIN_VAULT_KEY_FILE"] = str(key_file)
+    os.environ.pop("MEVIN_VAULT_KEY", None)
+    new = Vault(root)
+    with new.lock:
+        new._save(items)
+    return len(items)
+
+
+def domains(e: dict) -> list:
+    raw = e.get("domains") or ""
+    raw = raw if isinstance(raw, list) else re.split(r"[\s,;]+", str(raw))
+    out = []
+    for d in raw:
+        d = re.sub(r"^[a-z]+://", "", str(d).strip().casefold()).split("/")[0].split(":")[0].lstrip(".")
+        if d.startswith("*."):
+            d = d[2:]
+        if d:
+            out.append(d)
+    return out
+
+
+def site_ok(e: dict, url: str) -> bool:
+    """A password goes only to the sites its entry names (or the entry's host)."""
+    from urllib.parse import urlparse
+    u = urlparse(url or "")
+    host = (u.hostname or "").casefold()
+    allowed = domains(e) or domains({"domains": e.get("host") or ""})
+    return bool(host) and u.scheme in ("https", "http") and any(host == d or host.endswith("." + d) for d in allowed)
+
+
+def secret_env(vault: Vault, refs, use: str = "команда") -> dict:
     """{"ENV_NAME": "vault entry"} -> {"ENV_NAME": secret}: commands get the value, the agent only ever sees the name."""
     out = {}
     if isinstance(refs, str) and refs.strip():
@@ -103,6 +160,7 @@ def secret_env(vault: Vault, refs) -> dict:
         if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(k)):
             raise ValueError(f"Плохое имя переменной {k}")
         out[str(k)] = e["secret"]
+        vault.audit(e.get("name") or str(name), f"{use}: переменная {k}")
     return out
 
 
@@ -138,7 +196,8 @@ async def ssh_run(e: dict, command: str, timeout: int, known_hosts: Path, upload
         return f"[exit {r.exit_status}]\n{out}"
 
 
-def vault_tools(vault: Vault, store) -> list:
+def vault_tools(vault: Vault, store, confirm=None) -> list:
+    """confirm(kind, server, command, cwd) -> text: a dangerous SSH command goes to the user instead of running."""
     kh = vault.root / "ssh_known_hosts"
 
     async def vlist(a):
@@ -156,6 +215,13 @@ def vault_tools(vault: Vault, store) -> list:
 
     async def sexec(a):
         e = entry(a.get("server", ""))
+        from .remote import dangerous
+        from .tools import strict
+        if (dangerous(a.get("command", "")) or strict(store)) and not a.get("_approved"):
+            if confirm is None:
+                return "Ошибка: опасная команда по SSH выполняется только после подтверждения пользователя, а спросить его здесь нельзя"
+            return await confirm("ssh", e.get("name") or a["server"], a.get("command", ""), "")
+        vault.audit(e.get("name") or "", "ssh_exec")
         out = await ssh_run(e, a.get("command", ""), min(int(a.get("timeout") or 120), 1800), kh)
         out = redact(out, vault)
         return out if len(out) <= 12000 else out[:6000] + f"\n[…{len(out) - 12000} символов пропущено, сузь вывод: tail, grep, --since…]\n" + out[-6000:]
@@ -173,12 +239,13 @@ def vault_tools(vault: Vault, store) -> list:
             data = src.read_bytes()
         if data is None:
             raise ValueError("Нужен content или from")
+        vault.audit(e.get("name") or "", f"ssh_upload {a['path']}")
         return await ssh_run(e, "", 120, kh, upload=(a["path"], data))
 
     return [
         make_tool("vault_list", "Список записей зашифрованного vault (серверы, пароли, токены) без самих секретов.", {}, [], vlist),
         make_tool("ssh_exec", "Выполнить команду на удалённом сервере по SSH. server — имя записи из vault (там host, user, ключ или пароль). "
-                  "Секреты не показываются. Перед опасными действиями (удаление данных, перезагрузка, изменение доступа) опиши план и спроси пользователя.",
+                  "Секреты не показываются. Опасные команды (удаление, перезагрузка, mkfs, dd…) уходят пользователю на подтверждение.",
                   {"server": P("string", "Имя записи vault"), "command": P("string", "Команда shell"), "timeout": P("integer", "Секунд, по умолчанию 120")},
                   ["server", "command"], sexec),
         make_tool("ssh_upload", "Записать файл на удалённый сервер по SFTP: текст content или файл from из синхронизированной папки.",

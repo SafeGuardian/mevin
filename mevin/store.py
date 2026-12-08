@@ -13,6 +13,7 @@ from pathlib import Path
 
 from . import config
 
+PROTECTED = ("avatarPath", "onboarded", "hostShell", "securityLevel")
 DEFAULT_SETTINGS = {
     "baseUrl": "", "apiKey": "", "model": "", "temperature": None,
     "reasoningEffort": "auto", "maxSteps": 30, "maxRunMinutes": 120, "contextChars": 60000, "autoCompress": True,
@@ -183,13 +184,17 @@ class Store:
 
     def save_settings(self, value: dict, updated_at: int | None = None):
         with self.lock:
-            merged = {**self.settings(), **{k: v for k, v in value.items() if k not in ("avatarPath", "onboarded")}}
+            merged = {**self.settings(), **{k: v for k, v in value.items() if k not in PROTECTED}}
             self._write(self.root / "settings.json", json.dumps(merged, ensure_ascii=False))
             self.touch("settings", "settings", updated_at)
 
     def mark_onboarded(self):
+        self.set_protected("onboarded", True)
+
+    def set_protected(self, key: str, value):
+        """Settings that a phone, a PC token or the agent must not change: only the web panel's admin endpoints call this."""
         with self.lock:
-            self._write(self.root / "settings.json", json.dumps({**self.settings(), "onboarded": True}, ensure_ascii=False))
+            self._write(self.root / "settings.json", json.dumps({**self.settings(), key: value}, ensure_ascii=False))
             self.touch("settings", "settings")
 
     def mcp(self) -> list:

@@ -13,6 +13,42 @@ MAX_LOG = 4_000_000
 NAME = re.compile(r"[^A-Za-z0-9_.-]+")
 
 
+def _killpg(p):
+    import signal
+    try:
+        os.killpg(p.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+async def run_cmd(command: str, cwd, env: dict, timeout: float, on_out=None) -> tuple:
+    """(exit code, or None on timeout, and the output bytes). Its own process group: a timeout or a stop kills every child, not only the shell."""
+    p = await asyncio.create_subprocess_shell(command, cwd=cwd, env=env, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
+                                              stderr=asyncio.subprocess.STDOUT, start_new_session=True)
+    buf = bytearray()
+
+    async def pump():
+        while chunk := await p.stdout.read(8192):
+            buf.extend(chunk)
+            if len(buf) > 8 << 20:
+                buf[1 << 20:len(buf) - (3 << 20)] = "\n[…вывод обрезан…]\n".encode()
+            if on_out:
+                on_out(chunk)
+        await p.wait()
+    try:
+        await asyncio.wait_for(pump(), timeout)
+    except asyncio.TimeoutError:
+        _killpg(p)
+        return None, bytes(buf)
+    except BaseException:
+        _killpg(p)
+        raise
+    finally:
+        if p.returncode is None:
+            _killpg(p)
+    return p.returncode, bytes(buf)
+
+
 def shell_env(store) -> dict:
     env = {**os.environ, "HOME": str(store.workspace), "MIRAGE_FILES": str(store.files_dir), "TERM": "dumb", "GIT_TERMINAL_PROMPT": "0"}
     for k, v in (("GIT_AUTHOR_NAME", "Mirage"), ("GIT_AUTHOR_EMAIL", "mirage@localhost"), ("GIT_COMMITTER_NAME", "Mirage"), ("GIT_COMMITTER_EMAIL", "mirage@localhost")):
@@ -66,13 +102,15 @@ class Shells:
     def running(self, sid: str) -> bool:
         return sid in self.procs
 
+    redact = staticmethod(lambda t: t)
+
     async def start(self, sid: str, command: str, cwd: Path, chat_id: str | None, extra_env: dict | None = None) -> dict:
         sid = NAME.sub("-", sid or "").strip("-")[:40] or f"sh{len(self.meta) + 1}"
         if sid in self.procs:
             raise ValueError(f"Сессия {sid} уже работает; останови её через shell_kill или выбери другое имя")
         cwd.mkdir(parents=True, exist_ok=True)
         lp = self.log(sid)
-        lp.write_bytes(f"$ {command}\n".encode())
+        lp.write_bytes(self.redact(f"$ {command}\n").encode())
         p = await asyncio.create_subprocess_shell(command, cwd=cwd, env={**shell_env(self.store), **(extra_env or {})}, stdin=asyncio.subprocess.PIPE,
                                                   stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT, start_new_session=True)
         self.procs[sid] = p
@@ -82,14 +120,22 @@ class Shells:
         return self.meta[sid]
 
     async def _pump(self, sid, p):
-        lp = self.log(sid)
+        lp, rest = self.log(sid), b""
+
+        def put(data: bytes):
+            if data:
+                with lp.open("ab") as f:
+                    f.write(self.redact(data.decode(errors="replace")).encode())
         try:
             while True:
                 chunk = await p.stdout.read(8192)
                 if not chunk:
+                    put(rest)
                     break
-                with lp.open("ab") as f:
-                    f.write(chunk)
+                rest += chunk
+                cut = rest.rfind(b"\n") + 1 if len(rest) < 65536 else len(rest)  # whole lines: a secret split between chunks is still found
+                put(rest[:cut])
+                rest = rest[cut:]
                 if lp.stat().st_size > MAX_LOG:
                     data = lp.read_bytes()[-MAX_LOG // 2:]
                     lp.write_bytes("[...начало лога обрезано...]\n".encode() + data)

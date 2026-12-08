@@ -24,6 +24,7 @@ from .scheduler import Scheduler
 from . import bots
 from . import remote as remote_mod
 from .store import Store, new_id, now_ms, safe_rel
+from .tools import strict
 
 logging.basicConfig(level=logging.INFO)
 store: Store = None  # type: ignore
@@ -319,19 +320,39 @@ async def chat_create(req: Request, _: str = Depends(auth)):
 
 
 @app.get("/api/vault")
-def vault_list(_: str = Depends(auth)):
+def vault_list(who: str = Depends(auth)):
+    if who != "admin" and strict(store):
+        raise HTTPException(403, "Усиленный уровень безопасности: сейф виден только в веб-панели")
     return runner.vault.list()
 
 
+@app.get("/api/vault/audit")
+def vault_audit(n: int = 200, _: str = Depends(admin)):
+    return runner.vault.audit_log(min(max(n, 1), 2000))
+
+
+@app.put("/api/settings/security")
+def security(body: dict = Body(...), _: str = Depends(admin)):
+    """Only from the web panel: a phone, a PC token or the agent itself cannot lower the security level."""
+    level = body.get("level", store.settings().get("securityLevel") or "standard")
+    if level not in ("standard", "strict"):
+        raise HTTPException(400, "level: standard или strict")
+    store.set_protected("securityLevel", level)
+    if "hostShell" in body:
+        store.set_protected("hostShell", bool(body["hostShell"]) and level != "strict")
+    s = store.settings()
+    return {"securityLevel": s.get("securityLevel"), "hostShell": bool(s.get("hostShell"))}
+
+
 @app.put("/api/vault/{eid}")
-def vault_put(eid: str, body: dict = Body(...), _: str = Depends(auth)):
+def vault_put(eid: str, body: dict = Body(...), _: str = Depends(admin)):
     if not (body.get("name") or "").strip():
         raise HTTPException(400, "Нужно имя")
     return runner.vault.put({**body, "id": eid, "name": body["name"].strip()}, now_ms())
 
 
 @app.delete("/api/vault/{eid}")
-def vault_delete(eid: str, _: str = Depends(auth)):
+def vault_delete(eid: str, _: str = Depends(admin)):
     runner.vault.delete(eid)
     return {"ok": True}
 
@@ -880,9 +901,9 @@ async def inbox_answer(iid: str, body: dict = Body(...), _: str = Depends(auth))
         sched.save({"enabled": on}, act["task"])
         note = " Автоматизация включена." if on else " Автоматизация осталась выключенной."
     bots.close(store, iid, "done", ans)
-    if act.get("type") == "pc_exec":
+    if act.get("type") in ("pc_exec", "host_exec", "ssh_exec"):
         if ans.casefold() == "выполнить":
-            asyncio.create_task(_approved_pc_exec(it, act))
+            asyncio.create_task(_approved_exec(it, act))
             return {"ok": True}
         note = " Команду не выполняй и не пытайся обойти подтверждение."
     if it.get("chat_id") and store.chat(it["chat_id"]) is not None:
@@ -890,13 +911,29 @@ async def inbox_answer(iid: str, body: dict = Body(...), _: str = Depends(auth))
     return {"ok": True}
 
 
-async def _approved_pc_exec(it: dict, act: dict):
+async def _approved_exec(it: dict, act: dict):
+    kind, where = act["type"], act.get("machine") or ""
     try:
-        out = runner.redact(await runner.remote.run(act["machine"], act["command"], act.get("cwd") or "", 600))
+        if kind == "pc_exec":
+            out = await runner.remote.run(where, act["command"], act.get("cwd") or "", 600)
+        elif kind == "ssh_exec":
+            from .vault import ssh_run
+            e = runner.vault.get(where)
+            if not e:
+                raise ValueError(f"в сейфе нет записи «{where}»")
+            runner.vault.audit(e.get("name") or where, "ssh_exec (подтверждено)")
+            out = await ssh_run(e, act["command"], 600, runner.vault.root / "ssh_known_hosts")
+        else:
+            from .devin_tools import ws_path
+            from .shells import run_cmd, shell_env
+            code, b = await run_cmd(act["command"], ws_path(store, act.get("cwd") or ""), shell_env(store), config.SHELL_TIMEOUT)
+            out = ("Таймаут" if code is None else f"exit {code}") + "\n" + b.decode(errors="replace")
+        out = runner.redact(out)
     except Exception as e:
         out = f"Не выполнилась: {e}"
+    place = {"pc_exec": f"на «{where}»", "ssh_exec": f"по SSH на «{where}»", "host_exec": "на сервере вне VM"}[kind]
     if it.get("chat_id") and store.chat(it["chat_id"]) is not None:
-        runner.send(it["chat_id"], f"Пользователь подтвердил команду на «{act['machine']}»: `{act['command']}`. Результат:\n```\n{out[-6000:]}\n```")
+        runner.send(it["chat_id"], f"Пользователь подтвердил команду {place}: `{act['command']}`. Результат:\n```\n{out[-6000:]}\n```")
 
 
 @app.post("/api/inbox/{iid}/snooze")

@@ -362,6 +362,7 @@ class Runner:
         self.browser.redact = lambda t: redact(t, self.vault)
         self.redact = lambda t: redact(t, self.vault)
         self.shells = Shells(store)
+        self.shells.redact = lambda t: redact(t, self.vault)
         self.shells.on_exit = self._shell_exit
         self.halt: set[str] = set()
         self.pending: dict = {}
@@ -931,26 +932,33 @@ class Runner:
         jroot = (self.store.chat(chat_id) or {}).get("workspaceRoot")
         st = Jail(self.store, jroot, self.store.root / "vm-layers" / chat_id) if jroot else self.store  # a sub-agent in a worktree sees only that folder
         async with AsyncExitStack() as stack:
-            tools = build_tools(st)
+            vault = bots.ScopedVault(self.vault, prof.get("secrets"), prof.get("name") or prof["id"]) if prof and prof.get("bot") else self.vault
+            from .tools import strict
+            if vault is self.vault and strict(self.store):  # enhanced level: a secret given to a bot is that bot's only
+                owned = {str(x).casefold() for b in bots.bots(s) for x in (b.get("secrets") or [])}
+                vault = bots.ScopedVault(self.vault, [e["name"] for e in self.vault.list() if e["name"].casefold() not in owned and (e.get("id") or "").casefold() not in owned])
+            bot_id = prof.get("id") if prof and prof.get("bot") else None
+
+            async def ask_exec(kind, target, command, cwd):
+                title = {"pc": f"Команда на компьютере «{target}»", "host": "Команда на сервере Mevin вне VM", "ssh": f"Команда на сервере «{target}» по SSH"}[kind]
+                it = bots.add(self.store, bot_id, chat_id, "permission", title, f"```\n{command}\n```" + (f"\nПапка: {cwd}" if cwd else ""),
+                              ["Выполнить", "Отклонить"], "", action={"type": kind + "_exec", "machine": target, "command": command, "cwd": cwd})
+                why = {"pc": "может удалить или перезапустить что-то на реальной машине", "host": "выполняется вне VM, с доступом к данным Mevin",
+                       "ssh": "может удалить или перезапустить что-то на удалённом сервере"}[kind]
+                return (f"Команда {why}, поэтому отправлена пользователю на подтверждение (id {it['id']} в «Нужно вам»). "
+                        "Результат придёт сообщением в этот чат после его решения. Не повторяй команду и не обходи подтверждение.")
+            tools = build_tools(st, vault, ask_exec)
             if prof:
                 tools.append(agent_memory_tool(self.store, prof["id"]))
-            vault = bots.ScopedVault(self.vault, prof.get("secrets")) if prof and prof.get("bot") else self.vault
             mtools, mnames = await mcp_tools.load(stack, bots.scoped_mcp(self.store.mcp(), prof))
             tools += mtools
             if s.get("browserTool", True):
                 tools += browser_tools(self.browser, chat_id, vault)
             if s.get("sshTool", True) and not jroot:
-                tools += vault_tools(vault, self.store)
+                tools += vault_tools(vault, self.store, ask_exec)
                 from .remote import remote_tools
                 from .remote import pcs
-
-                async def confirm(machine, command, cwd):
-                    it = bots.add(self.store, prof.get("id") if prof and prof.get("bot") else None, chat_id, "permission", f"Команда на компьютере «{machine}»",
-                                  f"```\n{command}\n```" + (f"\nПапка: {cwd}" if cwd else ""), ["Выполнить", "Отклонить"], "",
-                                  action={"type": "pc_exec", "machine": machine, "command": command, "cwd": cwd})
-                    return (f"Команда может удалить или перезапустить что-то на реальной машине, поэтому отправлена пользователю на подтверждение (id {it['id']} в «Нужно вам»). "
-                            "Результат придёт сообщением в этот чат после его решения. Не повторяй команду и не обходи подтверждение.")
-                tools += remote_tools(self.remote, self.redact, lambda: pcs(self.store), confirm)
+                tools += remote_tools(self.remote, self.redact, lambda: pcs(self.store), lambda m, c, cwd: ask_exec("pc", m, c, cwd))
             from .code import code_tools
             ct = code_tools(st, self.remote if s.get("sshTool", True) else None, shell=s.get("shellTool", True))  # jailed: PC builds/tests only
             tools += ct
@@ -963,7 +971,7 @@ class Runner:
                 tools.append(AskUser())
                 tools += bots.bot_tools(self.store, self.sched, prof, chat_id)
             if s.get("sessionTools", True):
-                tools += session_tools(self, chat_id, depth, shell=s.get("shellTool", True) and not jroot)
+                tools += session_tools(self, chat_id, depth, shell=s.get("shellTool", True) and not jroot, vault=vault, confirm=ask_exec)
             if self.sched and s.get("scheduleTool", True) and depth == 0:
                 tools += task_tools(self.sched, s.get("agents") or [], prof)
             by = {t.name: t for t in tools}

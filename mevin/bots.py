@@ -81,8 +81,8 @@ def scoped_mcp(servers: list, prof: dict | None) -> list:
 class ScopedVault:
     """The vault as a bot sees it: only the entries it was given (all of them when the list is not set)."""
 
-    def __init__(self, vault, allowed):
-        self.v, self.allowed = vault, None if allowed is None else {str(a).casefold() for a in allowed}
+    def __init__(self, vault, allowed, who: str = ""):
+        self.v, self.allowed, self.who = vault, None if allowed is None else {str(a).casefold() for a in allowed}, who
 
     def ok(self, e) -> bool:
         return self.allowed is None or bool(e) and ((e.get("name") or "").casefold() in self.allowed or (e.get("id") or "").casefold() in self.allowed)
@@ -95,7 +95,10 @@ class ScopedVault:
         return e if e and self.ok(e) else None
 
     def secrets(self):
-        return self.v.secrets()
+        return self.v.secrets()  # redaction hides every secret, not only this bot's
+
+    def audit(self, entry, use, who=""):
+        return self.v.audit(entry, use, who or self.who)
 
     def __getattr__(self, k):
         return getattr(self.v, k)

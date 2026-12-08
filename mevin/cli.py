@@ -212,6 +212,27 @@ def cmd_doctor(a) -> int:
     return 0
 
 
+def cmd_vault(a) -> int:
+    """Own vault key outside the data folder: a stolen data folder no longer opens the vault."""
+    from .vault import rekey
+    if not os.environ.get("MEVIN_DATA"):
+        print("Нет MEVIN_DATA: сначала mevin setup")
+        return 1
+    kf = Path(a.key_file).expanduser().resolve()
+    data = Path(os.environ["MEVIN_DATA"]).resolve()
+    if kf.is_relative_to(data):
+        print(f"Ключ должен лежать вне папки данных {data}")
+        return 1
+    n = rekey(data, kf)
+    lines = [x for x in (ENV_FILE.read_text().splitlines() if ENV_FILE.is_file() else []) if not x.startswith("MEVIN_VAULT_KEY_FILE=")]
+    ENV_FILE.write_text("\n".join(lines + [f"MEVIN_VAULT_KEY_FILE={kf}"]) + "\n")
+    old = data / "vault.key"
+    if old.exists():
+        old.unlink()
+    print(f"Сейф перешифрован своим ключом {kf} (записей: {n}), путь записан в {ENV_FILE}. Перезапустите Mevin.")
+    return 0
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="mevin", description="Mevin — свой ИИ-агент: веб-панель, телефон, ПК, MCP, навыки, боты.")
     ap.add_argument("--version", action="version", version=f"mevin {__version__}")
@@ -249,6 +270,10 @@ def main(argv=None) -> int:
     p = sub.add_parser("pc", help="агент ПК (то же, что mevin_pc.py)", add_help=False)
     p.add_argument("rest", nargs=argparse.REMAINDER)
     p.set_defaults(fn=cmd_pc)
+    p = sub.add_parser("vault", help="сейф: перешифровать своим ключом вне папки данных")
+    p.add_argument("action", choices=["rekey"])
+    p.add_argument("--key-file", required=True, help="файл ключа, например /etc/mevin/vault.key")
+    p.set_defaults(fn=cmd_vault)
     p = sub.add_parser("doctor", help="что установлено")
     p.set_defaults(fn=cmd_doctor)
     a = ap.parse_args(argv)
