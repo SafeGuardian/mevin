@@ -133,7 +133,10 @@ class Shells:
                     put(rest)
                     break
                 rest += chunk
-                cut = rest.rfind(b"\n") + 1 if len(rest) < 65536 else len(rest) - 8192  # whole lines, or keep an overlap: a secret split between chunks is still found
+                cut = rest.rfind(b"\n") + 1  # whole lines: a secret split between chunks is still found
+                if len(rest) >= 65536:  # an endless line: cut at a space well before the end, so a secret (no spaces) stays whole
+                    sp = max(rest.rfind(b" ", 0, len(rest) - 8192), rest.rfind(b"\t", 0, len(rest) - 8192))
+                    cut = max(cut, sp + 1 if sp >= 0 else len(rest) - 8192)
                 put(rest[:cut])
                 rest = rest[cut:]
                 if lp.stat().st_size > MAX_LOG:
