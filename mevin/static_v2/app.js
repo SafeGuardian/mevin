@@ -766,19 +766,20 @@ async function schedulePage() {
 async function enginesPage() {
   try {
     const {available,config}=await api("/api/ops/config");
-    const names={tasks:"Реестр задач",events:"События",workflows:"Workflow",artifacts:"Артефакты",inspector:"Инспектор инструментов",observability:"Метрики",permissions:"Разрешения профилей",providers:"Лимиты провайдеров",data_policy:"Политика модельных адресов",benchmark:"Бенчмарк",backup:"Резервирование",memory:"Память v2"};
+    const names={tasks:"Реестр задач",events:"События",workflows:"Workflow",artifacts:"Артефакты",inspector:"Инспектор инструментов",observability:"Метрики",permissions:"Разрешения профилей",providers:"Лимиты провайдеров",data_policy:"Политика модельных адресов",benchmark:"Бенчмарк",backup:"Резервирование",memory:"Память v2",sharding:"Шардирование SQLite"};
     const conf={...config,modules:{...(config.modules||{})}};
     const toggles=available.map(k=>'<label class="row" style="padding:6px 0"><input type="checkbox" data-engine="'+esc(k)+'" '+(conf.modules[k]?"checked":"")+'><span>'+esc(names[k]||k)+'</span><span class="grow"></span><span class="muted small">'+esc(k)+'</span></label>').join("");
     page("Дополнительные движки","Независимые модули, выключенные по умолчанию. Управление администратором.",
       '<details class="card"><summary><b>Конфигурация модулей</b></summary>'+toggles+
       '<label class="field"><span>Точные списки инструментов по ID профиля (JSON)</span><textarea id="ePerm">'+esc(JSON.stringify(conf.permissions||{},null,2))+'</textarea></label>'+
+      '<label class="field"><span>Целевой размер шарда (МиБ)</span><input type="number" min="1" max="1024" id="eShardSize" value="'+esc(conf.shardMiB||64)+'"></label>'+
       '<label class="field"><span>Разрешённые base URL (JSON)</span><textarea id="eUrls">'+esc(JSON.stringify(conf.endpoints||[],null,2))+'</textarea></label>'+
       '<label class="field"><span>Лимиты по base URL (JSON: concurrency, dailyCalls)</span><textarea id="eLimits">'+esc(JSON.stringify(conf.providerLimits||{},null,2))+'</textarea></label>'+
       '<p class="muted small">Permissions отключает обычные device-токены; сначала настройте списки инструментов.</p>'+
       '<button class="btn primary" id="eSave">Сохранить</button></details><div class="card"><div class="row" style="flex-wrap:wrap" id="eActions"></div><div id="eRows" style="margin-top:12px"></div></div>');
     $("#eSave").onclick=async()=>{try{const mods=Object.fromEntries($$("[data-engine]").map(x=>[x.dataset.engine,x.checked]));
       if(mods.permissions&&!conf.modules.permissions&&!confirm("Включение Permission Engine ограничит инструменты и отключит обычные device-токены. Продолжить?"))return;
-      await api("/api/ops/config",{method:"PUT",body:{modules:mods,permissions:JSON.parse($("#ePerm").value),endpoints:JSON.parse($("#eUrls").value),providerLimits:JSON.parse($("#eLimits").value)}});toast("Сохранено");enginesPage();}catch(e){toast(e.message);}};
+      await api("/api/ops/config",{method:"PUT",body:{modules:mods,shardMiB:Number($("#eShardSize").value),permissions:JSON.parse($("#ePerm").value),endpoints:JSON.parse($("#eUrls").value),providerLimits:JSON.parse($("#eLimits").value)}});toast("Сохранено");enginesPage();}catch(e){toast(e.message);}};
     const buttons=$("#eActions"),out=$("#eRows");
     const button=(label,fn,root=buttons,primary=false)=>{const b=document.createElement("button");b.className="btn sm"+(primary?" primary":"");b.textContent=label;b.onclick=async()=>{try{await fn();}catch(e){toast(e.message);}};root.append(b);return b;};
     const card=(title,subtitle)=>{const e=document.createElement("div");e.className="card";const h=document.createElement("b");h.textContent=title;e.append(h);if(subtitle){const p=document.createElement("div");p.className="muted small";p.textContent=subtitle;e.append(p);}out.append(e);return e;};
@@ -840,6 +841,7 @@ async function enginesPage() {
     if(conf.modules.workflows){button("Сценарии",workflows);button("Запуски",runs);}
     if(conf.modules.artifacts)button("Артефакты",artifacts);
     if(conf.modules.memory)button("Память",memory);
+    button("SQLite",async()=>show(await api("/api/ops/shards")));
     if(conf.modules.providers)button("Провайдеры",()=>simple("providers",r=>[r.endpoint,r.calls+"/"+r.dailyCalls+" запросов · активных "+r.active+"/"+r.concurrency]));
     if(conf.modules.inspector)button("Инспектор",async()=>{const rs=await api("/api/ops/inspector");out.innerHTML="";for(const [id,r] of Object.entries(rs)){const c=card(r.profile,id+" · "+new Date(r.at).toLocaleString("ru-RU"));detail(c,r.tools);}});
     if(conf.modules.observability)button("Метрики",()=>simple("metrics",r=>[r.tool+" · "+r.status,r.count+" вызовов · среднее "+Math.round(r.total_ms/Math.max(r.count,1))+" мс"]));

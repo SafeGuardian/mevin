@@ -16,7 +16,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 MODULES = ("tasks", "events", "workflows", "artifacts", "inspector", "observability",
-           "permissions", "providers", "data_policy", "benchmark", "backup", "memory")
+           "permissions", "providers", "data_policy", "benchmark", "backup", "memory", "sharding")
 PRIORITIES = ("P0", "P1", "P2", "P3")
 STATES = ("open", "waiting", "done", "cancelled")
 LIMIT = 2000
@@ -55,7 +55,7 @@ def enabled(store, name):
     return settings(store).get("modules", {}).get(name) is True
 
 def validate_config(body):
-    if not isinstance(body, dict) or set(body) - {"modules", "permissions", "endpoints", "providerLimits"}:
+    if not isinstance(body, dict) or set(body) - {"modules", "permissions", "endpoints", "providerLimits", "shardMiB"}:
         raise ValueError("Unknown configuration field")
     mods = body.get("modules", {})
     if not isinstance(mods, dict) or any(k not in MODULES or type(v) is not bool for k, v in mods.items()):
@@ -84,13 +84,17 @@ def validate_config(body):
         if type(n) is not int or type(q) is not int or not 1 <= n <= 16 or not 1 <= q <= 100000:
             raise ValueError("Provider limits out of range")
         out[endpoint(url)] = {"concurrency": n, "dailyCalls": q}
+    size=body.get("shardMiB",64)
+    if type(size) is not int or not 1<=size<=1024:
+        raise ValueError("Shard target must be 1–1024 MiB")
     return {"modules": {k: mods.get(k, False) for k in MODULES}, "permissions": permissions,
-            "endpoints": endpoints, "providerLimits": out}
+            "endpoints": endpoints, "providerLimits": out, "shardMiB":size}
 
 class Engines:
     def __init__(self, store):
         self.store = store
         self._db = None
+        self._shards = None
         self.inspect = {}
         self.active = {}
         self.changed = asyncio.Condition()
@@ -123,40 +127,69 @@ class Engines:
                 self._db = db
             return self._db
 
+    @property
+    def shards(self):
+        from .shards import Shards
+        with self.store.lock:
+            if self._shards is None:
+                self._shards=Shards(self.store.root,self.db)
+            return self._shards
+
     def close(self):
         with self.store.lock:
+            if self._shards is not None:
+                self._shards.close()
+                self._shards=None
             if self._db is not None:
                 self._db.close()
                 self._db = None
 
     def put(self, kind, key, body, unique=False):
         data = dump(body)
-        if len(data.encode()) > 65536:
+        size=len(data.encode())
+        if size > 65536:
             raise ValueError("Record too large")
         with self.store.lock:
-            db = self.db
-            old = db.execute("SELECT 1 FROM records WHERE kind=? AND id=?", (kind, key)).fetchone()
-            if old and unique:
+            sh=self.shards
+            db=sh.locate(kind,key)
+            if db is not None and unique:
                 return False
-            if not old and db.execute("SELECT count(*) FROM records WHERE kind=?", (kind,)).fetchone()[0] >= LIMIT:
-                raise ValueError(f"{kind} limit reached; archive records before adding more")
+            if db is None:
+                if sh.count(kind)>=LIMIT:
+                    raise ValueError(f"{kind} limit reached; archive records before adding more")
+                db,_=sh.target(kind,key,self.on("sharding"),settings(self.store).get("shardMiB",64)*1024**2,size)
+            if db is not self.db and self.db.in_transaction:
+                raise RuntimeError("Cross-database write in primary transaction")
             db.execute("INSERT INTO records VALUES(?,?,?,?) ON CONFLICT(kind,id) DO UPDATE SET body=excluded.body",
-                       (kind, key, data, now()))
+                       (kind,key,data,now()))
             return True
 
-    def get(self, kind, key):
+    def get(self,kind,key):
         with self.store.lock:
-            row = self.db.execute("SELECT body FROM records WHERE kind=? AND id=?", (kind, key)).fetchone()
+            db=self.shards.locate(kind,key)
+            row=db.execute("SELECT body FROM records WHERE kind=? AND id=?",(kind,key)).fetchone() if db is not None else None
             return json.loads(row[0]) if row else None
 
-    def list(self, kind):
+    def list(self,kind):
         with self.store.lock:
-            return [json.loads(r[0]) for r in self.db.execute(
-                "SELECT body FROM records WHERE kind=? ORDER BY created DESC LIMIT ?", (kind, LIMIT))]
+            return [json.loads(r["body"]) for r in self.shards.rows(kind,LIMIT)]
 
-    def delete(self, kind, key):
+    def delete(self,kind,key):
         with self.store.lock:
-            return bool(self.db.execute("DELETE FROM records WHERE kind=? AND id=?", (kind, key)).rowcount)
+            db=self.shards.locate(kind,key)
+            if db is None:
+                return False
+            if db is not self.db and self.db.in_transaction:
+                raise RuntimeError("Cross-database delete in primary transaction")
+            return bool(db.execute("DELETE FROM records WHERE kind=? AND id=?",(kind,key)).rowcount)
+
+    def shard_status(self):
+        with self.store.lock:
+            if self._db is None and not (self.store.root/"operations.db").exists():
+                files=[]
+            else:
+                files=self.shards.status()
+            return {"enabled":self.on("sharding"),"targetMiB":settings(self.store).get("shardMiB",64),"files":files}
 
     def task(self, body, key=None, owner=None, chat=None):
         self.require("tasks")
