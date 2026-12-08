@@ -2,7 +2,8 @@
 import asyncio
 import json
 import time
-from fastapi import APIRouter, Body, Depends, HTTPException, Request
+from fastapi import APIRouter, Body, Depends, HTTPException, Request, Query
+from urllib.parse import quote
 from fastapi.responses import Response
 
 from . import llm
@@ -39,14 +40,21 @@ def router_for(get, admin):
         return conf
 
     @router.get("/records/{kind}")
-    def records(kind: str):
+    def records(kind: str, q: str = "", state: str = "", priority: str = "", owner: str | None = None,
+                limit: int = Query(100,ge=1,le=200),offset: int = Query(0,ge=0,le=2000)):
         e, _ = get()
         mod = {"task":"tasks", "event":"events", "workflow":"workflows", "workflow_run":"workflows",
                "artifact":"artifacts", "benchmark":"benchmark", "memory":"memory"}.get(kind)
         if not mod:
             raise HTTPException(404, "Unknown record type")
         run(e.require, mod)
-        return e.list(kind)
+        if kind=="task":
+            return run(e.task_query,owner,state,priority,q,limit,offset)
+        rows=e.list(kind)
+        if q:
+            q=q[:500].casefold()
+            rows=[r for r in rows if q in dump(r).casefold()]
+        return rows[offset:offset+limit]
 
     @router.put("/tasks/{key}")
     def task(key: str, body: dict = Body(...)):
@@ -118,7 +126,7 @@ def router_for(get, admin):
         e, _ = get()
         item, data = run(e.artifact, key)
         return Response(data, media_type="application/octet-stream", headers={
-            "Content-Disposition": f'attachment; filename="{item["id"]}.bin"',
+            "Content-Disposition": f"attachment; filename=\"{item['id']}.bin\"; filename*=UTF-8''{quote(item['name'],safe='')}",
             "X-Content-Type-Options": "nosniff", "Cache-Control": "no-store"})
 
     @router.delete("/artifacts/{key}")

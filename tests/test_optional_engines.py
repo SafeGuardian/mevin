@@ -207,3 +207,18 @@ def test_control_plane_not_device_scope(client):
     assert client.get("/api/chats",headers=h).status_code==403
     assert client.post("/api/login",json={"password":"pw"}).status_code==200
     assert client.get("/api/chats").status_code==200
+
+
+def test_task_filters_and_artifact_tool(tmp_path):
+    st,e=make(tmp_path,tasks=True,artifacts=True)
+    e.task({"title":"Low","priority":"P3"},owner="a")
+    e.task({"title":"Urgent","priority":"P1"},owner="a")
+    e.task({"title":"Other","priority":"P0"},owner="b")
+    assert [x["title"] for x in e.task_query("a")]==["Urgent","Low"]
+    if hasattr(os,"O_NOFOLLOW"):
+        (st.workspace/"r.txt").write_text("file")
+        tools={t.name:t for t in e.artifact_tools("a","c",st.workspace)}
+        import json
+        result=json.loads(asyncio.run(tools["artifact_capture"].run({"path":"r.txt"})))
+        assert result["owner"]=="a" and result["chat"]=="c"
+        assert e.artifact(result["id"])[1]==b"file"

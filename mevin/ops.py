@@ -184,6 +184,17 @@ class Engines:
             self.put("task", key, task)
             return task
 
+    def task_query(self,owner=None,state=None,priority=None,q="",limit=50,offset=0):
+        self.require("tasks")
+        if (state and state not in STATES) or (priority and priority not in PRIORITIES):
+            raise ValueError("Invalid state or priority")
+        q=bounded(q,500,"query",True).casefold()
+        rows=[t for t in self.list("task") if (owner is None or t["owner"]==owner)
+              and (not state or t["state"]==state) and (not priority or t["priority"]==priority)
+              and (not q or q in (t["title"]+" "+t["details"]+" "+t["source"]).casefold())]
+        rows.sort(key=lambda x:(x["state"] in ("done","cancelled"),x["priority"],x["due"] or "9999-12-31",-x["updated"]))
+        return rows[max(0,offset):max(0,offset)+max(1,min(limit,200))]
+
     def task_tools(self, profile, chat):
         if not self.on("tasks"):
             return []
@@ -195,15 +206,24 @@ class Engines:
             key = hashlib.sha256(dump([owner, source]).encode()).hexdigest()
             return dump(self.task(a, key, owner, chat))
         async def records(a):
-            self.require("tasks")
-            return dump([x for x in self.list("task") if x["owner"] == owner][:50])
+            return dump(self.task_query(owner,a.get("state"),a.get("priority"),a.get("query","")))
+        async def update(a):
+            key=bounded(a.get("id"),128,"task id")
+            old=self.get("task",key)
+            if not old or old["owner"]!=owner:
+                raise PermissionError("Task unavailable to this profile")
+            return dump(self.task({k:v for k,v in a.items() if k!="id" and k!="source"},key,owner,chat))
         return [
             make_tool("task_record", "Record/update an obligation for your own profile. Stable source identifies the obligation; no command is executed.",
                       {"title": P("string", "Task title"), "source": P("string", "Stable source identifier"),
                        "details": P("string", "What is needed"), "priority": P("string", "P0/P1/P2/P3"),
                        "state": P("string", "open/waiting/done/cancelled"), "due": P("string", "YYYY-MM-DD or empty")},
                       ["title", "source"], record),
-            make_tool("task_records", "List your own profile's recent obligations.", {}, [], records)]
+            make_tool("task_records", "List your own profile's obligations, sorted by priority and due date.",
+                      {"state":P("string","Filter by state"),"priority":P("string","Filter by priority"),"query":P("string","Search")}, [], records),
+            make_tool("task_update","Update an existing obligation owned by your profile.",
+                      {"id":P("string","Task ID"),"state":P("string","New state"),"priority":P("string","Priority"),
+                       "title":P("string","Title"),"details":P("string","Details"),"due":P("string","Date")},["id"],update)]
 
     def permission(self, profile, tool):
         if self.on("workflows") and tool in {"schedule_task","disable_task","bot_automation"}:
@@ -357,7 +377,7 @@ class Engines:
         from .ops_workflow import finish
         finish(self,chat.get("workflowRun"),chat.get("workflowNode"),chat.get("id"),status)
 
-    def capture(self, relative):
+    def capture(self, relative, owner="admin", chat="", workspace=None):
         self.require("artifacts")
         rel = bounded(relative, 1024, "workspace path")
         parts = rel.split("/")
@@ -368,7 +388,7 @@ class Engines:
             raise ValueError("Unsupported artifact type")
         if not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_DIRECTORY"):
             raise ValueError("Artifact capture requires no-follow filesystem support")
-        fd = os.open(self.store.workspace, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        fd = os.open(workspace or self.store.workspace, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             for part in parts[:-1]:
                 new = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
@@ -399,12 +419,26 @@ class Engines:
             try:
                 with os.fdopen(os.open(out, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600), "wb") as target:
                     target.write(data)
-                item = {"id": key, "name": parts[-1], "size": len(data), "sha256": hashlib.sha256(data).hexdigest(), "at": now()}
+                item = {"id": key, "name": parts[-1], "size": len(data), "sha256": hashlib.sha256(data).hexdigest(), "at": now(), "owner":owner,"chat":chat}
                 self.put("artifact", key, item)
             except BaseException:
                 out.unlink(missing_ok=True)
                 raise
         return item
+
+    def artifact_tools(self,profile,chat,workspace):
+        if not self.on("artifacts"):
+            return []
+        from .tools import P,make_tool
+        owner=profile or "main"
+        async def capture(a):
+            return dump(await asyncio.to_thread(self.capture,a.get("path"),owner,chat,workspace))
+        async def records(a):
+            self.require("artifacts")
+            return dump([x for x in self.list("artifact") if x.get("owner")==owner and x.get("chat")==chat][:50])
+        return [make_tool("artifact_capture","Register a generated workspace file as a downloadable artifact.",
+                          {"path":P("string","Path relative to your workspace")},["path"],capture),
+                make_tool("artifact_records","List artifacts registered in this chat.",{},[],records)]
 
     def artifact(self, key):
         self.require("artifacts")
@@ -467,16 +501,11 @@ class Engines:
 
     def memory_search(self, owner, query):
         self.require("memory")
-        words = set(re.findall(r"\w+", bounded(query, 500, "query").casefold()))
-        today = datetime.now(timezone.utc).date().isoformat()
-        ranked = []
-        for m in self.list("memory"):
-            if m["owner"] != owner or (m["expires"] and m["expires"] < today):
-                continue
-            hits = len(words & set(re.findall(r"\w+", (m["text"]+" "+m["source"]).casefold())))
-            if hits:
-                ranked.append((hits, m["at"], m))
-        return [m for _, _, m in sorted(ranked, key=lambda x: (x[0],x[1]), reverse=True)[:20]]
+        from .ops_memory import rank
+        query=bounded(query,500,"query")
+        today=datetime.now(timezone.utc).date().isoformat()
+        records=[m for m in self.list("memory") if m["owner"]==owner and (not m["expires"] or m["expires"]>=today)]
+        return rank(records,query)
 
     def memory_tools(self, profile):
         if not self.on("memory"):

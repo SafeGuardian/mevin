@@ -1023,6 +1023,7 @@ class Runner:
             if not jroot:
                 tools += self.engines.task_tools(profile_id, chat_id)
                 tools += self.engines.memory_tools(profile_id)
+            tools += self.engines.artifact_tools(profile_id,chat_id,st.workspace)
             self.engines.catalog(chat_id, profile_id, tools)
             tools = [t for t in tools if self.engines.permission(profile_id, t.name)]
             by = {t.name: t for t in tools}
