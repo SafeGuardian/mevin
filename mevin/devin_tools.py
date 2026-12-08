@@ -160,7 +160,7 @@ def session_tools(runner, chat_id: str, depth: int = 0, shell: bool = True, vaul
         if not in_vm and not host_shell_ok(store):
             if a.get("secrets") or confirm is None:
                 return HOST_DENIED
-            return await confirm("host", "", a["command"], a.get("cwd", ""))
+            return await confirm("host", "", a["command"], a.get("cwd", ""), session=a.get("id") or "new")
         command, env = a["command"], secret_env(vault, a.get("secrets"), "shell_start")
         if in_vm:
             from .vm import vm_command, vm_guard

@@ -931,8 +931,13 @@ async def _approved_exec(it: dict, act: dict):
             from .tools import STRICT_DENIED, strict
             if strict(store):
                 raise ValueError(STRICT_DENIED)
-            code, b = await run_cmd(act["command"], ws_path(store, act.get("cwd") or ""), shell_env(store), config.SHELL_TIMEOUT)
-            out = ("Таймаут" if code is None else f"exit {code}") + "\n" + b.decode(errors="replace")
+            if act.get("session"):
+                m = await runner.shells.start("" if act["session"] == "new" else act["session"], act["command"], ws_path(store, act.get("cwd") or ""),
+                                              it.get("chat_id"), shell_env(store))
+                out = f"Сессия {m['id']} запущена (pid {m['pid']}), читай её shell_output."
+            else:
+                code, b = await run_cmd(act["command"], ws_path(store, act.get("cwd") or ""), shell_env(store), config.SHELL_TIMEOUT)
+                out = ("Таймаут" if code is None else f"exit {code}") + "\n" + b.decode(errors="replace")
         out = runner.redact(out)
     except Exception as e:
         out = f"Не выполнилась: {e}"
