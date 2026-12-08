@@ -936,7 +936,7 @@ async def _approved_exec(it: dict, act: dict):
         out = runner.redact(out)
     except Exception as e:
         out = f"Не выполнилась: {e}"
-    place = {"pc_exec": f"на «{where}»", "ssh_exec": f"по SSH на «{where}»", "host_exec": "на сервере вне VM"}[kind]
+    place = {"pc_exec": f"на «{where}»", "ssh_exec": f"по SSH на «{(runner.vault.get(where) or {}).get('name') or where}»", "host_exec": "на сервере вне VM"}[kind]
     if it.get("chat_id") and store.chat(it["chat_id"]) is not None:
         runner.send(it["chat_id"], f"Пользователь подтвердил команду {place}: `{act['command']}`. Результат:\n```\n{out[-6000:]}\n```")
 

@@ -939,10 +939,11 @@ class Runner:
                 vault = bots.ScopedVault(self.vault, [e["name"] for e in self.vault.list() if e["name"].casefold() not in owned and (e.get("id") or "").casefold() not in owned])
             bot_id = prof.get("id") if prof and prof.get("bot") else None
 
-            async def ask_exec(kind, target, command, cwd):
-                title = {"pc": f"Команда на компьютере «{target}»", "host": "Команда на сервере Mevin вне VM", "ssh": f"Команда на сервере «{target}» по SSH"}[kind]
+            async def ask_exec(kind, target, command, cwd, label="", **extra):
+                name = label or target
+                title = {"pc": f"Команда на компьютере «{name}»", "host": "Команда на сервере Mevin вне VM", "ssh": f"Команда на сервере «{name}» по SSH"}[kind]
                 it = bots.add(self.store, bot_id, chat_id, "permission", title, f"```\n{command}\n```" + (f"\nПапка: {cwd}" if cwd else ""),
-                              ["Выполнить", "Отклонить"], "", action={"type": kind + "_exec", "machine": target, "command": command, "cwd": cwd})
+                              ["Выполнить", "Отклонить"], "", action={"type": kind + "_exec", "machine": target, "command": command, "cwd": cwd, **extra})
                 why = {"pc": "может удалить или перезапустить что-то на реальной машине", "host": "выполняется вне VM, с доступом к данным Mevin",
                        "ssh": "может удалить или перезапустить что-то на удалённом сервере"}[kind]
                 return (f"Команда {why}, поэтому отправлена пользователю на подтверждение (id {it['id']} в «Нужно вам»). "

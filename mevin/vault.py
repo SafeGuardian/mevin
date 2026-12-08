@@ -220,7 +220,7 @@ def vault_tools(vault: Vault, store, confirm=None) -> list:
         if (dangerous(a.get("command", "")) or strict(store)) and not a.get("_approved"):
             if confirm is None:
                 return "Ошибка: опасная команда по SSH выполняется только после подтверждения пользователя, а спросить его здесь нельзя"
-            return await confirm("ssh", e.get("name") or a["server"], a.get("command", ""), "")
+            return await confirm("ssh", e.get("id") or a["server"], a.get("command", ""), "", label=e.get("name") or "")
         vault.audit(e.get("name") or "", "ssh_exec")
         out = await ssh_run(e, a.get("command", ""), min(int(a.get("timeout") or 120), 1800), kh)
         out = redact(out, vault)
