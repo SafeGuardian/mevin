@@ -297,7 +297,7 @@ function flowEditor(body,w,sched,src,back){
     Object.entries(KIND).map(([k,[t,i]])=>'<button class="btn sm" data-add="'+k+'">'+icon(i)+esc(t)+'</button>').join("")+
     '<label class="row small"><span class="sw"><input type="checkbox" id="wfOn" '+(w.enabled?"checked":"")+'><i></i></span>Включён</label>'+(w.id?'<button class="btn sm ghost danger" id="wfDel">'+icon("delete")+'</button>':"")+'<button class="btn primary sm" id="wfSave">Сохранить</button></div>'+
     '<div class="wfed"><div class="wfcanvas" id="wfG"></div><div class="wfins" id="wfI"></div></div><p class="dim small">Тяните узел, чтобы переместить. Тяните из точки справа на другой узел, чтобы связать. Щелчок по связи удаляет её.</p>';
-  const draw=()=>{graph($("#wfG"),steps,{edit:true,sel,trigger:w,posKey:w.id||"new",schedName,onSelect:id=>{sel=id;draw();},onChange:draw});inspector();};
+  const draw=()=>{w.steps=steps;graph($("#wfG"),steps,{edit:true,sel,trigger:w,posKey:w.id||"new",schedName,onSelect:id=>{sel=id;draw();},onChange:draw});inspector();};
   const field=(l,h)=>'<label class="field"><span>'+l+'</span>'+h+'</label>';
   const inspector=()=>{const I=$("#wfI");
     if(sel===TRIG){I.innerHTML='<div class="wfih">'+icon("bolt")+'Событие</div>'+field("Тип события",'<input id="iE" value="'+esc(w.event)+'">')+
@@ -320,7 +320,7 @@ function flowEditor(body,w,sched,src,back){
     $$("[data-un]").forEach(b=>b.onclick=()=>{s.after=s.after.filter(a=>a!==b.dataset.un);draw();});};
   $$("[data-add]").forEach(b=>b.onclick=()=>{const type=b.dataset.add;let i=steps.length+1;while(steps.some(x=>x.id==="step"+i))i++;
     const prev=steps.find(x=>x.id===sel);const s={id:"step"+i,type,after:prev?[prev.id]:[],...(type==="record"?{title:"",priority:"P2"}:type==="approval"?{title:""}:{task:"",requireVerified:true})};steps.push(s);sel=s.id;draw();});
-  $("#wfBack").onclick=back;
+  $("#wfBack").onclick=back;$("#wfTitle").oninput=e=>{w.title=e.target.value;};$("#wfOn").onchange=e=>{w.enabled=e.target.checked;};
   if($("#wfDel"))$("#wfDel").onclick=safe(async()=>{if(confirm("Удалить сценарий?")){await api("/api/ops/workflows/"+enc(w.id),{method:"DELETE"});back();}});
   $("#wfSave").onclick=safe(async()=>{
     const r=await api("/api/ops/workflows/"+(w.id?enc(w.id):"new"),{method:"PUT",body:{title:$("#wfTitle").value,event:w.event,source:w.source||"admin",condition:w.condition||null,enabled:$("#wfOn").checked,
