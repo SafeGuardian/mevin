@@ -403,8 +403,8 @@ class Runner:
                     m.update(kw)
         self.update(chat_id, f, touch=touch)
 
-    def send(self, chat_id: str, text: str, task_title: str | None = None, system: bool = False, on_done=None) -> bool:
-        if not system:
+    def send(self, chat_id: str, text: str, task_title: str | None = None, system: bool = False, on_done=None, expand_macros=True) -> bool:
+        if not system and expand_macros:
             text = smart.expand_macro(self.store.settings(), text)
         def f(c):
             if not c.get("members") and not any(m["role"] == "user" for m in c["messages"]):
@@ -579,7 +579,7 @@ class Runner:
         for cid, title in d.items():
             c = self.store.chat(cid)
             self._active(cid, None)
-            if c and not c.get("parentId") and self.start(cid, title or None):
+            if c and not c.get("parentId") and not c.get("workflowRun") and self.start(cid, title or None):
                 out.append(cid)
         return out
 
@@ -723,8 +723,14 @@ class Runner:
                 status = "paused"
                 if on_done or task_title:
                     self.pending[chat_id] = (task_title, on_done)
-            elif on_done:
-                on_done(status, final)
+            else:
+                if on_done:
+                    on_done(status, final)
+                if c.get("workflowRun"):
+                    try:
+                        self.engines.workflow_finish(c,status)
+                    except Exception:
+                        log.exception("workflow completion bookkeeping failed")
             if status == "ok":
                 asyncio.get_running_loop().create_task(self._reflect_quiet(chat_id))
         return status

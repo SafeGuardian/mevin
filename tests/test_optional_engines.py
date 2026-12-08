@@ -30,10 +30,10 @@ def test_event_idempotency_and_schedule_change(tmp_path):
     _, e = make(tmp_path, tasks=True, events=True, workflows=True)
     t = {"id":"s", "prompt":"fixed", "agent":"bot", "title":"S", "chat_id":"c", "enabled":True}
     calls = []
-    sched = SimpleNamespace(get=lambda k: t, dispatch_workflow=lambda task: calls.append(task["id"]) or "fresh-chat")
+    sched = SimpleNamespace(get=lambda k: t, dispatch_workflow=lambda task, **kw: calls.append(task["id"]) or "fresh-chat")
     e.workflow({"title":"w","event":"mail","enabled":True,"steps":[{"type":"record","title":"Review"},{"type":"dispatch","task":"s"}]}, sched)
     event, fresh = e.event({"id":"a","kind":"mail","data":{"text":"untrusted"}})
-    assert fresh and e.dispatch(event,sched)[0]["status"] == "dispatched"
+    assert fresh and e.dispatch(event,sched)[0]["status"] == "running"
     assert not e.event({"id":"a","kind":"mail"})[1]
     e.dispatch(event,sched)
     assert calls == ["s"] and len(e.list("task")) == 1
@@ -123,7 +123,7 @@ def test_workflow_fresh_session(tmp_path):
     task = {"title":"review", "prompt":"fixed task", "chat_id":old["id"]}
     cid = sched.dispatch_workflow(task)
     assert cid != old["id"]
-    assert calls == [(cid,"fixed task",{"task_title":"review","system":True})]
+    assert calls == [(cid,"fixed task",{"task_title":"review","expand_macros":False})]
 
 def test_model_guard_before_transport(tmp_path):
     from mevin import llm
@@ -131,3 +131,36 @@ def test_model_guard_before_transport(tmp_path):
     e.store.set_protected("optionalEngines", validate_config({"modules":{"data_policy":True},"endpoints":["https://approved.example/v1"]}))
     with pytest.raises(PermissionError):
         asyncio.run(llm.chat({"model":"x","baseUrl":"https://denied.example/v1","_ops_guard":e.data_guard},[],[]))
+
+
+def test_dag_approval_and_recovery(tmp_path):
+    from mevin.ops_workflow import decide,advance,recover,finish
+    _,e=make(tmp_path,tasks=True,events=True,workflows=True)
+    t={"id":"s","prompt":"fixed","agent":None,"title":"T","chat_id":"c","enabled":True}
+    calls=[]
+    sched=SimpleNamespace(get=lambda k:t,dispatch_workflow=lambda task,**kw:calls.append(kw) or "fresh")
+    e.workflow({"title":"w","event":"mail","enabled":True,"steps":[
+        {"id":"a","type":"approval","title":"Confirm"},
+        {"id":"b","type":"dispatch","task":"s","after":["a"]},
+        {"id":"c","type":"record","title":"Follow-up","after":["b"]}]},sched)
+    _,_,runs=e.publish({"id":"event1","kind":"mail"},sched)
+    r=runs[0]
+    assert r["status"]=="waiting" and not calls
+    r=advance(e,decide(e,r["id"],"a",True),sched)
+    assert r["status"]=="running" and len(calls)==1 and not e.list("task")
+    finish(e,r["id"],"b","fresh","ok")
+    e.workflow_tick(sched)
+    assert e.get("workflow_run",r["id"])["status"]=="done" and len(e.list("task"))==1
+    _,_,rs=e.publish({"id":"event2","kind":"mail"},sched)
+    r2=advance(e,decide(e,rs[0]["id"],"a",True),sched)
+    recover(e)
+    assert e.get("workflow_run",r2["id"])["status"]=="unverified"
+    e.workflow_tick(sched)
+    assert len(calls)==2
+
+def test_dag_cycle_is_rejected(tmp_path):
+    _,e=make(tmp_path,tasks=True,events=True,workflows=True)
+    with pytest.raises(ValueError):
+        e.workflow({"title":"cycle","event":"x","steps":[
+            {"id":"a","type":"record","title":"a","after":["b"]},
+            {"id":"b","type":"record","title":"b","after":["a"]}]},None)

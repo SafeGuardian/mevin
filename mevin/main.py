@@ -60,6 +60,8 @@ async def lifespan(app):
             (store.root / "drain.pid").write_text(str(os.getpid()), "utf-8")  # the deploy script drains only a process that can
         except (NotImplementedError, RuntimeError, ValueError):
             pass
+    from .ops_workflow import recover as recover_workflows
+    recover_workflows(runner.engines)
     resumed = runner.resume()
     if resumed:
         logging.info("resumed chats after restart: %s", resumed)

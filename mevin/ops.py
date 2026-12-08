@@ -314,85 +314,41 @@ class Engines:
         return hashlib.sha256(dump([task["id"], task["prompt"], task.get("agent"), task["title"], task["chat_id"]]).encode()).hexdigest()
 
     def workflow(self, body, scheduler, key=None):
-        self.require("workflows")
-        steps = body.get("steps")
-        if not isinstance(steps, list) or not 1 <= len(steps) <= 10:
-            raise ValueError("Workflow needs 1–10 steps")
-        clean = []
-        for i, step in enumerate(steps):
-            if not isinstance(step, dict):
-                raise ValueError("Invalid step")
-            if step.get("type") == "record":
-                self.require("tasks")
-                p = step.get("priority", "P2")
-                if p not in PRIORITIES:
-                    raise ValueError("Invalid priority")
-                clean.append({"type": "record", "title": bounded(step.get("title"), 240, "title"), "priority": p})
-            elif step.get("type") == "dispatch" and i == len(steps)-1:
-                tid = bounded(step.get("task"), 128, "schedule id")
-                t = scheduler.get(tid)
-                if not t or not t["enabled"]:
-                    raise ValueError("Choose an existing enabled schedule")
-                clean.append({"type": "dispatch", "task": tid, "hash": self.schedule_hash(t)})
-            else:
-                raise ValueError("Only record steps and a final dispatch step are supported")
-        condition = body.get("condition")
-        if condition is not None and (not isinstance(condition, dict) or set(condition) != {"field", "equals"} or
-                                      not isinstance(condition["field"], str) or not isinstance(condition["equals"], (str, bool, int, type(None)))):
-            raise ValueError("Condition requires a field and scalar equals")
-        key = key or ident()
-        w = {"id": key, "title": bounded(body.get("title"), 240, "title"),
-             "event": bounded(body.get("event"), 80, "event"), "condition": condition,
-             "steps": clean, "enabled": body.get("enabled") is True}
-        self.put("workflow", key, w)
-        return w
+        from .ops_workflow import compile_workflow
+        with self.store.lock:
+            w=compile_workflow(self,body,scheduler,key)
+            self.put("workflow",w["id"],w)
+            return w
 
-    def dispatch(self, event, scheduler):
-        self.require("workflows")
-        results = []
-        for w in self.list("workflow"):
-            if len(results) >= 10:
-                break  # bounded fan-out per published event
-            if not self.on("workflows"):
-                break
-            if not w["enabled"] or w["event"] != event["kind"]:
-                continue
-            c = w.get("condition")
-            if c is not None and (c["field"] not in event["data"] or event["data"][c["field"]] != c["equals"]):
-                continue
-            key = hashlib.sha256(dump([w["id"], event["id"]]).encode()).hexdigest()
-            run = {"id": key, "workflow": w["id"], "event": event["id"], "status": "running", "steps": [], "at": now()}
-            if not self.put("workflow_run", key, run, unique=True):
-                results.append(self.get("workflow_run", key))
-                continue
+    def publish(self, body, scheduler):
+        self.require("events")
+        from .ops_workflow import create_runs, advance
+        with self.store.lock:
+            db=self.db
+            db.execute("BEGIN IMMEDIATE")
             try:
-                for i, step in enumerate(w["steps"]):
-                    self.require("workflows")
-                    if self.get("workflow", w["id"]) != w:
-                        raise PermissionError("Workflow changed or disabled")
-                    if step["type"] == "record":
-                        t = self.task({"title": step["title"], "priority": step["priority"], "source": event["id"]},
-                                      hashlib.sha256(dump([key, i]).encode()).hexdigest())
-                        run["steps"].append({"type": "record", "id": t["id"]})
-                    else:
-                        t = scheduler.get(step["task"])
-                        if not t or not t["enabled"] or self.schedule_hash(t) != step["hash"]:
-                            raise ValueError("Schedule changed; re-approve workflow configuration")
-                        # Fresh session: do not inherit mutable history of the schedule's previous run.
-                        chat = scheduler.dispatch_workflow(t)
-                        if not chat:
-                            raise ValueError("Dispatch unavailable")
-                        run["steps"].append({"type": "dispatch", "id": t["id"], "chat": chat})
-                    self.put("workflow_run", key, run)
-                run["status"] = "dispatched" if w["steps"][-1]["type"] == "dispatch" else "done"
-            except (ValueError, PermissionError):
-                run["status"] = "failed"
-            except Exception:
-                # An uncertain dispatch is never automatically replayed.
-                run["status"] = "unverified"
-            self.put("workflow_run", key, run)
-            results.append(run)
-        return results
+                event,fresh=self.event(body)
+                runs=create_runs(self,event) if fresh and self.on("workflows") else []
+                db.execute("COMMIT")
+            except BaseException:
+                db.execute("ROLLBACK")
+                raise
+            return event,fresh,[advance(self,r,scheduler) for r in runs]
+
+    def dispatch(self,event,scheduler):
+        from .ops_workflow import create_runs,advance
+        with self.store.lock:
+            return [advance(self,r,scheduler) for r in create_runs(self,event)]
+
+    def workflow_tick(self,scheduler):
+        from .ops_workflow import tick
+        if self.on("workflows"):
+            with self.store.lock:
+                tick(self,scheduler)
+
+    def workflow_finish(self,chat,status):
+        from .ops_workflow import finish
+        finish(self,chat.get("workflowRun"),chat.get("workflowNode"),chat.get("id"),status)
 
     def capture(self, relative):
         self.require("artifacts")

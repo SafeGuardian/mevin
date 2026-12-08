@@ -72,10 +72,17 @@ def router_for(get, admin):
     @router.post("/events")
     async def event(body: dict = Body(...)):
         e, sched = get()
-        item, fresh = run(e.event, body)
-        # Dispatch only fresh events; interrupted runs need explicit human reconciliation.
-        runs = run(e.dispatch, item, sched) if fresh and e.on("workflows") else []
+        item, fresh, runs = run(e.publish, body, sched)
         return {"event": item, "new": fresh, "runs": runs}
+
+    @router.post("/runs/{rid}/nodes/{nid}/decision")
+    async def node_decision(rid: str,nid: str,body: dict = Body(...)):
+        from .ops_workflow import decide,advance
+        e,sched=get()
+        if type(body.get("approve")) is not bool:
+            raise HTTPException(400,"approve must be boolean")
+        with e.store.lock:
+            return run(advance,e,run(decide,e,rid,nid,body["approve"]),sched)
 
     @router.post("/artifacts")
     def capture(body: dict = Body(...)):
