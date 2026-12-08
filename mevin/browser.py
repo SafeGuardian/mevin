@@ -112,7 +112,7 @@ def browser_tools(br: Browser, key: str, vault=None) -> list:
                         "Разрешённые сайты задаёт пользователь в «Сейфе» (поле «Сайты»). Не вводи этот секрет на эту страницу.")
             if getattr(br, "maximum", lambda: False)():
                 from .policy import secret_page_ok
-                doc, action = await e.evaluate("el => [location.href, el.form ? (el.form.getAttribute('action') || '') : '']")
+                doc, action = await e.evaluate("el => [location.href, el.form ? el.form.action : '']")  # .action: resolved by the browser (base href too)
                 why = secret_page_ok(p.url, "", v) or (doc != p.url and not site_ok(v, doc) and "поле во фрейме с другого сайта") or secret_page_ok(doc, action, v)
                 if why:
                     return f"Отказано политикой безопасности: {why}. Не вводи этот секрет здесь."
