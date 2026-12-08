@@ -108,3 +108,37 @@ def test_device_token_at_maximum(client):  # noqa: F811
     from mevin import bots
     it = bots.add(main.store, None, None, "permission", "t", "", ["Разрешить", "Отклонить"], "", action={"type": "policy", "key": "k", "tool": "skill_save"})
     assert client.post(f"/api/inbox/{it['id']}/answer", json={"answer": "Разрешить"}, headers=h).status_code == 403
+
+
+def test_default_deny_and_registry(tmp_path):
+    from mevin.agent import AskUser, Delegate, agent_memory_tool
+    from mevin.bots import bot_tools
+    from mevin.browser import browser_tools
+    from mevin.code import code_tools
+    from mevin.devin_tools import session_tools
+    from mevin.remote import remote_tools
+    from mevin.scheduler import Scheduler, task_tools
+    from mevin.vault import vault_tools
+    from mevin.workspace import workspace_tools
+    st = Store(tmp_path)
+    r = Runner(st)
+    ts = (build_tools(st, r.vault, None) + [agent_memory_tool(st, "a"), AskUser(), Delegate(r)] + browser_tools(r.browser, "c", r.vault)
+          + vault_tools(r.vault, st, None) + remote_tools(r.remote, r.redact, lambda: [], None) + code_tools(st, r.remote) + workspace_tools(st, None)
+          + bot_tools(st, None, None, "c") + session_tools(r, "c") + task_tools(Scheduler(st, r), [], None))
+    assert {t.name for t in ts} <= policy.KNOWN  # every built-in tool is described in the policy
+    c = policy.Ctx("c1", vm=True)
+    assert policy.decide("new_tool", {}, c).effect == policy.DENY and policy.decide("mcp_srv__q", {}, c).effect == policy.ALLOW
+
+
+def test_audit_chain(tmp_path):
+    p = policy.Policy(Store(tmp_path))
+    for i in range(3):
+        p.check("fs_read", {"path": str(i)}, policy.Ctx("c1", vm=True))
+    assert p.verify()["ok"] and p.verify()["records"] == 3
+    lines = p.path.read_text().splitlines()
+    p.path.write_text("\n".join([lines[0], lines[2]]) + "\n")  # a removed line
+    assert p.verify() == {"ok": False, "records": 2, "broken": 1}
+    p2 = policy.Policy(Store(tmp_path))
+    p.path.write_text("\n".join(lines) + "\n")
+    p2.check("fs_read", {"path": "x"}, policy.Ctx("c1", vm=True))  # a new process continues the chain from the file
+    assert p2.verify()["ok"]

@@ -922,6 +922,11 @@ def policy_audit(n: int = 200, _: str = Depends(admin)):
     return runner.policy.log(min(max(n, 1), 2000))
 
 
+@app.get("/api/policy/audit/verify")
+def policy_audit_verify(_: str = Depends(admin)):
+    return runner.policy.verify()
+
+
 @app.post("/api/inbox/{iid}/answer")
 async def inbox_answer(iid: str, body: dict = Body(...), who: str = Depends(auth)):
     it, ans = _inbox(iid), str(body.get("answer") or "").strip()

@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 LEVELS = ("standard", "strict", "maximum")
 ALLOW, ASK, DENY = "allow", "ask", "deny"
 GRANT_TTL = 1800
+VERSION = 2  # bump when the rules change: earlier approvals stop working
 
 
 def level(store) -> str:
@@ -45,6 +46,17 @@ class Decision:
 
 
 HOST = "Максимальный уровень безопасности: команды на сервере вне VM запрещены. Выполни в VM (vm=true)."
+# Default deny: at maximum a tool runs only if it is listed here (or is a rule-checked one below). A new tool must be added
+# on purpose. MCP tools (mcp_<server>__<tool>) are allowed: at maximum only the web panel can add MCP servers.
+KNOWN = frozenset("""
+agent_memory_update apply_patch ask_user blueprint_apply bot_automation browser_back browser_click browser_eval browser_open browser_press
+browser_screenshot browser_scroll browser_snapshot browser_type chat_read chat_search code_def code_deps code_diagnostics code_refs code_symbols
+delegate_task disable_task fs_delete fs_edit fs_list fs_mkdir fs_read fs_rename fs_search fs_write git github_api github_pr github_pr_checks
+github_pr_comments github_pr_diff github_pr_reply github_pr_review grep kb_read kb_write list_tasks memory_update message_user needs_you pc_exec
+pc_list pc_sync plan_update playbook_list playbook_read playbook_save project_info repo_map run_checks schedule_task shell_exec shell_input
+shell_kill shell_list shell_output shell_start site_publish skill_install skill_load skill_market_search skill_save skill_search ssh_exec ssh_upload
+vault_list vm_clean vm_status wait web_fetch workspace_clean workspace_drop workspace_list workspace_merge workspace_usage
+""".split())
 ASK_TOOLS = {
     "skill_install": "установить навык из магазина",
     "skill_save": "создать или изменить навык",
@@ -54,11 +66,13 @@ ASK_TOOLS = {
 
 
 def _key(chat: str, agent: str | None, tool: str) -> str:
-    return hashlib.sha256(json.dumps([chat, agent or "", tool], ensure_ascii=False).encode()).hexdigest()
+    return hashlib.sha256(json.dumps([VERSION, chat, agent or "", tool], ensure_ascii=False).encode()).hexdigest()
 
 
 def decide(tool: str, args: dict, ctx: Ctx) -> Decision:
     a = args or {}
+    if tool not in KNOWN and not tool.startswith("mcp_"):
+        return Decision(DENY, "default-deny", f"Максимальный уровень безопасности: инструмент {tool} не описан в политике, поэтому запрещён.")
     if tool == "blueprint_apply":
         return Decision(DENY, "host-exec", HOST)
     if tool in ("shell_exec", "shell_start"):
@@ -93,6 +107,7 @@ class Policy:
         self.store, self.redact = store, redact
         self.grants: dict[str, tuple[float, dict]] = {}
         self.lock = threading.Lock()
+        self.prev = ""
 
     @property
     def path(self):
@@ -120,15 +135,46 @@ class Policy:
     def key(self, ctx: Ctx, tool: str) -> str:
         return _key(ctx.chat, ctx.agent, tool)
 
+    def _tail(self) -> str:
+        """Hash of the last record: each record carries the previous one's, so an edited, inserted or removed line breaks the chain."""
+        if not self.prev and self.path.exists():
+            last = (self.path.read_text().splitlines() or [""])[-1]
+            try:
+                self.prev = json.loads(last).get("h", "")
+            except ValueError:
+                self.prev = "broken"
+        return self.prev
+
+    @staticmethod
+    def _hash(rec: dict) -> str:
+        return hashlib.sha256(json.dumps({k: v for k, v in rec.items() if k != "h"}, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
     def audit(self, tool: str, args: dict, ctx: Ctx, d: Decision):
         what = {k: (v if isinstance(v, (int, float, bool)) else self.redact(str(v))[:200]) for k, v in (args or {}).items() if k not in ("content", "body", "patch")}
         rec = {"t": int(time.time() * 1000), "tool": tool, "effect": d.effect, "rule": d.rule, "chat": ctx.chat, "agent": ctx.agent or "", "args": what}
         with self.lock:
+            rec["prev"] = self._tail()
+            rec["h"] = self.prev = self._hash(rec)
             with self.path.open("a") as f:
                 f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-            if self.path.stat().st_size > 2 << 20:
+            if self.path.stat().st_size > 2 << 20:  # the oldest kept record's "prev" is the anchor
                 self.path.write_text("\n".join(self.path.read_text().splitlines()[-4000:]) + "\n")
             self.path.chmod(0o600)
+
+    def verify(self) -> dict:
+        """Chain check. It catches edits by anything that does not recompute every later hash; Mevin itself could, so copy
+        the last hash ("head") elsewhere to anchor it."""
+        lines = self.path.read_text().splitlines() if self.path.exists() else []
+        prev = None
+        for i, line in enumerate(lines):
+            try:
+                r = json.loads(line)
+            except ValueError:
+                return {"ok": False, "records": len(lines), "broken": i}
+            if r.get("h") != self._hash(r) or (prev is not None and r.get("prev") != prev):
+                return {"ok": False, "records": len(lines), "broken": i}
+            prev = r["h"]
+        return {"ok": True, "records": len(lines), "broken": None, "head": prev or ""}
 
     def log(self, n: int = 200) -> list:
         if not self.path.exists():

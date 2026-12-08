@@ -27,9 +27,13 @@
   is visible only in the web panel; `blueprint_apply` and `run_checks` do not run on the host. Only the panel can
   change the level (`MEVIN_SECURITY` can raise it, never lower it).
 - **Maximum level.** Everything from Enhanced, plus the Policy Engine (`mevin/policy.py`): every agent tool call gets
-  ALLOW / ASK / DENY before it runs, and each decision goes to `policy_audit.jsonl` (**Settings → Policy log**).
-  ASK (installing or saving a skill, `ssh_upload`, secrets in a command's environment) creates an inbox item; an
-  approval allows that exact call once, for 30 minutes. A sub-agent of a bot runs with the same bot's rights only.
+  ALLOW / ASK / DENY before it runs. A tool not listed in the policy (`KNOWN`) is denied; MCP tools are allowed, since
+  at this level only the panel adds MCP servers. Each decision goes to `policy_audit.jsonl` (**Settings → Policy
+  log**); every record carries the hash of the previous one, and the log view shows whether the chain is intact. The
+  chain shows edits made by anything other than Mevin itself; to anchor it, keep a copy of the last hash elsewhere.
+  ASK (installing or saving a skill, `ssh_upload`, secrets in a command's environment) creates an inbox item and the
+  agent waits; an approval runs exactly the shown call once, for that agent, within 30 minutes. A sub-agent cannot wait
+  for approval and is refused instead. A sub-agent of a bot runs with the same bot's rights only.
   Every tool result is redacted of vault values. Passwords are typed only on HTTPS pages, when the field's frame and
   its form's target are allowed sites too. Phone and PC tokens cannot read or change model keys, providers, agent
   profiles, MCP servers or bot secret access, and cannot answer approvals: only the web panel can.
