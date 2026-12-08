@@ -81,14 +81,14 @@ function route() {
   S.term = null; S.lastFeed = "";
   if (h.startsWith("s/")) { S.chatId = h.slice(2); S.chat = null; sessionView(); }
   else { S.chatId = null; S.chat = null; $("#panel").classList.add("hidden");
-    if (h === "inbox") inboxPage(); else if (h === "bots") botsPage(); else if (h.startsWith("bot/")) botEdit(h.slice(4)); else if (h === "playbooks") playbooksPage(); else if (h.startsWith("pb/")) playbookEdit(h.slice(3)); else if (h === "schedule") schedulePage();
+    if (h === "inbox") inboxPage(); else if (h === "bots") botsPage(); else if (h.startsWith("bot/")) botEdit(h.slice(4)); else if (h === "playbooks") playbooksPage(); else if (h.startsWith("pb/")) playbookEdit(h.slice(3)); else if (h === "schedule") schedulePage(); else if (h === "engines") enginesPage();
     else if (h === "welcome") onboarding();
     else if (h === "knowledge") kbPage(); else if (h === "skills") skillsPage(); else if (h === "vault") vaultPage(); else if (h === "settings") settingsPage(); else homeView(); }
   renderSide(true);
 }
 
 // ---------- sidebar ----------
-const NAV = [["inbox", "Нужно вам", "inbox"], ["bots", "Боты", "smart_toy"], ["playbooks", "Плейбуки", "menu_book"], ["schedule", "Расписание", "schedule"], ["knowledge", "Знания", "psychology"], ["skills", "Навыки", "bolt"], ["vault", "Сейф", "key"], ["settings", "Настройки", "settings"]];
+const NAV = [["inbox", "Нужно вам", "inbox"], ["bots", "Боты", "smart_toy"], ["playbooks", "Плейбуки", "menu_book"], ["schedule", "Расписание", "schedule"], ["engines", "Движки", "settings"], ["knowledge", "Знания", "psychology"], ["skills", "Навыки", "bolt"], ["vault", "Сейф", "key"], ["settings", "Настройки", "settings"]];
 async function refreshChats() { try { S.chats = await api("/api/chats"); S.inboxN = (await api("/api/inbox")).length; } catch {} }
 function sessRow(c, child) {
   const st = c.status || "done";
@@ -752,11 +752,50 @@ async function playbookEdit(id) {
 }
 async function schedulePage() {
   const ts = await api("/api/tasks");
-  page("Расписание", "Фоновые задачи агента (cron или интервал). Агент создаёт их и сам, а wait(task_id=…) будит сессию по их завершении.",
-    ts.map(t => `<div class="card row"><span class="dot ${t.last_status === "running" ? "working" : t.enabled ? "done" : ""}"></span><div class="grow"><div style="font-weight:600">${esc(t.title)}</div>
-      <div class="muted small mono">${esc(t.schedule)} · ${t.next_run ? "след.: " + new Date(t.next_run).toLocaleString("ru-RU") : "выключена"} · id ${esc(t.id)}</div></div>
-      <button class="btn sm" data-trun="${esc(t.id)}">${icon("play_arrow")}Сейчас</button>${t.chat_id ? `<button class="ib" data-go="s/${esc(t.chat_id)}">${icon("forum")}</button>` : ""}</div>`).join("") || '<div class="empty">Задач нет. Попросите агента: «каждое утро в 9 присылай сводку…»</div>');
-  $$("[data-trun]").forEach(b => b.onclick = async () => { await api(`/api/tasks/${b.dataset.trun}/run`, {method: "POST"}).catch(e => toast(e.message)); toast("Запущено"); });
+  const rows = ts.map(t => '<div class="card row"><span class="dot '+(t.last_status==="running"?"working":t.enabled?"done":"")+'"></span><div class="grow"><b>'+esc(t.title)+'</b><div class="muted small mono">'+esc(t.schedule)+' · '+(t.next_run?esc(new Date(t.next_run).toLocaleString("ru-RU")):"без следующего запуска")+'</div></div><button class="btn sm" data-trun="'+esc(t.id)+'">Сейчас</button><button class="btn sm" data-tedit="'+esc(t.id)+'">Изменить</button><button class="ib" data-tdel="'+esc(t.id)+'" title="Удалить">'+icon("delete")+'</button></div>').join("");
+  page("Расписание","Управление фоновыми задачами. Удаление расписания не останавливает уже запущенный чат.",rows||'<div class="empty">Задач нет</div>','<button id="tNew" class="btn primary">Новая</button>');
+  const edit = t => {
+    dialog('<h3>'+(t.id?"Изменить задачу":"Новая задача")+'</h3><label class="field"><span>Название</span><input id="tTitle" value="'+esc(t.title)+'"></label><label class="field"><span>Инструкция</span><textarea id="tPrompt">'+esc(t.prompt)+'</textarea></label><label class="field"><span>Расписание (cron, every 30m, once или manual)</span><input id="tSchedule" value="'+esc(t.schedule||"manual")+'"></label><label class="field"><span>ID профиля (пусто — основной)</span><input id="tAgent" value="'+esc(t.agent||"")+'"></label><label class="row"><input type="checkbox" id="tEnabled" '+(t.enabled!==false?"checked":"")+'> Включена</label><button class="btn primary" id="tSave">Сохранить</button>');
+    $("#tSave").onclick=async()=>{try{await api(t.id?"/api/tasks/"+encodeURIComponent(t.id):"/api/tasks",{method:t.id?"PUT":"POST",body:{title:$("#tTitle").value,prompt:$("#tPrompt").value,schedule:$("#tSchedule").value,agent:$("#tAgent").value,enabled:$("#tEnabled").checked}});closeDialog();schedulePage();}catch(e){toast(e.message);}};
+  };
+  $("#tNew").onclick=()=>edit({});
+  $$("[data-tedit]").forEach(b=>b.onclick=()=>edit(ts.find(t=>t.id===b.dataset.tedit)));
+  $$("[data-tdel]").forEach(b=>b.onclick=async()=>{if(!confirm("Удалить расписание?"))return;try{await api("/api/tasks/"+encodeURIComponent(b.dataset.tdel),{method:"DELETE"});schedulePage();}catch(e){toast(e.message);}});
+  $$("[data-trun]").forEach(b=>b.onclick=async()=>{try{await api("/api/tasks/"+encodeURIComponent(b.dataset.trun)+"/run",{method:"POST"});toast("Запущено");schedulePage();}catch(e){toast(e.message);}});
+}
+async function enginesPage() {
+  try {
+    const {available,config}=await api("/api/ops/config");
+    const names={tasks:"Реестр задач",events:"События",workflows:"Workflow",artifacts:"Артефакты",inspector:"Инспектор инструментов",observability:"Метрики",permissions:"Разрешения профилей",providers:"Лимиты провайдеров",data_policy:"Политика модельных адресов",benchmark:"Бенчмарк",backup:"Резервирование",memory:"Память v2"};
+    const conf={...config,modules:{...(config.modules||{})}};
+    const toggles=available.map(k=>'<label class="row" style="padding:6px 0"><input type="checkbox" data-engine="'+esc(k)+'" '+(conf.modules[k]?"checked":"")+'><span>'+esc(names[k]||k)+'</span><span class="grow"></span><span class="muted small">'+esc(k)+'</span></label>').join("");
+    page("Дополнительные движки","Экспериментальные модули. По умолчанию выключены. Меняются только администратором.",
+      '<div class="card">'+toggles+
+      '<label class="field"><span>Точные списки инструментов по ID профиля (JSON)</span><textarea id="ePerm">'+esc(JSON.stringify(conf.permissions||{},null,2))+'</textarea></label>'+
+      '<label class="field"><span>Разрешённые base URL (JSON)</span><textarea id="eUrls">'+esc(JSON.stringify(conf.endpoints||[],null,2))+'</textarea></label>'+
+      '<label class="field"><span>Лимиты по base URL (JSON: concurrency, dailyCalls)</span><textarea id="eLimits">'+esc(JSON.stringify(conf.providerLimits||{},null,2))+'</textarea></label>'+
+      '<button class="btn primary" id="eSave">Сохранить</button></div><div class="card"><div class="row" style="flex-wrap:wrap" id="eActions"></div><div id="eRows"></div></div>');
+    $("#eSave").onclick=async()=>{try{const mods=Object.fromEntries($$("[data-engine]").map(x=>[x.dataset.engine,x.checked]));await api("/api/ops/config",{method:"PUT",body:{modules:mods,permissions:JSON.parse($("#ePerm").value),endpoints:JSON.parse($("#eUrls").value),providerLimits:JSON.parse($("#eLimits").value)}});toast("Сохранено");enginesPage();}catch(e){toast(e.message);}};
+    const buttons=$("#eActions"), show=data=>{const out=$("#eRows");if(out){out.innerHTML="";const pre=document.createElement("pre");pre.style.whiteSpace="pre-wrap";pre.style.overflowWrap="anywhere";pre.textContent=JSON.stringify(data,null,2);out.append(pre);}};
+    const button=(label,fn)=>{const b=document.createElement("button");b.className="btn sm";b.textContent=label;b.onclick=fn;buttons.append(b);};
+    const read=async p=>{try{show(await api("/api/ops/"+p));}catch(e){toast(e.message);}};
+    const edit=(label,path,method,body)=>{dialog("<h3>"+esc(label)+"</h3><textarea id='eBody' style='width:100%;min-height:180px'>"+esc(JSON.stringify(body,null,2))+"</textarea><button class='btn primary' id='eGo'>Выполнить</button>");
+      $("#eGo").onclick=async()=>{const go=$("#eGo");go.disabled=true;try{const r=await api("/api/ops/"+path,{method,body:JSON.parse($("#eBody").value)});closeDialog();show(r);}catch(e){toast(e.message);go.disabled=false;}};};
+    const views={tasks:["task","Задачи"],events:["event","События"],workflows:["workflow","Сценарии"],artifacts:["artifact","Артефакты"],memory:["memory","Память"],benchmark:["benchmark","Бенчмарки"]};
+    Object.entries(views).filter(([k])=>conf.modules[k]).forEach(([k,v])=>button(v[1],()=>read("records/"+v[0])));
+    if(conf.modules.workflows)button("Запуски",()=>read("records/workflow_run"));
+    if(conf.modules.inspector)button("Инспектор",()=>read("inspector"));
+    if(conf.modules.observability)button("Метрики",()=>read("metrics"));
+    if(conf.modules.backup){const a=document.createElement("a");a.className="btn sm";a.href="/api/ops/snapshot";a.textContent="Экспорт метаданных";buttons.append(a);}
+    const forms=[
+      ["tasks","Новая задача","tasks/new","PUT",{title:"",priority:"P2",details:"",due:""}],
+      ["events","Опубликовать событие","events","POST",{id:"",kind:"mail.received",data:{}}],
+      ["workflows","Новый workflow","workflows/new","PUT",{title:"",event:"mail.received",enabled:false,steps:[{type:"record",title:"Проверить почту",priority:"P2"}]}],
+      ["artifacts","Сохранить файл","artifacts","POST",{path:"report.pdf"}],
+      ["benchmark","Запустить 3 синтетических теста","benchmark","POST",{model:S.settings.model||""}]
+    ];
+    forms.filter(x=>conf.modules[x[0]]).forEach(([mod,label,p,method,body])=>button(label,()=>edit(label,p,method,body)));
+  } catch(e){page("Дополнительные движки","",'<div class="card">'+esc(e.message)+'</div>');}
 }
 async function kbPage() {
   const kb = await api("/api/knowledge");
