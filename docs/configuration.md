@@ -27,7 +27,7 @@ Back up the whole folder. `vault.key` decrypts `vault.enc`; keep them together a
 
 ## Everything else is in the panel
 
-Models, providers, MCP servers, skills, knowledge, memory, bots and schedules are set in the web panel under
+Models, providers, MCP servers, skills ([skills.md](skills.md)), knowledge, memory, bots and schedules are set in the web panel under
 Settings, and they sync to the phone. See [models.md](models.md) and [bots.md](bots.md).
 
 ## Agent loop limits

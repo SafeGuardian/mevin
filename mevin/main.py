@@ -1189,6 +1189,30 @@ def skill_git_repos(body: dict = Body(...), _: str = Depends(admin)):
     return store.settings().get("skillGitRepos")
 
 
+@app.get("/api/skills/export")
+def skill_export(dirs: str = "", _: str = Depends(auth)):
+    from .skill_pkg import pack
+    have = {s["dir"] for s in store.skills()}
+    pick = [d for d in dirs.split(",") if d in have] if dirs else sorted(have)
+    if not pick:
+        raise HTTPException(404, "Нет таких навыков")
+    name = pick[0] if len(pick) == 1 else "mevin-skills"
+    return Response(pack(store, pick), media_type="application/zip", headers={"Content-Disposition": f'attachment; filename="{name}.zip"'})
+
+
+@app.get("/api/skills/{d}/versions")
+def skill_versions(d: str, _: str = Depends(auth)):
+    return store.skill_versions(d)
+
+
+@app.post("/api/skills/{d}/versions/{vid}/restore")
+def skill_restore(d: str, vid: str, _: str = Depends(admin)):
+    try:
+        return {"dir": store.skill_restore(d, vid)}
+    except KeyError:
+        raise HTTPException(404, "Нет такой версии")
+
+
 @app.delete("/api/skills/{d}")
 def skill_del(d: str, _: str = Depends(auth)):
     store.delete_skill(d)

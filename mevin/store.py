@@ -298,9 +298,11 @@ class Store:
         for d in sorted(self.skills_dir.iterdir()) if self.skills_dir.exists() else []:
             f = d / "SKILL.md"
             if d.is_dir() and not d.name.startswith(".") and f.exists():  # .x.new-/.x.old-: an install in progress
-                m = next((re.search(r'["\']?version["\']?\s*[:=]\s*["\']?([\w.+-]+)', x.read_text("utf-8", "replace"))
-                          for x in (d / "manifest.yaml", d / "manifest.yml", d / "manifest.json") if x.is_file()), None)
-                out.append({**parse_skill(f.read_text("utf-8"), d.name), "dir": d.name, "enabled": d.name not in dis, "version": m[1] if m else ""})
+                from .skill_pkg import has_scripts, manifest
+                man = manifest({x.name: x.read_bytes() for x in (d / "manifest.yaml", d / "manifest.yml", d / "manifest.json") if x.is_file()})
+                out.append({**parse_skill(f.read_text("utf-8"), d.name), "dir": d.name, "enabled": d.name not in dis, "version": man["version"],
+                            "tools": man["tools"], "permissions": man["permissions"],
+                            "scripts": has_scripts({str(x.relative_to(d)): 1 for x in d.rglob("*") if x.is_file()})})
         return out
 
     def skill_files(self, dir_name: str) -> dict:
@@ -327,10 +329,63 @@ class Store:
                 if not d.exists() and old.exists():
                     old.rename(d)
                 raise
+            if old.exists():
+                try:
+                    self._archive_skill(dir_name, old)
+                except OSError:
+                    pass  # history is a convenience: a failed archive must not fail the install
             shutil.rmtree(old, ignore_errors=True)
             self.set_skill_enabled(dir_name, enabled, touch=False)
             self.touch("skill", dir_name, updated_at)
         return dir_name
+
+    SKILL_HISTORY = 10
+
+    def _history(self, dir_name: str) -> Path:
+        return self.skills_dir / ".history" / slug(dir_name)
+
+    def _archive_skill(self, dir_name: str, src: Path):
+        """The replaced version as <ms>.zip; the newest SKILL_HISTORY are kept."""
+        import zipfile
+        h = self._history(dir_name)
+        h.mkdir(parents=True, exist_ok=True)
+        f = h / f"{int(time.time() * 1000)}.zip"
+        while f.exists():
+            f = f.with_name(f"{int(f.stem) + 1}.zip")
+        with zipfile.ZipFile(f, "w", zipfile.ZIP_DEFLATED) as z:
+            for p in sorted(src.rglob("*")):
+                if p.is_file() and not p.is_symlink():
+                    z.write(p, p.relative_to(src).as_posix())
+        for old in sorted(h.glob("*.zip"), key=lambda x: int(x.stem))[:-self.SKILL_HISTORY]:
+            old.unlink(missing_ok=True)
+
+    def skill_versions(self, dir_name: str) -> list:
+        import zipfile
+        from .skill_pkg import manifest
+        out = []
+        for f in sorted(self._history(dir_name).glob("*.zip"), key=lambda x: -int(x.stem)) if self._history(dir_name).is_dir() else []:
+            try:
+                with zipfile.ZipFile(f) as z:
+                    names = z.namelist()
+                    man = manifest({n: z.read(n) for n in names if n in ("manifest.yaml", "manifest.yml", "manifest.json")})
+                    desc = parse_skill(z.read("SKILL.md").decode("utf-8", "replace"), dir_name).get("description") or "" if "SKILL.md" in names else ""
+            except (zipfile.BadZipFile, KeyError, OSError):
+                continue
+            out.append({"id": f.stem, "t": int(f.stem), "version": man["version"], "files": len(names), "description": desc})
+        return out
+
+    def skill_restore(self, dir_name: str, vid: str) -> str:
+        """Put an archived version back; the current one goes to history, so a restore can itself be undone."""
+        import zipfile
+        if not re.fullmatch(r"\d{1,16}", vid or ""):
+            raise KeyError(vid)
+        f = self._history(dir_name) / f"{vid}.zip"
+        if not f.is_file():
+            raise KeyError(vid)
+        with zipfile.ZipFile(f) as z:
+            files = {n: z.read(n) for n in z.namelist() if not n.endswith("/")}
+        enabled = slug(dir_name) not in self._disabled()
+        return self.put_skill(dir_name, files, enabled)
 
     def set_skill_enabled(self, dir_name: str, enabled: bool, touch: bool = True):
         dis = self._disabled()
@@ -342,6 +397,7 @@ class Store:
     def delete_skill(self, dir_name: str, updated_at: int | None = None):
         with self.lock:
             shutil.rmtree(self.skills_dir / slug(dir_name), ignore_errors=True)
+            shutil.rmtree(self._history(dir_name), ignore_errors=True)
             self.touch("skill", slug(dir_name), updated_at, deleted=True)
 
     # ---- chats ----

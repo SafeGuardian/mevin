@@ -178,3 +178,54 @@ def test_git_install_pinned_to_previewed_commit(client, monkeypatch):  # noqa: F
     r = client.post("/api/skills/import/git", json={"url": "https://git.company.ru/t/s.git", "commit": p["commit"]})
     assert r.status_code == 409 and "изменился" in r.json()["detail"]
     assert client.post("/api/skills/import/git", json={"url": "https://git.company.ru/t/s.git", "commit": "b" * 40}).status_code == 200
+
+
+def test_manifest_export_versions(tmp_path):
+    from mevin import skill_pkg as sp
+    from mevin.store import Store
+    st = Store(tmp_path)
+    man = b"name: mail\nversion: 1.2.0\ntools: [fs_read, shell_exec]\npermissions:\n  - network\n"
+    st.put_skill("mail", {"SKILL.md": b"---\nname: mail\ndescription: v1\n---\nbody", "manifest.yaml": man, "scripts/run.py": b"print(1)"})
+    k = st.skills()[0]
+    assert (k["version"], k["tools"], k["permissions"], k["scripts"]) == ("1.2.0", ["fs_read", "shell_exec"], ["network"], True)
+    assert sp.manifest({"manifest.json": b'{"version": 2, "tools": "git"}'})["tools"] == ["git"]
+    assert st.skill_versions("mail") == []
+    st.put_skill("mail", {"SKILL.md": b"---\nname: mail\ndescription: v2\n---\nbody"})
+    vs = st.skill_versions("mail")
+    assert len(vs) == 1 and vs[0]["version"] == "1.2.0" and vs[0]["description"] == "v1"
+    st.skill_restore("mail", vs[0]["id"])
+    assert st.skills()[0]["description"] == "v1" and [v["description"] for v in st.skill_versions("mail")] == ["v2", "v1"]
+    z = zipfile.ZipFile(io.BytesIO(sp.pack(st, ["mail"])))
+    assert sorted(z.namelist()) == ["mail/SKILL.md", "mail/manifest.yaml", "mail/scripts/run.py"]
+    root = tmp_path / "re"
+    root.mkdir()
+    sp.unzip(sp.pack(st, ["mail"]), root)
+    assert [s["dir"] for s in sp.scan(root)] == ["mail"]  # an export imports back
+    for i in range(15):
+        st.put_skill("mail", {"SKILL.md": f"---\nname: mail\ndescription: {i}\n---\n".encode()})
+    assert len(st.skill_versions("mail")) == st.SKILL_HISTORY
+    with pytest.raises(KeyError):
+        st.skill_restore("mail", "../x")
+    st.delete_skill("mail")
+    assert st.skill_versions("mail") == [] and st.skills() == []
+
+
+def test_export_versions_api(client):  # noqa: F811
+    _login(client)
+    st = main.store
+    st.put_skill("a", {"SKILL.md": b"---\nname: a\ndescription: one\n---\n"})
+    st.put_skill("a", {"SKILL.md": b"---\nname: a\ndescription: two\n---\n"})
+    r = client.get("/api/skills/export?dirs=a")
+    assert r.status_code == 200 and r.headers["content-type"] == "application/zip"
+    assert zipfile.ZipFile(io.BytesIO(r.content)).namelist() == ["a/SKILL.md"]
+    vid = client.get("/api/skills/a/versions").json()[0]["id"]
+    assert client.post(f"/api/skills/a/versions/{vid}/restore").status_code == 200
+    assert st.skills()[0]["description"] == "one"
+    assert client.post("/api/skills/a/versions/123/restore").status_code == 404
+
+
+def test_manifest_without_pyyaml(monkeypatch):
+    import sys
+    monkeypatch.setitem(sys.modules, "yaml", None)
+    m = skill_pkg.manifest({"manifest.yaml": b"version: '1.0'\ntools: [git, fs_read]\npermissions:\n  - network\n  - \"secrets\"\nname: x\n"})
+    assert (m["version"], m["tools"], m["permissions"], m["name"]) == ("1.0", ["git", "fs_read"], ["network", "secrets"], "x")

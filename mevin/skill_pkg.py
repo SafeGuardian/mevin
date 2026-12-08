@@ -104,13 +104,9 @@ def scan(root: Path) -> list:
         except UnicodeDecodeError:
             continue  # the agent reads SKILL.md as UTF-8 text
         s = parse_skill(md, d.name if d != root else "skill")
-        ver = ""
-        for mf in ("manifest.yaml", "manifest.yml", "manifest.json"):
-            m = re.search(r'["\']?version["\']?\s*[:=]\s*["\']?([\w.+-]+)', files.get(mf, b"").decode(errors="replace"))
-            if m:
-                ver = m[1]
-                break
-        out.append({"dir": slug(s["name"]), "name": s["name"], "description": s.get("description") or "", "version": ver,
+        man = manifest(files)
+        out.append({"dir": slug(s["name"]), "name": s["name"], "description": s.get("description") or "", "version": man["version"],
+                    "tools": man["tools"], "permissions": man["permissions"], "scripts": has_scripts(files),
                     "path": d.relative_to(root).as_posix() if d != root else "", "files": files, "skipped": skipped})
     dup = {d for d in (x["dir"] for x in out) if sum(y["dir"] == d for y in out) > 1}
     gen = [s for s in out if s["dir"] in dup]
@@ -122,6 +118,54 @@ def scan(root: Path) -> list:
     if len({x["dir"] for x in out}) < len(out):
         raise PackageError("В пакете навыки с совпадающими id, переименуйте их")
     return out
+
+
+def manifest(files: dict) -> dict:
+    """manifest.yaml/.yml/.json of a skill: {"version", "tools", "permissions", "requires"}; unknown keys are kept."""
+    for mf in ("manifest.yaml", "manifest.yml", "manifest.json"):
+        raw = files.get(mf)
+        if raw is None:
+            continue
+        text = (raw if isinstance(raw, bytes) else str(raw).encode()).decode("utf-8", "replace")
+        m = None
+        try:
+            import json
+            m = json.loads(text) if mf.endswith(".json") else None
+            if m is None:
+                import yaml
+                m = yaml.safe_load(text)
+        except Exception:
+            m = None
+        if not isinstance(m, dict):  # no PyYAML or a broken file: plain "key: value" and "key: [a, b]" lines
+            m, key = {}, None
+            for line in text.splitlines():
+                if (kv := re.match(r"^([A-Za-z_][\w-]*)[ \t]*:[ \t]*(.*?)[ \t]*$", line)):
+                    key, v = kv[1], kv[2].strip("\"'")
+                    m[key] = [x.strip(" \"'") for x in v.strip("[]").split(",") if x.strip()] if v.startswith("[") or not v else v
+                elif key and (it := re.match(r"^[ \t]+-[ \t]*(.+?)[ \t]*$", line)) and isinstance(m.get(key), list):
+                    m[key].append(it[1].strip("\"'"))
+        out = {k: v for k, v in m.items() if isinstance(k, str)}
+        out["version"] = str(out.get("version") or "")
+        for k in ("tools", "permissions", "requires"):
+            v = out.get(k)
+            out[k] = [str(x) for x in v] if isinstance(v, list) else [str(v)] if v else []
+        return out
+    return {"version": "", "tools": [], "permissions": [], "requires": []}
+
+
+def has_scripts(files: dict) -> bool:
+    return any(r.rsplit(".", 1)[-1].lower() in ("py", "sh", "js", "ts", "rb", "pl", "ps1", "bat") for r in files)
+
+
+def pack(store, dirs: list) -> bytes:
+    """ZIP of installed skills, one folder per skill: imports back through /api/skills/import/zip."""
+    import base64
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        for d in dirs:
+            for rel, data in sorted(store.skill_files(d).items()):
+                z.writestr(f"{d}/{rel}", base64.b64decode(data))
+    return buf.getvalue()
 
 
 def public(skills: list) -> list:
