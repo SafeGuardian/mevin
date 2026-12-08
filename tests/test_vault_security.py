@@ -150,6 +150,7 @@ def test_rekey_refuses_before_touching_vault_when_env_not_writable(tmp_path, mon
     Vault(data).put({"id": "a", "name": "a", "secret": "s"}, 1)
     before = (data / "vault.enc").read_bytes()
     ro.chmod(0o500)
+    monkeypatch.delenv("MEVIN_VAULT_KEY_FILE", raising=False)
     monkeypatch.setenv("MEVIN_DATA", str(data))
     monkeypatch.setattr(cli, "ENV_FILE", ro / "mevin.env")
     try:
