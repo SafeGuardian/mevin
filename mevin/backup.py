@@ -7,6 +7,7 @@ import stat
 import tempfile
 import zipfile
 from pathlib import Path, PurePosixPath
+from .shards import NAME,backup_names
 
 ROOT_FILES = {"settings.json","mcp.json","mirage.db","operations.db","vault.enc","usage.json",
               "policy_audit.jsonl","vault_audit.jsonl","ssh_known_hosts","playbooks.json"}
@@ -18,7 +19,7 @@ def allowed(name, workspace=False):
     p = PurePosixPath(name)
     return (not p.is_absolute() and "\\" not in name and ":" not in name and
             all(x not in ("", ".", "..") for x in name.split("/")) and
-            (name in ROOT_FILES or (len(p.parts)>1 and p.parts[0] in ROOT_DIRS | ({"workspace"} if workspace else set()))))
+            (name in ROOT_FILES or NAME.fullmatch(name) or (len(p.parts)>1 and p.parts[0] in ROOT_DIRS | ({"workspace"} if workspace else set()))))
 
 def create(root, output, workspace=False):
     root, output = Path(root).resolve(), Path(output).expanduser().absolute()
@@ -31,10 +32,13 @@ def create(root, output, workspace=False):
     if conf.get("optionalEngines",{}).get("modules",{}).get("backup") is not True:
         raise PermissionError("Enable Backup Engine in the panel first")
     # Require a stopped instance and checkpointed DB. A WAL can contain committed data.
-    for db in ("mirage.db","operations.db"):
+    # Reject uncheckpointed files before opening the catalogue read-only.
+    shard_files=[p.name for p in root.iterdir() if NAME.fullmatch(p.name)]
+    for db in ("mirage.db","operations.db",*shard_files):
         wal=root/(db+"-wal")
         if wal.exists() and wal.stat().st_size:
             raise ValueError("Nonempty SQLite WAL; stop Mevin cleanly and checkpoint before backup")
+    backup_names(root)
     if not hasattr(os,"O_NOFOLLOW"):
         raise ValueError("Offline backup requires POSIX no-follow support")
     files=[]
@@ -112,6 +116,7 @@ def restore(archive,target):
                     p.chmod(0o700)
             if set(i.filename for i in infos)!={"manifest.json"}|{"data/"+n for n in names}:
                 raise ValueError("Unexpected archive entries")
+        backup_names(stage)
         # No overwrite, including an empty pre-existing directory; copy only after complete validation.
         target.mkdir(mode=0o700)
         try:
