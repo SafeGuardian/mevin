@@ -1124,6 +1124,7 @@ async def _skill_package(src: str, body: dict, data: bytes = b"") -> dict:
     from . import skill_pkg as sp
     from .vault import site_ok
     only = [x for x in (body.get("only") or []) if x] or None
+    commit = ""
     with tempfile.TemporaryDirectory() as t:
         root = Path(t) / "pkg"
         root.mkdir()
@@ -1142,19 +1143,22 @@ async def _skill_package(src: str, body: dict, data: bytes = b"") -> dict:
                     user, pw = e.get("user") or "git", e.get("secret") or ""
                     runner.vault.audit(e.get("name") or sec, f"skill git clone {url.split('//', 1)[1].split('/', 1)[0]}", "panel")
                 root.rmdir()
-                await sp.clone(url, ref, root, user, pw)
+                commit = await sp.clone(url, ref, root, user, pw) or ""
+                want = (body.get("commit") or "").strip().lower()
+                if want and commit and commit != want:
+                    raise HTTPException(409, f"Репозиторий изменился после просмотра (был {want[:12]}, сейчас {commit[:12]}): откройте просмотр заново")
             found = await asyncio.to_thread(sp.scan, root)
         except sp.PackageError as e:
             raise HTTPException(400, str(e))
         if not found:
             raise HTTPException(400, "В пакете нет ни одного SKILL.md")
         if body.get("dry"):
-            return {"skills": sp.public(found)}
+            return {"skills": sp.public(found), "commit": commit}
         res, missing = sp.install(store, found, only, body.get("enabled", True) is not False)
     if src == "git" and body.get("save"):
         repos = [r for r in store.settings().get("skillGitRepos") or [] if r.get("url") != body["url"]]
-        store.set_protected("skillGitRepos", repos + [{"url": body["url"], "ref": body.get("ref") or "", "secret": body.get("secret") or "", "only": only or []}])
-    return {"installed": res, "missing": missing}
+        store.set_protected("skillGitRepos", repos + [{"url": body["url"], "ref": body.get("ref") or "", "secret": body.get("secret") or "", "only": only or [], "commit": commit}])
+    return {"installed": res, "missing": missing, "commit": commit}
 
 
 @app.post("/api/skills/import/zip")

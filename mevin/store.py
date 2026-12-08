@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import sqlite3
+import tempfile
 import threading
 import time
 import uuid
@@ -296,7 +297,7 @@ class Store:
         out = []
         for d in sorted(self.skills_dir.iterdir()) if self.skills_dir.exists() else []:
             f = d / "SKILL.md"
-            if d.is_dir() and f.exists():
+            if d.is_dir() and not d.name.startswith(".") and f.exists():  # .x.new-/.x.old-: an install in progress
                 m = next((re.search(r'["\']?version["\']?\s*[:=]\s*["\']?([\w.+-]+)', x.read_text("utf-8", "replace"))
                           for x in (d / "manifest.yaml", d / "manifest.yml", d / "manifest.json") if x.is_file()), None)
                 out.append({**parse_skill(f.read_text("utf-8"), d.name), "dir": d.name, "enabled": d.name not in dis, "version": m[1] if m else ""})
@@ -310,12 +311,23 @@ class Store:
         dir_name = slug(dir_name)
         with self.lock:
             d = self.skills_dir / dir_name
-            shutil.rmtree(d, ignore_errors=True)
-            d.mkdir(parents=True)
-            for rel, data in files.items():
-                f = d / safe_rel(rel)
-                f.parent.mkdir(parents=True, exist_ok=True)
-                f.write_bytes(data if isinstance(data, bytes) else base64.b64decode(data) if b64 else data.encode())
+            new = Path(tempfile.mkdtemp(prefix=f".{dir_name}.new-", dir=self.skills_dir))
+            old = d.with_name(f".{dir_name}.old-{new.name.rsplit('-', 1)[1]}")
+            try:
+                for rel, data in files.items():
+                    f = new / safe_rel(rel)
+                    f.parent.mkdir(parents=True, exist_ok=True)
+                    f.write_bytes(data if isinstance(data, bytes) else base64.b64decode(data) if b64 else data.encode())
+                new.chmod(0o755)
+                if d.exists():
+                    d.rename(old)  # the old version stays whole until the new one is complete
+                new.rename(d)
+            except BaseException:
+                shutil.rmtree(new, ignore_errors=True)
+                if not d.exists() and old.exists():
+                    old.rename(d)
+                raise
+            shutil.rmtree(old, ignore_errors=True)
             self.set_skill_enabled(dir_name, enabled, touch=False)
             self.touch("skill", dir_name, updated_at)
         return dir_name

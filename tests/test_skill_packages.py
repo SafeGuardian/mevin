@@ -148,3 +148,33 @@ def test_vault_opens_when_key_returns(tmp_path, monkeypatch):
         v.list()
     kf.write_bytes(key)
     assert [e["name"] for e in v.list()] == ["a"]
+
+
+def test_put_skill_is_atomic(tmp_path, monkeypatch):
+    from mevin.store import Store
+    st = Store(tmp_path)
+    st.put_skill("s", {"SKILL.md": b"---\nname: s\ndescription: d\n---\nv1"})
+    def bad(*a):
+        raise OSError("disk full")
+    monkeypatch.setattr("mevin.store.safe_rel", bad)
+    with pytest.raises(OSError):
+        st.put_skill("s", {"SKILL.md": b"v2"})
+    assert (st.skills_dir / "s" / "SKILL.md").read_bytes().endswith(b"v1")  # the old version is still whole
+    assert [d.name for d in st.skills_dir.iterdir() if d.is_dir()] == ["s"]
+
+
+def test_git_install_pinned_to_previewed_commit(client, monkeypatch):  # noqa: F811
+    sha = ["a" * 40]
+
+    async def fake_clone(url, ref, dest, user="", password="", timeout=180):
+        (dest / "s").mkdir(parents=True)
+        (dest / "s" / "SKILL.md").write_text("---\nname: s\ndescription: d\n---\nx")
+        return sha[0]
+    monkeypatch.setattr(skill_pkg, "clone", fake_clone)
+    _login(client)
+    p = client.post("/api/skills/import/git", json={"url": "https://git.company.ru/t/s.git", "dry": True}).json()
+    assert p["commit"] == sha[0]
+    sha[0] = "b" * 40  # pushed between the preview and the install
+    r = client.post("/api/skills/import/git", json={"url": "https://git.company.ru/t/s.git", "commit": p["commit"]})
+    assert r.status_code == 409 and "изменился" in r.json()["detail"]
+    assert client.post("/api/skills/import/git", json={"url": "https://git.company.ru/t/s.git", "commit": "b" * 40}).status_code == 200
