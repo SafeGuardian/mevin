@@ -98,7 +98,10 @@ def scan(root: Path) -> list:
                 skipped.append(f"{rel}: превышен размер навыка")
             else:
                 files[rel], size = f.read_bytes(), size + sz
-        md = files["SKILL.md"].decode("utf-8", errors="replace")
+        try:
+            md = files["SKILL.md"].decode("utf-8")
+        except UnicodeDecodeError:
+            continue  # the agent reads SKILL.md as UTF-8 text
         s = parse_skill(md, d.name if d != root else "skill")
         ver = ""
         for mf in ("manifest.yaml", "manifest.yml", "manifest.json"):
@@ -106,7 +109,10 @@ def scan(root: Path) -> list:
             if m:
                 ver = m[1]
                 break
-        out.append({"dir": slug(s["name"]), "name": s["name"], "description": s.get("description") or "", "version": ver,
+        sd, n = slug(s["name"]), 2
+        while any(x["dir"] == sd for x in out):
+            sd, n = f"{slug(s['name'])}-{n}", n + 1
+        out.append({"dir": sd, "name": s["name"], "description": s.get("description") or "", "version": ver,
                     "path": d.relative_to(root).as_posix() if d != root else "", "files": files, "skipped": skipped})
     return out
 
@@ -135,7 +141,7 @@ async def clone(url: str, ref: str, dest: Path, user: str = "", password: str = 
                "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", "MEVIN_GIT_USER": user, "MEVIN_GIT_PASS": password,
                "GIT_LFS_SKIP_SMUDGE": "1"}
         cmd = ["git", "-c", "credential.helper=", "-c", "core.symlinks=false", "-c", "core.hooksPath=/dev/null", "-c", "protocol.allow=never",
-               "-c", "protocol.https.allow=always", "-c", "http.followRedirects=initial", "clone", "--depth", "1", "--no-tags", "--single-branch",
+               "-c", "protocol.https.allow=always", "-c", "http.followRedirects=false", "clone", "--depth", "1", "--no-tags", "--single-branch",
                "--no-recurse-submodules", *(["--branch", ref] if ref else []), "--", url, str(dest)]
         p = await asyncio.create_subprocess_exec(*cmd, env=env, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
                                                  stderr=asyncio.subprocess.STDOUT, start_new_session=True)
@@ -158,11 +164,12 @@ async def clone(url: str, ref: str, dest: Path, user: str = "", password: str = 
 
 
 def install(store, skills: list, only=None, enabled: bool = True) -> list:
-    have = {s["dir"] for s in store.skills()}
+    """Selected skills (by dir); an update keeps an installed skill's on/off state. Returns (installed, selected names not in the package)."""
+    have = {s["dir"]: s["enabled"] for s in store.skills()}
     out = []
     for s in skills:
-        if only and s["dir"] not in only and s["name"] not in only:
+        if only and s["dir"] not in only:
             continue
-        d = store.put_skill(s["dir"], s["files"], enabled)
+        d = store.put_skill(s["dir"], s["files"], have.get(s["dir"], enabled))
         out.append({"dir": d, "name": s["name"], "version": s["version"], "updated": d in have, "skipped": s["skipped"]})
-    return out
+    return out, [x for x in only or [] if x not in {s["dir"] for s in skills}]

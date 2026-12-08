@@ -795,7 +795,7 @@ async function skillsPage(tab = S.skTab || "installed") {
     $("#skRepos").innerHTML = (st.skillGitRepos || []).map((r, i) => `<div class="card row small">${icon("lock", "dim")}<div class="grow ell">${esc(r.url)}${r.ref ? " · " + esc(r.ref) : ""}${r.secret ? ` · сейф: ${esc(r.secret)}` : ""}</div>
       <button class="btn sm ghost" data-rup="${i}">${icon("sync")}Обновить</button><button class="ib" data-rdel="${i}" title="Убрать источник">${icon("close")}</button></div>`).join("");
     $$("[data-rup]").forEach(b => b.onclick = async () => { const r = st.skillGitRepos[+b.dataset.rup]; b.disabled = true;
-      try { const x = await api("/api/skills/import/git", {method: "POST", body: {url: r.url, ref: r.ref, secret: r.secret, only: r.only}}); toast("Обновлено: " + x.installed.map(k => k.name).join(", ")); skillsPage(); }
+      try { const x = await api("/api/skills/import/git", {method: "POST", body: {url: r.url, ref: r.ref, secret: r.secret, only: r.only}}); toast("Обновлено: " + (x.installed.map(k => k.name).join(", ") || "ничего") + (x.missing.length ? ". Нет в репозитории: " + x.missing.join(", ") : "")); skillsPage(); }
       catch (e) { toast(e.message); b.disabled = false; } });
     $$("[data-rdel]").forEach(b => b.onclick = async () => { const repos = st.skillGitRepos.filter((_, i) => i !== +b.dataset.rdel);
       await api("/api/skills/git-repos", {method: "PUT", body: {repos}}); skillsPage(); });

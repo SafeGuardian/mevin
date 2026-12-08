@@ -89,3 +89,20 @@ def test_git_credentials_from_vault_bound_to_host(client, monkeypatch):  # noqa:
 def test_git_url_checks(url):
     with pytest.raises(skill_pkg.PackageError):
         skill_pkg.check_url(url)
+
+
+def test_update_keeps_disabled_and_reports_missing(client):  # noqa: F811
+    _login(client)
+    data = _zip({"a/SKILL.md": MD.format(n="one"), "b/SKILL.md": MD.format(n="one"), "c/SKILL.md": b"---\nname: bad\n---\n\xff\xfe"})
+    p = client.post("/api/skills/import/zip?dry=1", content=data).json()["skills"]
+    assert sorted(s["dir"] for s in p) == ["one", "one-2"]
+    client.post("/api/skills/import/zip?only=one-2", content=data)
+    main.store.set_skill_enabled("one-2", False)
+    r = client.post("/api/skills/import/zip?only=one-2,gone", content=data).json()
+    assert r["missing"] == ["gone"] and r["installed"][0]["updated"]
+    assert [(s["dir"], s["enabled"]) for s in main.store.skills()] == [("one-2", False)]
+
+
+def test_device_settings_hide_git_sources(client):  # noqa: F811
+    main.store.set_protected("skillGitRepos", [{"url": "https://git.x/y", "secret": "corp-git"}])
+    assert "skillGitRepos" not in client.get("/api/settings", headers=pair(client)).json()

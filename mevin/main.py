@@ -1113,11 +1113,11 @@ async def _skill_package(src: str, body: dict, data: bytes = b"") -> dict:
             raise HTTPException(400, "В пакете нет ни одного SKILL.md")
         if body.get("dry"):
             return {"skills": sp.public(found)}
-        res = sp.install(store, found, only, body.get("enabled", True) is not False)
+        res, missing = sp.install(store, found, only, body.get("enabled", True) is not False)
     if src == "git" and body.get("save"):
         repos = [r for r in store.settings().get("skillGitRepos") or [] if r.get("url") != body["url"]]
         store.set_protected("skillGitRepos", repos + [{"url": body["url"], "ref": body.get("ref") or "", "secret": body.get("secret") or "", "only": only or []}])
-    return {"installed": res}
+    return {"installed": res, "missing": missing}
 
 
 @app.post("/api/skills/import/zip")
@@ -1155,8 +1155,9 @@ def usage_get(_: str = Depends(auth)):
 
 
 @app.get("/api/settings")
-def settings_get(_: str = Depends(auth)):
-    return store.settings()
+def settings_get(who: str = Depends(auth)):
+    s = store.settings()
+    return s if who == "admin" else {k: v for k, v in s.items() if k != "skillGitRepos"}  # vault entry names stay in the panel
 
 
 @app.put("/api/settings")
