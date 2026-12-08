@@ -247,6 +247,24 @@ def cmd_vault(a) -> int:
     return 0
 
 
+def cmd_backup(a):
+    import zipfile
+    from . import backup
+    try:
+        if a.action == "create":
+            from . import config
+            n = backup.create(config.DATA, a.archive, a.workspace)
+        else:
+            if not a.target:
+                raise ValueError("restore requires --target")
+            n = backup.restore(a.archive, a.target)
+        print(f"Backup: {n} files. Keep the archive private; restore the vault key separately.")
+        return 0
+    except (OSError, ValueError, KeyError, TypeError, zipfile.BadZipFile) as e:
+        print(f"Backup failed: {e}")
+        return 1
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="mevin", description="Mevin — свой ИИ-агент: веб-панель, телефон, ПК, MCP, навыки, боты.")
     ap.add_argument("--version", action="version", version=f"mevin {__version__}")
@@ -288,6 +306,13 @@ def main(argv=None) -> int:
     p.add_argument("action", choices=["rekey"])
     p.add_argument("--key-file", required=True, help="файл ключа, например /etc/mevin/vault.key")
     p.set_defaults(fn=cmd_vault)
+    p = sub.add_parser("backup", help="локальная резервная копия остановленного Mevin")
+    p.add_argument("action", choices=["create", "restore"])
+    p.add_argument("--archive", required=True)
+    p.add_argument("--target", help="новая папка для restore")
+    p.add_argument("--workspace", action="store_true", help="включить workspace (без symlinks)")
+    p.add_argument("--offline", action="store_true", required=True, help="подтвердить остановку Mevin")
+    p.set_defaults(fn=cmd_backup)
     p = sub.add_parser("doctor", help="что установлено")
     p.set_defaults(fn=cmd_doctor)
     a = ap.parse_args(argv)

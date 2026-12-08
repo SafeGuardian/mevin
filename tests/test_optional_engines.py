@@ -4,6 +4,7 @@ from types import SimpleNamespace
 import pytest
 from mevin.ops import Engines, validate_config
 from mevin.store import Store
+from tests.test_api import client  # noqa: F401
 
 def make(tmp_path, **mods):
     st = Store(tmp_path)
@@ -84,3 +85,29 @@ def test_memory_scope_and_expiry(tmp_path):
     e.memory_record("two",{"text":"release other","source":"mail-2"})
     e.memory_record("one",{"text":"release old","source":"mail-3","expires":"2000-01-01"})
     assert [x["source"] for x in e.memory_search("one","release")] == ["mail-1"]
+
+
+def test_backup_no_overwrite_and_no_key(tmp_path):
+    from mevin import backup
+    root=tmp_path/"data";root.mkdir()
+    (root/"settings.json").write_text('{"optionalEngines":{"modules":{"backup":true}}}')
+    (root/"vault.enc").write_bytes(b"encrypted")
+    (root/"vault.key").write_text("private")
+    a=tmp_path/"backup.zip"
+    assert backup.create(root,a)==2
+    target=tmp_path/"restored"
+    assert backup.restore(a,target)==2
+    assert (target/"vault.enc").read_bytes()==b"encrypted" and not (target/"vault.key").exists()
+    with pytest.raises(ValueError):
+        backup.restore(a,target)
+
+def test_admin_only_new_routes(client):
+    from tests.test_api import pair
+    h=pair(client)
+    assert client.get("/api/ops/config",headers=h).status_code==403
+    assert client.put("/api/ops/config",headers=h,json={"modules":{"tasks":True}}).status_code==403
+    assert client.post("/api/login",json={"password":"pw"}).status_code==200
+    assert client.get("/api/ops/records/task").status_code==403
+    assert client.put("/api/ops/config",json={"modules":{"tasks":True}}).status_code==200
+    assert client.put("/api/ops/tasks/new",json={"title":"Test"}).status_code==200
+    assert len(client.get("/api/ops/records/task").json())==1

@@ -75,3 +75,7 @@ How a run recovers and stops:
 | `escalateModel` | Optional model for escalation |
 
 Some settings are exposed only in the classic panel. Budget enforcement depends on provider support; a streaming cutoff is not a guaranteed server-side cancellation. See [models](models.md).
+
+## Optional engines
+
+The administrator configures `optionalEngines` via the V2 **Движки** page or `PUT /api/ops/config`. Ordinary settings writes and phone sync cannot change this configuration. All modules default to off. See [engines](engines.md) for validation, dependencies and limits.
