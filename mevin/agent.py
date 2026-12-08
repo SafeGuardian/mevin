@@ -818,8 +818,8 @@ class Runner:
                     notice_cb("В очереди к модели: она занята другими чатами…")
                 async with gate:
                     resolved = llm.resolve(s)
-                    async with self.engines.provider_slot(resolved):
-                        r = await llm.chat({**s, "_ops_resolved": False, "_ops_guard": self.engines.data_guard, "_ops_no_proxy": self.engines.on("data_policy")}, messages, specs, on_delta, effort, s.get("temperature"))
+                    async with self.engines.provider_slot(resolved,count=False):
+                        r = await llm.chat({**s, "_ops_resolved": False, "_ops_count": self.engines.provider_request, "_ops_guard": self.engines.data_guard, "_ops_no_proxy": self.engines.on("data_policy")}, messages, specs, on_delta, effort, s.get("temperature"))
                 self.store.add_usage(s.get("model", ""), r.get("usage"), r.get("perf"), inference.endpoint(s))
                 return r
             except (httpx.TransportError, llm.LlmError) as e:

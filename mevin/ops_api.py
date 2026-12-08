@@ -147,6 +147,11 @@ def router_for(get, admin):
         with e.store.lock:
             return dict(e.inspect)
 
+    @router.get("/providers")
+    def providers():
+        e,_=get()
+        return run(e.provider_status)
+
     @router.get("/metrics")
     def metrics():
         e, _ = get()
@@ -160,34 +165,14 @@ def router_for(get, admin):
 
     @router.post("/benchmark")
     async def benchmark(body: dict = Body(...)):
-        e, _ = get()
-        run(e.require, "benchmark")
-        # Only fixed, synthetic prompts; no chat history, tools or secrets.
-        model = body.get("model")
-        if not isinstance(model, str) or not model.strip() or len(model) > 200:
-            raise HTTPException(400, "Choose a model")
-        s = {**e.store.settings(), "model": model}
-        resolved = llm.resolve(s)
-        if resolved.get("providerType") == "gigacode":
-            raise HTTPException(400, "Benchmark uses HTTP model endpoints only")
-        cases = [("Return only the integer 17 + 25.", "42"), ("Return only the word BLUE in lowercase.", "blue"),
-                 ("Return only the integer: how many items are in [2, 4, 6]?", "3")]
-        result = {"id": ident(), "model": model, "at": now(), "cases": []}
-        for prompt, expected in cases:
-            run(e.require, "benchmark")
-            start = time.monotonic()
-            try:
-                async def call():
-                    async with e.provider_slot(resolved):
-                        return await llm.chat({**s, "_ops_resolved": False, "_ops_guard": e.data_guard, "_ops_no_proxy": e.on("data_policy")}, [{"role":"user","content":prompt}], [], reasoning_effort="none", temperature=0)
-                r = await asyncio.wait_for(call(), 45)
-                ok = not r.get("tool_calls") and (r.get("content") or "").strip() == expected
-                status = "passed" if ok else "failed"
-            except (Exception, asyncio.TimeoutError):
-                status = "unverified"
-            result["cases"].append({"status": status, "milliseconds": int((time.monotonic()-start)*1000)})
-        e.put("benchmark", result["id"], result)
-        return result
+        from .ops_benchmark import execute
+        e,_=get()
+        try:
+            return await execute(e,body)
+        except PermissionError as ex:
+            raise HTTPException(403,str(ex)) from ex
+        except ValueError as ex:
+            raise HTTPException(400,str(ex)) from ex
 
     return router
 

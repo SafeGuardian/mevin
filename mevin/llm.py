@@ -212,6 +212,9 @@ async def chat(settings: dict, messages: list, tools: list, on_delta=None, reaso
     content, reasoning, calls, finish, done, usage = [], [], {}, None, False, None
     in_think, timings, t0, first, th, cut = False, None, time.time(), None, [None, None], False
     hard = float(settings.get("_thinkSec") or 0)
+    counter=settings.get("_ops_count")
+    if callable(counter):
+        counter(settings)
     async with client(settings, httpx.Timeout(600, connect=20)) as c:
         async with c.stream("POST", settings["baseUrl"].rstrip("/") + "/chat/completions", json=body, headers=headers) as r:
             if r.status_code >= 400:

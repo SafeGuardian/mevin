@@ -276,8 +276,33 @@ class Engines:
             raise PermissionError("Data policy: model endpoint not permitted")
         return True
 
+    def provider_request(self,resolved):
+        self.data_guard(resolved)
+        if not self.on("providers"):
+            return
+        url=endpoint(resolved.get("baseUrl") or "")
+        lim=settings(self.store).get("providerLimits",{}).get(url)
+        if not lim:
+            raise PermissionError("Provider has no quota")
+        day=datetime.now(timezone.utc).date().isoformat()
+        with self.store.lock:
+            db=self.db
+            db.execute("DELETE FROM counters WHERE day < ?",(day,))
+            r=db.execute("SELECT calls FROM counters WHERE day=? AND endpoint=?",(day,url)).fetchone()
+            if r and r[0]>=lim["dailyCalls"]:
+                raise PermissionError("Provider daily call quota exhausted")
+            db.execute("INSERT INTO counters VALUES(?,?,1) ON CONFLICT(day,endpoint) DO UPDATE SET calls=calls+1",(day,url))
+
+    def provider_status(self):
+        self.require("providers")
+        day=datetime.now(timezone.utc).date().isoformat()
+        with self.store.lock:
+            rows={r["endpoint"]:r["calls"] for r in self.db.execute("SELECT endpoint,calls FROM counters WHERE day=?",(day,))}
+            return [{"endpoint":url,**lim,"calls":rows.get(url,0),"active":self.active.get(url,0)}
+                    for url,lim in settings(self.store).get("providerLimits",{}).items()]
+
     @asynccontextmanager
-    async def provider_slot(self, resolved):
+    async def provider_slot(self, resolved,count=True):
         if not self.on("providers"):
             self.data_guard(resolved)
             yield
@@ -300,14 +325,8 @@ class Engines:
                     await asyncio.wait_for(self.changed.wait(), 1)
                 except asyncio.TimeoutError:
                     pass
-            day = datetime.now(timezone.utc).date().isoformat()
-            with self.store.lock:
-                db = self.db
-                db.execute("DELETE FROM counters WHERE day < ?", (day,))
-                r = db.execute("SELECT calls FROM counters WHERE day=? AND endpoint=?", (day, url)).fetchone()
-                if r and r[0] >= lim["dailyCalls"]:
-                    raise PermissionError("Provider daily call quota exhausted")
-                db.execute("INSERT INTO counters VALUES(?,?,1) ON CONFLICT(day,endpoint) DO UPDATE SET calls=calls+1", (day, url))
+            if count:
+                self.provider_request(resolved)
             self.active[url] = self.active.get(url, 0) + 1
         try:
             yield

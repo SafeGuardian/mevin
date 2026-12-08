@@ -222,3 +222,32 @@ def test_task_filters_and_artifact_tool(tmp_path):
         result=json.loads(asyncio.run(tools["artifact_capture"].run({"path":"r.txt"})))
         assert result["owner"]=="a" and result["chat"]=="c"
         assert e.artifact(result["id"])[1]==b"file"
+
+
+def test_provider_counts_physical_attempts(tmp_path):
+    st,e=make(tmp_path)
+    st.set_protected("optionalEngines",validate_config({"modules":{"providers":True},"providerLimits":{
+        "http://localhost:8080/v1":{"concurrency":1,"dailyCalls":2}}}))
+    r={"baseUrl":"http://localhost:8080/v1"}
+    async def call():
+        async with e.provider_slot(r,count=False):
+            e.provider_request(r)
+            e.provider_request(r)
+            with pytest.raises(PermissionError):
+                e.provider_request(r)
+    asyncio.run(call())
+    assert e.provider_status()[0]["calls"]==2 and e.provider_status()[0]["active"]==0
+
+def test_benchmark_no_code_execution(tmp_path,monkeypatch):
+    from mevin import llm
+    from mevin.ops_benchmark import execute
+    st,e=make(tmp_path,benchmark=True)
+    st.save_settings({"baseUrl":"http://localhost:8080/v1","model":"x"})
+    async def fake(s,messages,tools,**kw):
+        if tools:
+            return {"tool_calls":[{"name":"lookup_record","arguments":'{"id":"synthetic-17"}'}]}
+        content={"Return only the integer 17 + 25.":"42","Return only the word BLUE in lowercase.":"blue"}.get(messages[0]["content"],"[4,16]")
+        return {"content":content,"usage":{"in":10,"out":2}}
+    monkeypatch.setattr(llm,"chat",fake)
+    r=asyncio.run(execute(e,{"model":"x","suite":"quick"}))
+    assert r["status"]=="done" and len(r["cases"])==4 and all(x["status"]=="passed" for x in r["cases"])

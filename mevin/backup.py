@@ -57,14 +57,15 @@ def create(root, output, workspace=False):
                 h=hashlib.sha256(); size=0
                 srcfd=os.open(p,os.O_RDONLY|os.O_NOFOLLOW)
                 with os.fdopen(srcfd,"rb") as src:
-                    if not stat.S_ISREG(os.fstat(src.fileno()).st_mode):
+                    st=os.fstat(src.fileno())
+                    if not stat.S_ISREG(st.st_mode) or st.st_nlink!=1:
                         raise ValueError("Source changed during backup")
                     with z.open("data/"+name,"w") as dst:
                         while chunk:=src.read(1024*1024):
                             size+=len(chunk);total+=len(chunk)
                             if total>MAX_TOTAL:raise ValueError("Backup too large")
                             h.update(chunk);dst.write(chunk)
-                manifest["files"].append({"path":name,"size":size,"sha256":h.hexdigest()})
+                manifest["files"].append({"path":name,"size":size,"sha256":h.hexdigest(),"executable":bool(st.st_mode&stat.S_IXUSR)})
             z.writestr("manifest.json",json.dumps(manifest,ensure_ascii=False))
         return len(files)
     except BaseException:
@@ -107,6 +108,8 @@ def restore(archive,target):
                         h.update(chunk);dst.write(chunk)
                 if size!=i.file_size or h.hexdigest()!=item["sha256"]:
                     raise ValueError("Backup integrity mismatch")
+                if item.get("executable") is True:
+                    p.chmod(0o700)
             if set(i.filename for i in infos)!={"manifest.json"}|{"data/"+n for n in names}:
                 raise ValueError("Unexpected archive entries")
         # No overwrite, including an empty pre-existing directory; copy only after complete validation.
