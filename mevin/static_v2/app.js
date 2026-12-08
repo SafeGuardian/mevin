@@ -815,7 +815,7 @@ async function skillsPage(tab = S.skTab || "installed") {
       $("#gGo").onclick = async () => { const b = {url: $("#gU").value.trim(), ref: $("#gR").value.trim(), secret: $("#gS").value}, save = $("#gSave").checked;
         $("#gGo").disabled = true; $("#gGo").textContent = "Клонирую…";
         try { const p = await api("/api/skills/import/git", {method: "POST", body: {...b, dry: true}});
-          pkgDialog(b.url, p.skills, (only, enabled) => api("/api/skills/import/git", {method: "POST", body: {...b, only, enabled, save}})); }
+          pkgDialog(b.url + (p.commit ? " @ " + p.commit.slice(0, 12) : ""), p.skills, (only, enabled) => api("/api/skills/import/git", {method: "POST", body: {...b, only, enabled, save, commit: p.commit}})); }
         catch (e) { toast(e.message); $("#gGo").disabled = false; $("#gGo").textContent = "Найти навыки"; } };
     };
     const draw = q => { $("#skL").innerHTML = sk.filter(k => !q || (k.name + " " + (k.description || "")).toLowerCase().includes(q)).slice(0, 300).map(k => `<div class="card row">${icon("bolt")}<div class="grow" style="min-width:0"><div style="font-weight:600">${esc(k.name)}${k.version ? ` <span class="dim small">v${esc(k.version)}</span>` : ""}</div><div class="muted small ell">${esc(k.description || "")}</div></div>
@@ -983,8 +983,9 @@ async function settingsPage() {
       <label class="field"><span>Публичный адрес для сайтов агента (site_publish)</span><input id="sPu" value="${esc(s.publicUrl || "")}" placeholder="https://devin.sf-family.ru"></label>
       <label class="field"><span>Бюджет памяти и знаний в промпте (символов на файл)</span><input id="sMem" type="number" value="${s.memoryChars || 6000}"></label>
       <label class="row small" style="margin:8px 0"><input type="checkbox" id="sTs" ${s.toolSelect !== false ? "checked" : ""}> Отбирать инструменты под шаг (меньше путаницы)</label>
-      <label class="field"><span>Уровень безопасности</span><select id="sSec"><option value="standard">Обычный</option><option value="strict" ${s.securityLevel === "strict" ? "selected" : ""}>Усиленный: без команд вне VM, любая SSH-команда и чужие секреты только с подтверждением/по назначению, список сейфа только в панели</option></select></label>
-      <label class="row small" style="margin:8px 0"><input type="checkbox" id="sHs" ${s.hostShell ? "checked" : ""} ${s.securityLevel === "strict" ? "disabled" : ""}> Команды на сервере вне VM без подтверждения (агент получит доступ к данным Mevin; без этого каждая такая команда ждёт вашего «Выполнить»)</label>
+      <label class="field"><span>Уровень безопасности</span><select id="sSec"><option value="standard">Обычный</option><option value="strict" ${s.securityLevel === "strict" ? "selected" : ""}>Усиленный: без команд вне VM, любая SSH-команда и чужие секреты только с подтверждением/по назначению, список сейфа только в панели</option><option value="maximum" ${s.securityLevel === "maximum" ? "selected" : ""}>Максимальный: как усиленный, плюс каждый вызов инструмента проверяет Policy Engine — установка навыков, запись по SSH и секреты в командах только с подтверждением, пароли только по HTTPS, модели, MCP и подтверждения только из панели, журнал решений</option></select></label>
+      ${s.securityLevel === "maximum" ? `<button class="btn sm" id="sPol" style="margin:4px 0 8px">${icon("policy")}Журнал политики</button>` : ""}
+      <label class="row small" style="margin:8px 0"><input type="checkbox" id="sHs" ${s.hostShell ? "checked" : ""} ${(s.securityLevel || "standard") !== "standard" ? "disabled" : ""}> Команды на сервере вне VM без подтверждения (агент получит доступ к данным Mevin; без этого каждая такая команда ждёт вашего «Выполнить»)</label>
       <label class="row small" style="margin:8px 0"><input type="checkbox" id="sCr" ${s.critic !== false ? "checked" : ""}> Критик перед «готово»: сверка с требованиями задачи</label>
       <label class="row small" style="margin:8px 0"><input type="checkbox" id="sAt" ${s.autoTest !== false ? "checked" : ""}> Автопроверка после правок: синтаксис и тесты проекта</label>
       <label class="row small" style="margin:8px 0"><input type="checkbox" id="sLe" ${s.lessons !== false ? "checked" : ""}> Уроки после задач (lessons.md) и подсказки из них в похожих задачах</label>
@@ -1031,7 +1032,13 @@ async function settingsPage() {
     drawPc();
   };
   $("#pAdd").onclick = () => { pull(); provs.push({id: "p" + Date.now().toString(36).slice(-5), name: "", type: "openai", enabled: true, models: []}); drawP(); };
-  $("#sSec").onchange = () => { $("#sHs").disabled = $("#sSec").value === "strict"; };
+  $("#sSec").onchange = () => { $("#sHs").disabled = $("#sSec").value !== "standard"; };
+  if ($("#sPol")) $("#sPol").onclick = async () => {
+    const log = await api("/api/policy/audit?n=300").catch(e => (toast(e.message), []));
+    const EF = {allow: "разрешено", ask: "спросить", deny: "запрещено"}, ch = await api("/api/policy/audit/verify").catch(() => null);
+    const chain = ch ? (ch.ok ? `<div class="small dim">Цепочка записей цела (${ch.records}), последний хеш ${esc((ch.head || "").slice(0, 16))}</div>` : `<div class="small" style="color:var(--red,#e55)">Цепочка нарушена на записи ${ch.broken + 1} из ${ch.records}: журнал изменяли</div>`) : "";
+    dialog(`<h3>Журнал политики</h3>${chain}<div style="max-height:60vh;overflow:auto">${log.map(r => `<div class="small" style="padding:4px 0;border-bottom:1px solid var(--line)"><b>${esc(EF[r.effect] || r.effect)}</b> · ${esc(r.tool)} · ${new Date(r.t).toLocaleString("ru-RU")}${r.rule ? ` · ${esc(r.rule)}` : ""}<div class="dim ell">${esc(JSON.stringify(r.args))}</div></div>`).join("") || '<div class="dim">Пока пусто</div>'}</div><div class="row" style="justify-content:flex-end;margin-top:10px"><button class="btn" onclick="closeDialog()">Закрыть</button></div>`);
+  };
   $("#sS").onclick = async () => { await api("/api/settings/security", {method: "PUT", body: {level: $("#sSec").value, hostShell: $("#sHs").checked}}).catch(e => toast(e.message)); S.settings = await api("/api/settings", {method: "PUT", body: {...s, model: $("#sM").value.trim(), contextChars: +$("#sC").value || 60000, vmLimits: {...(s.vmLimits || {}), memMb: +$("#vM").value || 3072, diskGb: +$("#vD").value || 6, procs: +$("#vP").value || 1024}, maxSteps: +$("#sSt").value || 30, agentName: $("#sN").value.trim() || s.agentName, sessionTools: $("#sT").checked, autoCompress: $("#sA").checked,
     plannerModel: $("#sPl").value.trim(), fallbackModel: $("#sFb").value.trim(), ultraModel: $("#sUl").value.trim(), defaultMode: $("#sDm").value, diffReview: $("#sDr").checked, skillHints: $("#sSh").checked, inferenceController: $("#sIc").checked, fastModel: $("#sFm").value.trim(),
     thinkLevels: $("#sTl").value.split(/[\s,;]+/).map(Number).filter(x => x > 0), thinkStart: +$("#sTst").value || 1024, thinkMin: +$("#sTmn").value || 256, thinkMax: +$("#sTm").value || 4096,

@@ -135,8 +135,8 @@ def check_url(url: str) -> str:
     return u
 
 
-async def clone(url: str, ref: str, dest: Path, user: str = "", password: str = "", timeout: int = 180):
-    """Shallow clone over HTTPS. Credentials go through GIT_ASKPASS from the environment: not in the URL, argv or git config."""
+async def clone(url: str, ref: str, dest: Path, user: str = "", password: str = "", timeout: int = 180) -> str:
+    """Shallow clone over HTTPS, returns the commit SHA. Credentials go through GIT_ASKPASS from the environment: not in the URL, argv or git config."""
     url = check_url(url)
     if ref and (not re.fullmatch(r"[\w./+-]{1,200}", ref) or ref.startswith("-")):
         raise PackageError("Недопустимое имя ветки или тега")
@@ -157,6 +157,11 @@ async def clone(url: str, ref: str, dest: Path, user: str = "", password: str = 
         except asyncio.TimeoutError:
             p.kill()
             raise PackageError(f"git clone не уложился в {timeout} с")
+        sha = b""
+        if p.returncode == 0:
+            r = await asyncio.create_subprocess_exec("git", "-C", str(dest), "-c", "core.hooksPath=/dev/null", "rev-parse", "HEAD", env=env,
+                                                     stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+            sha = (await r.communicate())[0].strip()
     if p.returncode != 0:
         msg = out.decode(errors="replace")
         for s in (password, user):
@@ -168,6 +173,7 @@ async def clone(url: str, ref: str, dest: Path, user: str = "", password: str = 
     total = sum(f.stat().st_size for f in dest.rglob("*") if f.is_file() and ".git" not in f.relative_to(dest).parts)
     if total > MAX_UNPACKED:
         raise PackageError(f"Репозиторий больше {MAX_UNPACKED // 1_000_000} МБ")
+    return sha.decode()
 
 
 def install(store, skills: list, only=None, enabled: bool = True) -> list:

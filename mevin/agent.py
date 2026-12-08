@@ -18,6 +18,7 @@ from .browser import Browser, browser_tools
 from .scheduler import task_tools
 from .vault import Vault, redact, vault_tools
 from .tools import P, Tool, build_tools
+from .policy import maximum
 from . import config
 from .devin_tools import MESSAGE, WAIT, plan_text, session_tools
 from .shells import Shells
@@ -360,7 +361,10 @@ class Runner:
         self.vault = Vault(store.root)
         self.sched = None
         self.browser.redact = lambda t: redact(t, self.vault)
+        self.browser.maximum = lambda: maximum(store)
         self.redact = lambda t: redact(t, self.vault)
+        from .policy import Policy
+        self.policy = Policy(store, self.redact)
         self.shells = Shells(store)
         self.shells.redact = lambda t: redact(t, self.vault)
         self.shells.on_exit = self._shell_exit
@@ -915,6 +919,30 @@ class Runner:
         if d:
             self.update(chat_id, lambda x: x.update(plan=[{"title": t, "status": "pending"} for t in d["steps"]], planTips=d["tips"]))
 
+    def _policy_gate(self, chat_id, prof, bot_id, jail, name, args):
+        """Maximum level: the policy engine decides. None = run as is, dict = run with these args, str = the reply instead of running."""
+        if not maximum(self.store):
+            return None
+        from . import policy
+        from .vm import vm_ready
+        ctx = policy.Ctx(chat_id, prof["id"] if prof else None, bot_id, jail, vm_ready(self.store))
+        d = self.policy.check(name, args, ctx)
+        if d.effect == policy.DENY:
+            return "Отказано политикой безопасности: " + d.reason
+        if d.effect == policy.ASK:
+            if (self.store.chat(chat_id) or {}).get("parentId"):
+                # A sub-agent cannot pause for the user: its parent waits for its result (and a worktree is committed only then).
+                return (f"Отказано политикой безопасности: «{d.reason}» требует подтверждения пользователя, а субагент его ждать не может. "
+                        "Не делай этого; в итоге напиши главному агенту, что нужно сделать и с какими аргументами.")
+            shown = json.dumps(args, ensure_ascii=False, indent=1)  # in full: the approval runs exactly these arguments
+            it = bots.add(self.store, bot_id, chat_id, "permission", f"Разрешить агенту: {d.reason}", f"`{name}`\n```json\n{self.redact(shown)}\n```",
+                          ["Разрешить", "Отклонить"], "", action={"type": "policy", "key": self.policy.key(ctx, name), "tool": name, "args": args})
+            self.block(chat_id, f"Подтверждение в «Нужно вам»: {d.reason}")
+            return (f"Максимальный уровень безопасности: «{d.reason}» требует подтверждения пользователя (id {it['id']} в «Нужно вам»). "
+                    f"Заверши ход. Когда он разрешит, придёт сообщение; тогда вызови {name} ещё раз: выполнится ровно то, что он одобрил. "
+                    "Не обходи подтверждение другими инструментами.")
+        return d.args or None
+
     def _interrupted(self, cid):
         self.update(cid, lambda c: [m.update(streaming=False, content=m.get("content") or "_(остановлено)_") for m in c["messages"] if m.get("streaming")])
 
@@ -1162,13 +1190,18 @@ class Runner:
                             status, text = "ERROR", f"Неизвестный инструмент {call['name']}. Доступны: {', '.join(sorted(by))[:1500]}"
                         elif bad:
                             status, text = "ERROR", bad
+                        elif (gate := self._policy_gate(chat_id, prof, bot_id, bool(jroot), call["name"], args)) and isinstance(gate, str):
+                            status, text = ("DENIED" if gate.startswith("Отказано") else "DONE"), gate
                         else:
+                            args = gate or args
                             from .tools import PROGRESS
                             last_p = [0.0]
 
                             def show(p, mid=tm["id"]):
                                 if time.monotonic() - last_p[0] >= 1 or p.get("final"):
                                     last_p[0] = time.monotonic()
+                                    if maximum(self.store):
+                                        p = {k: self.redact(v) if isinstance(v, str) else v for k, v in p.items()}
                                     self.set_msg(chat_id, mid, progress=p)
                             ptok = PROGRESS.set(show)
                             try:
@@ -1184,6 +1217,8 @@ class Runner:
                     if imgs:
                         text = re.sub(r"\n?\[\[image:[\w.-]+\]\]", "", text)
                         self.set_msg(chat_id, tm["id"], images=imgs)
+                    if maximum(self.store):
+                        text = self.redact(text or "")  # data policy: no secret value leaves a tool, whatever the tool
                     text = smart.clip(text, int(s.get("toolOutputChars") or 12000))
                     if tool is not None and sel is not None and tool not in sel:
                         sel.append(tool)  # called by name from "other tools": send its schema from now on (appended, prefix unchanged)

@@ -24,7 +24,7 @@ from .scheduler import Scheduler
 from . import bots
 from . import remote as remote_mod
 from .store import Store, new_id, now_ms, safe_rel
-from .tools import strict
+from .tools import maximum, strict
 
 logging.basicConfig(level=logging.INFO)
 store: Store = None  # type: ignore
@@ -101,6 +101,15 @@ def auth(request: Request) -> str:
     if v and hmac.compare_digest(_sign(v), c) and int(v.split(":")[1]) > time.time():
         return "admin"
     raise HTTPException(401, "Нужен вход")
+
+
+def panel_only(who: str, what: str):
+    """Maximum level: a phone or PC token cannot change what decides where data and secrets go."""
+    if who != "admin" and maximum(store):
+        raise HTTPException(403, f"Максимальный уровень безопасности: {what} — только в веб-панели")
+
+
+SENSITIVE_SETTINGS = ("baseUrl", "apiKey", "fallbackBaseUrl", "fallbackApiKey", "providers", "agents")
 
 
 def admin(who: str = Depends(auth)) -> str:
@@ -204,7 +213,8 @@ def _keep_server_settings(cur: dict, pushed: dict) -> dict:
 
 
 @app.post("/api/sync")
-def sync(body: dict = Body(...), _: str = Depends(auth)):
+def sync(body: dict = Body(...), who: str = Depends(auth)):
+    locked = who != "admin" and maximum(store)  # maximum: model keys, providers, agents and MCP stay with the web panel
     since = int(body.get("since", 0))
     pushed = set()
     for c in body.get("chats", []):
@@ -235,11 +245,14 @@ def sync(body: dict = Body(...), _: str = Depends(auth)):
             pushed.add(("skill", s["dir"]))
     if body.get("settings") and store.newer("settings", "settings", body["settings"].get("updatedAt", 0)):
         with store.lock:  # a panel save between the read and the write must not be undone
-            kept = _keep_server_settings(store.settings(), body["settings"]["value"])
+            cur = store.settings()
+            kept = _keep_server_settings(cur, body["settings"]["value"])
+            if locked:
+                kept = {**{k: v for k, v in kept.items() if k not in SENSITIVE_SETTINGS}, **{k: cur[k] for k in SENSITIVE_SETTINGS if k in cur}}
             store.save_settings(kept, body["settings"]["updatedAt"])
         if kept == body["settings"]["value"]:  # otherwise the device gets the merged copy back
             pushed.add(("settings", "settings"))
-    if body.get("mcp") and store.newer("mcp", "mcp", body["mcp"].get("updatedAt", 0)):
+    if body.get("mcp") and not locked and store.newer("mcp", "mcp", body["mcp"].get("updatedAt", 0)):
         store.save_mcp(body["mcp"]["value"], body["mcp"]["updatedAt"]); pushed.add(("mcp", "mcp"))
     out = {"chats": [], "deletedChats": [], "knowledge": [], "skills": [], "settings": None, "mcp": None}
     skills_by = None
@@ -275,8 +288,8 @@ def sync(body: dict = Body(...), _: str = Depends(auth)):
             out["skills"].append({"dir": row["key"], "deleted": True, "updatedAt": row["updated_at"]} if row["deleted"] or not sk else
                                  {"dir": row["key"], "files": store.skill_files(row["key"]), "enabled": sk["enabled"], "updatedAt": row["updated_at"]})
         elif row["kind"] == "settings":
-            out["settings"] = {"value": store.settings(), "updatedAt": row["updated_at"]}
-        elif row["kind"] == "mcp":
+            out["settings"] = {"value": {k: v for k, v in store.settings().items() if not (locked and k in SENSITIVE_SETTINGS)}, "updatedAt": row["updated_at"]}
+        elif row["kind"] == "mcp" and not locked:
             out["mcp"] = {"value": store.mcp(), "updatedAt": row["updated_at"]}
         if budget:
             added = [x for k in ("chats", "deletedChats", "knowledge", "skills") for x in out[k]][n:]
@@ -338,11 +351,11 @@ def vault_audit(n: int = 200, _: str = Depends(admin)):
 def security(body: dict = Body(...), _: str = Depends(admin)):
     """Only from the web panel: a phone, a PC token or the agent itself cannot lower the security level."""
     level = body.get("level", store.settings().get("securityLevel") or "standard")
-    if level not in ("standard", "strict"):
-        raise HTTPException(400, "level: standard или strict")
+    if level not in ("standard", "strict", "maximum"):
+        raise HTTPException(400, "level: standard, strict или maximum")
     store.set_protected("securityLevel", level)
-    if "hostShell" in body:
-        store.set_protected("hostShell", bool(body["hostShell"]) and level != "strict")
+    if "hostShell" in body or level != "standard":
+        store.set_protected("hostShell", bool(body.get("hostShell")) and level == "standard")
     s = store.settings()
     return {"securityLevel": s.get("securityLevel"), "hostShell": bool(s.get("hostShell"))}
 
@@ -810,19 +823,23 @@ def _save_bot(bid: str, fn):
 
 
 @app.get("/api/bots")
-def bot_list(_: str = Depends(auth)):
+def bot_list(who: str = Depends(auth)):
     tasks_by = {}
     for t in sched.list():
         tasks_by.setdefault(t.get("agent"), []).append(t)
     open_by = {}
     for i in bots.inbox(store):
         open_by[i.get("bot")] = open_by.get(i.get("bot"), 0) + 1
-    return {"bots": [{**b, "tasks": tasks_by.get(b["id"], []), "inbox": open_by.get(b["id"], 0)} for b in bots.bots(store.settings())],
+    hide = ("secrets", "mcp") if who != "admin" and maximum(store) else ()
+    return {"bots": [{**{k: v for k, v in b.items() if k not in hide}, "tasks": tasks_by.get(b["id"], []), "inbox": open_by.get(b["id"], 0)} for b in bots.bots(store.settings())],
             "templates": bots.TEMPLATES}
 
 
 @app.post("/api/bots")
-def bot_create(body: dict = Body(...), _: str = Depends(auth)):
+def bot_create(body: dict = Body(...), who: str = Depends(auth)):
+    panel_only(who, "создание ботов (это профили агентов)")
+    if body.get("secrets") or body.get("mcp"):
+        panel_only(who, "доступ ботов к секретам и MCP")
     tpl = next((t for t in bots.TEMPLATES if t["id"] == body.get("template")), {})
     name = (body.get("name") or tpl.get("name") or "").strip()[:60]
     if not name:
@@ -841,8 +858,12 @@ def bot_create(body: dict = Body(...), _: str = Depends(auth)):
 
 
 @app.put("/api/bots/{bid}")
-def bot_update(bid: str, body: dict = Body(...), _: str = Depends(auth)):
-    _bot(bid)
+def bot_update(bid: str, body: dict = Body(...), who: str = Depends(auth)):
+    b = _bot(bid)
+    if any(k in body and body[k] != b.get(k) for k in ("secrets", "mcp")):
+        panel_only(who, "доступ ботов к секретам и MCP")
+    if any(k in body and body[k] != b.get(k) for k in BOT_FIELDS):
+        panel_only(who, "изменение ботов (это профили агентов)")
     patch = {k: body[k] for k in BOT_FIELDS if k in body}
     _save_bot(bid, lambda a: {**a, **patch})
     if patch.get("name"):
@@ -893,19 +914,40 @@ def _inbox(iid: str) -> dict:
     return it
 
 
+APPROVALS = ("pc_exec", "host_exec", "ssh_exec", "policy")
+
+
+@app.get("/api/policy/audit")
+def policy_audit(n: int = 200, _: str = Depends(admin)):
+    return runner.policy.log(min(max(n, 1), 2000))
+
+
+@app.get("/api/policy/audit/verify")
+def policy_audit_verify(_: str = Depends(admin)):
+    return runner.policy.verify()
+
+
 @app.post("/api/inbox/{iid}/answer")
-async def inbox_answer(iid: str, body: dict = Body(...), _: str = Depends(auth)):
+async def inbox_answer(iid: str, body: dict = Body(...), who: str = Depends(auth)):
     it, ans = _inbox(iid), str(body.get("answer") or "").strip()
     if not ans:
         raise HTTPException(400, "Пустой ответ")
     act, note = it.get("action") or {}, ""
-    if it.get("status") not in ("open", "snoozed") and act.get("type") in ("pc_exec", "host_exec", "ssh_exec"):
+    if act.get("type") in APPROVALS:
+        panel_only(who, "подтверждение команд и действий агента")
+    if it.get("status") not in ("open", "snoozed") and act.get("type") in APPROVALS:
         raise HTTPException(409, "Запрос уже закрыт")
     if act.get("type") == "enable_task" and sched.get(act.get("task") or ""):
         on = ans.casefold() == (it["options"] or ["Включить"])[0].casefold()
         sched.save({"enabled": on}, act["task"])
         note = " Автоматизация включена." if on else " Автоматизация осталась выключенной."
     bots.close(store, iid, "done", ans)
+    if act.get("type") == "policy":
+        if ans.casefold() == "разрешить" and act.get("key"):
+            runner.policy.grant(act["key"], act.get("args") or {})
+            note = f" Вызови {act.get('tool')} ещё раз: один раз выполнится ровно одобренный вызов."
+        else:
+            note = f" {act.get('tool')} не вызывай и не пытайся обойти запрет."
     if act.get("type") in ("pc_exec", "host_exec", "ssh_exec"):
         if ans.casefold() == "выполнить":
             asyncio.create_task(_approved_exec(it, act))
@@ -1087,6 +1129,7 @@ async def _skill_package(src: str, body: dict, data: bytes = b"") -> dict:
     from . import skill_pkg as sp
     from .vault import site_ok
     only = [x for x in (body.get("only") or []) if x] or None
+    commit = ""
     with tempfile.TemporaryDirectory() as t:
         root = Path(t) / "pkg"
         root.mkdir()
@@ -1105,19 +1148,22 @@ async def _skill_package(src: str, body: dict, data: bytes = b"") -> dict:
                     user, pw = e.get("user") or "git", e.get("secret") or ""
                     runner.vault.audit(e.get("name") or sec, f"skill git clone {url.split('//', 1)[1].split('/', 1)[0]}", "panel")
                 root.rmdir()
-                await sp.clone(url, ref, root, user, pw)
+                commit = await sp.clone(url, ref, root, user, pw) or ""
+                want = (body.get("commit") or "").strip().lower()
+                if want and commit and commit != want:
+                    raise HTTPException(409, f"Репозиторий изменился после просмотра (был {want[:12]}, сейчас {commit[:12]}): откройте просмотр заново")
             found = await asyncio.to_thread(sp.scan, root)
         except sp.PackageError as e:
             raise HTTPException(400, str(e))
         if not found:
             raise HTTPException(400, "В пакете нет ни одного SKILL.md")
         if body.get("dry"):
-            return {"skills": sp.public(found)}
+            return {"skills": sp.public(found), "commit": commit}
         res, missing = sp.install(store, found, only, body.get("enabled", True) is not False)
     if src == "git" and body.get("save"):
         repos = [r for r in store.settings().get("skillGitRepos") or [] if r.get("url") != body["url"]]
-        store.set_protected("skillGitRepos", repos + [{"url": body["url"], "ref": body.get("ref") or "", "secret": body.get("secret") or "", "only": only or []}])
-    return {"installed": res, "missing": missing}
+        store.set_protected("skillGitRepos", repos + [{"url": body["url"], "ref": body.get("ref") or "", "secret": body.get("secret") or "", "only": only or [], "commit": commit}])
+    return {"installed": res, "missing": missing, "commit": commit}
 
 
 @app.post("/api/skills/import/zip")
@@ -1157,13 +1203,19 @@ def usage_get(_: str = Depends(auth)):
 @app.get("/api/settings")
 def settings_get(who: str = Depends(auth)):
     s = store.settings()
-    return s if who == "admin" else {k: v for k, v in s.items() if k != "skillGitRepos"}  # vault entry names stay in the panel
+    hide = ("skillGitRepos", *(SENSITIVE_SETTINGS if maximum(store) else ()))
+    return s if who == "admin" else {k: v for k, v in s.items() if k not in hide}  # vault entry names (and at maximum, model keys) stay in the panel
 
 
 @app.put("/api/settings")
-def settings_put(body: dict = Body(...), _: str = Depends(auth)):
+def settings_put(body: dict = Body(...), who: str = Depends(auth)):
+    if who != "admin" and maximum(store):
+        cur = store.settings()
+        if any(k in body and body[k] != cur.get(k) for k in SENSITIVE_SETTINGS):
+            panel_only(who, "модели, их ключи и профили агентов")
+        body = {k: v for k, v in body.items() if k not in SENSITIVE_SETTINGS}
     store.save_settings(body)
-    return store.settings()
+    return settings_get(who)
 
 
 @app.get("/api/llm/models")
@@ -1226,12 +1278,14 @@ def chat_model(cid: str, body: dict = Body(...), _: str = Depends(auth)):
 
 
 @app.get("/api/mcp")
-def mcp_get(_: str = Depends(auth)):
+def mcp_get(who: str = Depends(auth)):
+    panel_only(who, "MCP-серверы")
     return store.mcp()
 
 
 @app.put("/api/mcp")
-def mcp_put(body: list = Body(...), _: str = Depends(auth)):
+def mcp_put(body: list = Body(...), who: str = Depends(auth)):
+    panel_only(who, "MCP-серверы")
     store.save_mcp(body)
     return store.mcp()
 

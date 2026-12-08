@@ -110,6 +110,12 @@ def browser_tools(br: Browser, key: str, vault=None) -> list:
             if not site_ok(v, p.url):
                 return (f"Отказано: запись «{v.get('name')}» не разрешена для {p.url.split('?')[0].split('#')[0][:120]}. "
                         "Разрешённые сайты задаёт пользователь в «Сейфе» (поле «Сайты»). Не вводи этот секрет на эту страницу.")
+            if getattr(br, "maximum", lambda: False)():
+                from .policy import secret_page_ok
+                doc, action = await e.evaluate("el => [location.href, el.form ? el.form.action : '']")  # .action: resolved by the browser (base href too)
+                why = secret_page_ok(p.url, "", v) or (doc != p.url and not site_ok(v, doc) and "поле во фрейме с другого сайта") or secret_page_ok(doc, action, v)
+                if why:
+                    return f"Отказано политикой безопасности: {why}. Не вводи этот секрет здесь."
             from urllib.parse import urlsplit
             u = urlsplit(p.url)
             vault.audit(v.get("name") or "", f"browser_type {u.scheme}://{u.hostname}{u.path}"[:160])
