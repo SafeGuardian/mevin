@@ -769,7 +769,8 @@ def code_tools(store, remote=None, shell: bool = True) -> list:
             cwd = root.relative_to(base).as_posix() if root != base else ""
             out = await remote.run(machine, cmd, cwd, timeout)
             m = re.search(r"\n\[код выхода (-?\d+)\]$", out)
-            return (int(m[1]) if m else None), (out[:m.start()] if m else out)
+            body = out[:m.start()] if m else out
+            return (None if not m or body.rstrip().endswith("[время вышло]") else int(m[1])), body
         from .shells import run_cmd, shell_env
         from .vm import vm_command, vm_guard, vm_ready
         env, command = {**shell_env(store), **CI_ENV}, cmd
