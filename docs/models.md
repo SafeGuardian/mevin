@@ -14,7 +14,7 @@ Every chat can pick its own model from all providers. Reasoning from models that
 Gemini uses Google's OpenAI-compatible endpoint, so streaming and tool calls go the same way as for OpenAI.
 
 **Deleting a provider** takes two clicks: **Delete** turns into **Really delete?** for 4 seconds. After the second
-click press **Save**. The Android app works the same way.
+click press **Save**. At Maximum, sensitive provider configuration is managed in the web panel rather than synced to Android.
 
 ## Local models
 
@@ -25,3 +25,9 @@ the agent needs them, not put into every prompt.
 ## GigaCode CLI as a model
 
 See [gigacode.md](gigacode.md#mevin-uses-gigacodes-models).
+
+## Adaptive inference
+
+Enable the optional Inference Controller under Settings. It can adjust reasoning budgets based on progress and errors, use a fast model for service jobs, and escalate difficult work. Default progressive levels are 256, 512, 1024, 2048 and 4096 tokens, starting at 1024, with a 60-second target and a 90-second streaming cutoff. These controls are provider-dependent.
+
+The context budget is in characters, not tokens. For local models, begin conservatively and measure TTFT, prefill/decode speed and cache hits rather than maximizing context blindly. Keep external fallback and escalation models authorized for the same data as the main model. See [configuration](configuration.md).

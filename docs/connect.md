@@ -5,7 +5,7 @@
 1. In the panel open **Settings → Phones → Connect a phone**. A QR code and a code appear; they are valid for 10 minutes.
 2. In the Mevin app choose **Connect to server** and scan the code, or type the server address and the code.
 
-The app then syncs chats, knowledge, skills, settings and MCP servers with the panel. The list under **Phones** shows
+The app syncs chats, knowledge, skills and permitted settings with the panel. In Maximum, sensitive model/provider/agent settings and MCP configuration are excluded from normal sync; manage them in the web panel. The list under **Phones** shows
 each device and when it was last seen; **Disconnect** revokes its token.
 
 The phone never deletes connections it has not received: when it sends an empty field or a shorter provider or bot
@@ -46,4 +46,4 @@ Create a token and send it as `Authorization: Bearer …`:
 mevin token create --name "My script"
 ```
 
-The token opens the same API as the panel and the MCP endpoint `POST /mcp`, see [gigacode.md](gigacode.md).
+The token can access the client API and MCP endpoint `POST /mcp`, subject to security-level restrictions. In Maximum, sensitive configuration and approval endpoints are panel-only. Tokens are powerful credentials, not narrowly scoped API keys; revoke unused tokens. See [GigaCode](gigacode.md) and [security](security.md).

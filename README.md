@@ -12,7 +12,7 @@
 ![MCP](https://img.shields.io/badge/MCP-Compatible-0F172A?style=flat-square)
 ![Status](https://img.shields.io/badge/Status-Active%20development-D97706?style=flat-square)
 
-[**Quick start**](#quick-start) · [**Capabilities**](#capabilities) · [**Architecture**](#architecture) · [**Models**](#models) · [**Documentation**](#documentation)
+[**Quick start**](#quick-start) · [**Capabilities**](#capabilities) · [**Architecture**](#architecture) · [**Models**](#models) · [**User guide**](docs/usage.md) · [**Documentation**](#documentation)
 
 </div>
 
@@ -30,11 +30,12 @@ Unlike a chat-only interface, Mevin maintains task state, orchestrates tools and
 | :--- | :--- |
 | **Agent Core** | Multi-step execution, planning, recovery, persistent task state and result verification. |
 | **Code Engine** | Symbol indexing, definitions, references, dependency analysis and multi-file patches. |
-| **Test & Diagnostic Engine** | Build, lint and test detection, structured diagnostics, monorepo support and regression baselines. |
+| **Test & Diagnostic Engine** | Build, lint and test detection, live local progress, shared time budget, resumable checks and regression baselines. |
 | **Workspace Engine** | Parallel sub-agents with separate Git worktrees and integration checks before accepting merges. |
 | **Inference Controller** | Adaptive reasoning budgets, model escalation, fast models for service jobs, and prefill/decode telemetry. |
 | **Connected Computers** | Execute commands on registered PCs and servers, synchronize workspaces and run project checks. |
-| **Memory & Knowledge** | Persistent memory, knowledge base, skills, playbooks and on-demand context. |
+| **Memory & Knowledge** | Persistent memory, knowledge base, on-demand skills and playbooks; ZIP, Git and marketplace skill imports. |
+| **Security & Vault** | Encrypted secrets, independent vault key, three security levels, tool policy decisions and approval/audit workflows. |
 | **Integrations** | MCP, Git/GitHub, browser automation, GigaCode CLI, Telegram, Slack and scheduled tasks. |
 | **Clients** | Streaming web panel with visible reasoning, per-chat models and QR-based Android pairing. |
 
@@ -48,8 +49,10 @@ flowchart TD
 
     CORE["MEVIN · Agent Core<br/>Planning · Autonomy · Context · Verification"]
     CORE --> INF["Inference Controller"]
-    CORE --> ENG["Engineering Engine"]
-    CORE --> INT["Integrations & Automation"]
+    CORE --> POLICY["Tool policy · Maximum mode"]
+    POLICY --> ENG["Engineering Engine"]
+    POLICY --> INT["Integrations & Automation"]
+    POLICY --> VAULT["Scoped secrets · Approvals · Audit"]
 
     INF --> LLM["Local / cloud models"]
     ENG --> CODE["Code · LSP · Patch · Tests"]
@@ -62,7 +65,7 @@ flowchart TD
     classDef core fill:#4F46E5,stroke:#818CF8,color:#FFFFFF
     classDef engine fill:#0F766E,stroke:#5EEAD4,color:#FFFFFF
     class CORE core
-    class INF,ENG,INT engine
+    class INF,ENG,INT,POLICY engine
 ```
 
 ### Engineering workflow
@@ -79,6 +82,8 @@ flowchart LR
     E -->|Fail| C
     E -->|Unverified| G["Needs verification"]
 ```
+
+Project checks use a shared command-execution budget (600 seconds by default), report individual stages and can reuse completed checks when the project fingerprint is unchanged. See [engineering tools](docs/tools.md).
 
 Worktree-based development separates sub-agent changes. Integration failures trigger rollback in the default checked merge workflow. Worktree separation and runtime restrictions are not a substitute for a hardened security sandbox.
 
@@ -131,11 +136,18 @@ Use the model that fits your hardware, budget and task. Mevin is designed to wor
 
 Provider capabilities differ, particularly for reasoning budgets, tool calling, vision and telemetry. See [models](docs/models.md) and [GigaCode integration](docs/gigacode.md).
 
+## Everyday work
+
+Mevin is not limited to coding. It can classify messages from an approved mail integration, maintain working notes, prepare reports, and run scheduled tasks. Use a dedicated bot with the minimum required secrets and MCP connections. Keep confidential data on an authorized model endpoint.
+
+Install task-specific skills from a local ZIP, an HTTPS Git repository (including authenticated private stores), or the Claude-compatible marketplace. Packages are inspected before installation; scripts are not executed automatically. See [skills](docs/skills.md) and the [user guide](docs/usage.md).
+
 ## Documentation
 
 | Getting started | Engineering & operations |
 | :--- | :--- |
-| [Installation & deployment](docs/install.md) | [Agent tools & Code Engine](docs/tools.md) |
+| [User guide](docs/usage.md) | [Agent tools & Code Engine](docs/tools.md) |
+| [Installation & deployment](docs/install.md) | [Skills & private stores](docs/skills.md) |
 | [Configuration & environment](docs/configuration.md) | [Security & approvals](docs/security.md) |
 | [Models & providers](docs/models.md) | [Bots & scheduling](docs/bots.md) |
 | [Connect phones & computers](docs/connect.md) | [GigaCode CLI & MCP](docs/gigacode.md) |
@@ -147,6 +159,7 @@ Provider capabilities differ, particularly for reasoning budgets, tool calling, 
 mevin setup                       Initialize configuration
 mevin serve                       Start the web panel and API
 mevin doctor                      Inspect installed tools and extras
+mevin vault rekey --key-file PATH  Move vault encryption to a separate key
 mevin token create --name NAME    Create a client token
 mevin gigacode connect             Register Mevin with GigaCode CLI
 mevin pc --server URL --token T --name N
@@ -155,7 +168,13 @@ mevin pc --server URL --token T --name N
 
 ## Security & deployment
 
-Mevin supports workspace restrictions, a secrets vault, registered machine tokens and user approval for detected dangerous remote commands. Remote execution and project build scripts can run code with significant privileges: use trusted machines, least-privilege accounts and appropriate OS isolation.
+| Security level | Intended use |
+| :--- | :--- |
+| `standard` | Trusted personal development; host execution requires approval unless explicitly enabled. |
+| `strict` | Block direct host shell execution and host checks; confirm SSH commands and restrict vault visibility. |
+| `maximum` | Strict plus a tool allowlist, additional approvals, HTTPS form checks, protected provider/MCP settings and a hash-chained policy log. |
+
+Select the level in **Settings → Security level**. `MEVIN_SECURITY` can raise the effective level. Use Maximum for sensitive workflows, but do not treat it as a complete OS security boundary. The vault and runtime still share a process identity; connected PCs, MCP servers, browser scripts and build/test scripts need their own controls. Use trusted machines, least-privilege accounts and appropriate OS isolation.
 
 For network access, configure HTTPS and authentication. For managed Linux deployments, the SSH deployment script supports staged installation, graceful task draining and systemd socket activation.
 

@@ -16,13 +16,11 @@ computer's name always bring in the PC tools.
 
 ## Approvals
 
-Commands that can destroy data (for example `rm -rf`, `mkfs`, `shutdown`) on a PC wait for your approval in
-**Needs you**. Only you can approve; the model cannot.
+Detected dangerous PC and SSH commands wait in **Needs you**. Strict and Maximum require approval for every SSH command; Maximum adds a central tool policy for actions such as skill installation and shell secret injection. Review [security levels and approvals](security.md#maximum-policy-and-approvals).
 
 ## Secrets
 
-Secrets live in the vault. The agent uses them by name (`secret:NAME`) and never sees the value; values are
-removed from command output.
+Secrets live in the vault and can be referenced by name. Output redaction reduces accidental exposure; an authorized shell process can still receive secret values in its environment. In Maximum, that injection requires approval. See [security](security.md).
 
 ## Code Engine
 
@@ -39,6 +37,8 @@ All of these work on a project on this server and on a PC (`machine=`, through t
 | `project_info` | Languages and the build, lint and test commands of the project |
 | `run_checks` | Build, lint and tests with a structured result: exit code, passed and failed tests, `file:line` errors |
 
+| Tool | What it does |
+|---|---|
 | `workspace_list` | Sub-agent branches (`mevin/…`) of a repo and what is in them |
 | `workspace_merge` | Merges sub-agent branches one by one (`--no-ff`) and runs the full checks on the result; a conflict aborts that merge |
 | `workspace_drop` | Removes a sub-agent's worktree and branch |
@@ -53,10 +53,28 @@ its worktree's synced copy on the PC (detected checks only, no `command=`). A ch
 finished with PASSED, or UNVERIFIED with no code changed after its last full check. `workspace_merge` keeps the merge only
 when the integration check is PASSED: a conflict, FAILED, UNVERIFIED or a crash resets the branch to where it was.
 
-`run_checks scope=related` runs only the tests linked to the changed files. Before the final answer the agent runs the
-full check. Tests that failed before the agent's first edit are remembered and do not count against it. When the
-agent changes an existing test, the reviewer of its answer is told.
+### Checks, time budgets and resuming
+
+`run_checks` detects build, lint and test commands, including nested projects. Use `project_info` to inspect the detected commands before executing them. `scope=related` selects tests linked to the changed files when possible; it may fall back to a broader suite. Full checks are important before accepting a result.
+
+| Argument | Meaning |
+|---|---|
+| `path` | Project path, e.g. `workspace/app` |
+| `scope` | `full` or `related` |
+| `steps` | Selected stages, e.g. `["lint"]` or `["test"]` |
+| `timeout` | Shared execution budget in seconds: default 600, range 10–1800 |
+| `resume` | Reuse completed stages of an unfinished run when project fingerprint and command match; default true |
+| `machine` | Registered PC for remote checks |
+| `command` | Custom check command; subject to execution restrictions |
+
+The budget applies to the command stages, not necessarily every preparatory operation such as synchronization, indexing or fingerprinting. The V2 checks card shows current stages and local output; remote output may arrive only when the remote command returns. Timeout/cancellation kills the local process group, not a guarantee of terminating every detached or remote process. Unfinished checks yield `UNVERIFIED` unless a failure was established. Known pre-existing test failures may be tracked in the regression baseline; incomplete checks do not prove a regression was fixed.
+
+Example: ask the agent to run `run_checks` with `path=workspace/app`, `steps=["test"]`, `scope=related`, `timeout=120`, then run full checks before declaring completion. Review the [user guide](usage.md) for a normal development workflow.
 
 The index uses Tree-sitter with the `code` extra, and Python's own parser and regular expressions without it.
 Language servers: `basedpyright` (the `lsp` extra), `typescript-language-server`, `gopls`, `rust-analyzer`, `clangd`,
 whichever are on the `PATH`. `MEVIN_LSP=0` turns them off.
+
+## Skills
+
+`skill_search` locates enabled installed skills, `skill_load` loads instructions or an auxiliary file, and `skill_save` creates a Markdown skill. `skill_market_search` and `skill_install` integrate with the configured marketplace. Administrators can import ZIP or Git packages from the panel. Disabled skills cannot be loaded by name. In Maximum, the agent needs approval to install or save a skill. See [skills](skills.md).
