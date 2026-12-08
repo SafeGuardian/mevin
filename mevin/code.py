@@ -890,8 +890,6 @@ def code_tools(store, remote=None, shell: bool = True) -> list:
             emit()
             if kind == "build" and r["status"] != "PASSED":
                 broken.add(sub)
-            if kind == "test" and r["status"] in ("TIMEOUT", "NOT_RUN"):
-                skipped.add(sub)  # unknown result: its known failures stay on the baseline
         known = baselines.get(root)
         edited = bool(changed_in(root))
         nested = [d for d in set(dirs.values()) if d]
@@ -909,7 +907,7 @@ def code_tools(store, remote=None, shell: bool = True) -> list:
             for r in red:
                 r["baseline"] = "первый прогон до правок: эти падения были до тебя, их исправление не обязательно"
         elif red and known is not None:
-            if scope == "full":
+            if scope == "full" and not any(r["status"] in ("TIMEOUT", "NOT_RUN") for r in tests):  # a suite cut by the budget: nothing known about it
                 baselines.put(root, (known & failed_all) | {t for t in known if unrun(t)})  # fixed ones are no longer exempt
             for r in red:
                 d = dirs.get(r["step"], "")
