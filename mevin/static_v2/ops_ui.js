@@ -4,7 +4,7 @@ const enc=encodeURIComponent;
 const PRI={P0:"var(--err)",P1:"var(--warn)",P2:"var(--accent)",P3:"var(--dim)"};
 const TS={proposed:"Предложено",open:"К выполнению",in_progress:"В работе",waiting:"Ожидание",done:"Готово",cancelled:"Отменено",rejected:"Отклонено"};
 const CLOSED=["done","cancelled","rejected"];
-const TR={scope:"user",view:"board",q:"",project:"",priority:"",date:""};
+const TR={scope:"user",view:"board",q:"",project:"",priority:"",date:"",page:0};
 const mk=(tag,cls,html)=>{const e=document.createElement(tag);if(cls)e.className=cls;if(html!=null)e.innerHTML=html;return e;};
 const safe=fn=>async(...a)=>{try{return await fn(...a);}catch(e){toast(e.message);}};
 const seg=(id,items,v)=>'<div class="seg" id="'+id+'">'+items.map(([k,t])=>'<button data-v="'+esc(k)+'" class="'+(k===v?"on":"")+'">'+esc(t)+'</button>').join("")+'</div>';
@@ -25,7 +25,7 @@ async function tasksPage(){
   if(!cfg.config.modules?.tasks){page("Мои задачи","",emptyBox("task_alt","Реестр задач выключен","Включите модуль «Задачи» в разделе «Движки».",'<button class="btn primary" id="trOn">Открыть движки</button>'));$("#trOn").onclick=()=>go("engines");return;}
   const today=TR.date||localDay();
   const dash=await api("/api/ops/task-dashboard?"+new URLSearchParams({today,scope:TR.scope}));
-  const list=TR.view==="today"?dash.plan:await api("/api/ops/records/task?"+new URLSearchParams({scope:TR.scope,q:TR.q,project:TR.project,priority:TR.priority,today,limit:"200"}));
+  const list=TR.view==="today"?dash.plan:await api("/api/ops/records/task?"+new URLSearchParams({scope:TR.scope,q:TR.q,project:TR.project,priority:TR.priority,today,limit:"200",offset:String(TR.page*200)}));
   if(location.hash.slice(1)!=="tasks")return;
   const c=dash.counts;
   page("Мои задачи","",
@@ -37,11 +37,11 @@ async function tasksPage(){
     '<button class="btn primary sm" id="trNew">'+icon("add")+'Задача</button>');
   wide();
   const rerender=()=>tasksPage().catch(e=>toast(e.message));
-  onSeg("trScope",v=>{TR.scope=v;TR.project="";rerender();});
-  onSeg("trView",v=>{TR.view=v;rerender();});
-  $("#trProject").onchange=e=>{TR.project=e.target.value;rerender();};
-  $("#trPriority").onchange=e=>{TR.priority=e.target.value;rerender();};
-  $("#trQ").onkeydown=e=>{if(e.key==="Enter"){TR.q=e.target.value;rerender();}};
+  onSeg("trScope",v=>{TR.scope=v;TR.project="";TR.page=0;rerender();});
+  onSeg("trView",v=>{TR.view=v;TR.page=0;rerender();});
+  $("#trProject").onchange=e=>{TR.project=e.target.value;TR.page=0;rerender();};
+  $("#trPriority").onchange=e=>{TR.priority=e.target.value;TR.page=0;rerender();};
+  $("#trQ").onkeydown=e=>{if(e.key==="Enter"){TR.q=e.target.value;TR.page=0;rerender();}};
   $("#trNew").onclick=()=>openTask({state:"open",project:TR.project,plannedDate:TR.view==="today"?today:""},list,rerender);
   const change=async(t,patch)=>{await api("/api/ops/tasks/"+enc(t.id),{method:"PUT",body:{...patch,revision:t.revision}});rerender();};
   const create=async body=>{await api("/api/ops/tasks/new",{method:"PUT",body:{scope:TR.scope,project:TR.project,...body}});rerender();};
@@ -93,6 +93,7 @@ async function tasksPage(){
     const groups=TR.view==="today"?[["",list]]:[...new Set(list.map(t=>t.project))].sort().map(p=>[p,list.filter(t=>t.project===p)]);
     for(const [p,items] of groups){const g=mk("div","tgroup");if(TR.view!=="today")g.append(mk("div","sgroup",esc(p||"Без проекта")+' <span class="dim">'+items.length+'</span>'));items.forEach(t=>g.append(row(t)));root.append(g);}
   }
+  if(TR.view!=="today"&&TR.view!=="stats"&&(TR.page||list.length===200)){const pg=mk("div","row",'<span class="grow"></span><button class="btn sm" id="trPrev" '+(TR.page?"":"disabled")+'>'+icon("chevron_left")+'</button><span class="small muted">'+(TR.page*200+1)+"–"+(TR.page*200+list.length)+'</span><button class="btn sm" id="trNext" '+(list.length===200?"":"disabled")+'>'+icon("chevron_right")+'</button>');root.append(pg);$("#trPrev").onclick=()=>{TR.page--;rerender();};$("#trNext").onclick=()=>{TR.page++;rerender();};}
   if(!list.length&&TR.view!=="stats")root.append(mk("div","",emptyBox("inbox","Задач нет",TR.view==="today"?"На этот день ничего не запланировано.":"Создайте задачу кнопкой «Задача» или прямо в колонке.")));
 }
 
