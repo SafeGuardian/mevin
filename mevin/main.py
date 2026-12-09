@@ -727,6 +727,8 @@ def shell_del(sid: str, _: str = Depends(admin)):
 @app.post("/api/images")
 async def image_upload(request: Request, _: str = Depends(auth)):
     """Raw image bytes in the body (from the chat's attach button or paste); the returned name goes to /send as images."""
+    if int(request.headers.get("content-length") or 0) > images_mod.MAX_BYTES:
+        raise HTTPException(413, f"Изображение больше {images_mod.MAX_BYTES >> 20} МБ")
     data = await request.body()
     try:
         return {"name": images_mod.save(store.root, data, "up")}
