@@ -1,7 +1,7 @@
 name: Optional engines checks
 on:
   push:
-    branches: [feature/optional-engines]
+    branches: [feature/optional-engines, feature/sqlite-sharding]
   pull_request:
     branches: [main]
     paths:

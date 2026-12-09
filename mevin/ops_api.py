@@ -42,6 +42,11 @@ def router_for(get, admin):
                 recover(e)
         return conf
 
+    @router.get("/shards")
+    def shard_status():
+        e,_=get()
+        return run(e.shard_status)
+
     @router.get("/records/{kind}")
     def records(kind: str, q: str = "", state: str = "", priority: str = "", owner: str | None = None,
                 limit: int = Query(100,ge=1,le=200),offset: int = Query(0,ge=0,le=2000),
