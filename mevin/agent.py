@@ -1,6 +1,5 @@
 import asyncio
 import shutil
-import base64
 import re
 import secrets
 import json
@@ -12,7 +11,7 @@ from pathlib import Path
 
 import httpx
 
-from . import bots, llm, mcp_tools
+from . import bots, images, llm, mcp_tools
 from .store import Jail, Store, new_id, now_ms
 from .browser import Browser, browser_tools
 from .scheduler import task_tools
@@ -186,7 +185,9 @@ def history(messages: list, budget: int, vision: bool = False, store_root=None) 
         start = step
     sl = usable[start:]
     answered = {m.get("toolCallId") for m in sl if m["role"] == "tool"}
-    shown = {m["id"] for m in [x for x in sl if x["role"] == "tool" and x.get("images")][-2:]}
+    shown = {m["id"] for m in [x for x in sl if x["role"] == "tool" and x.get("images")][-images.KEEP_SHOWN:]}
+    on_server = [x for x in sl if x["role"] == "user" and x.get("images") and store_root and any((Path(store_root) / "images" / Path(n).name).is_file() for n in x["images"])]
+    shown_u = {m["id"] for m in on_server[-images.KEEP_SHOWN:]} if vision else set()
     out = []
     if summary:
         out += [{"role": "user", "content": "[Сжатый контекст предыдущей части разговора]\n" + summary}, {"role": "assistant", "content": "Понял, продолжаю с учётом этого контекста."}]
@@ -195,7 +196,13 @@ def history(messages: list, budget: int, vision: bool = False, store_root=None) 
             extra = (f"\n\n[Описание изображений (сделано vision-моделью, ты их не видишь)]:\n{m['imageText']}" if m.get("imageText")
                      else f"\n[изображений: {len(m['images'])}, на сервере не показаны]" if m.get("images") else "")
             pre = "[Пользователь написал, пока ты работал. Если это вопрос или просьба — сначала коротко ответь (message_user, если есть), затем учти и продолжай]\n" if m.get("midRun") else ""
-            out.append({"role": "user", "content": pre + (poll_text(m) if m.get("poll") else m["content"]) + extra})
+            body = pre + (poll_text(m) if m.get("poll") else m["content"])
+            if m["id"] in shown_u:
+                parts = [{"type": "text", "text": body or "[изображение]"}]
+                parts += [{"type": "image_url", "image_url": {"url": u}} for u in (images.data_url(store_root, n) for n in m["images"]) if u]
+                out.append({"role": "user", "content": parts})
+            else:
+                out.append({"role": "user", "content": body + extra})
         elif m["role"] == "assistant":
             o = {"role": "assistant", "content": m.get("content", "")}
             if m.get("toolCalls"):
@@ -209,10 +216,7 @@ def history(messages: list, budget: int, vision: bool = False, store_root=None) 
                         "content": m.get("content", "") + (f"\n\n[Описание изображений (сделано vision-моделью)]:\n{m['imageText']}" if m.get("imageText") else "")})
             if vision and store_root and m.get("images") and m["id"] in shown:
                 parts = [{"type": "text", "text": f"[Изображение из {m.get('toolName')}]"}]
-                for name in m["images"]:
-                    f = Path(store_root) / "images" / Path(name).name
-                    if f.is_file():
-                        parts.append({"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + base64.b64encode(f.read_bytes()).decode()}})
+                parts += [{"type": "image_url", "image_url": {"url": u}} for u in (images.data_url(store_root, n) for n in m["images"]) if u]
                 if len(parts) > 1:
                     out.append({"role": "user", "content": parts, "_img": True})
     return alternate(smart.fold(out))
@@ -403,13 +407,15 @@ class Runner:
                     m.update(kw)
         self.update(chat_id, f, touch=touch)
 
-    def send(self, chat_id: str, text: str, task_title: str | None = None, system: bool = False, on_done=None, expand_macros=True) -> bool:
+    def send(self, chat_id: str, text: str, task_title: str | None = None, system: bool = False, on_done=None, expand_macros=True, images: list | None = None) -> bool:
         if not system and expand_macros:
             text = smart.expand_macro(self.store.settings(), text)
         def f(c):
             if not c.get("members") and not any(m["role"] == "user" for m in c["messages"]):
-                c["title"] = (task_title or text.splitlines()[0])[:48] or c["title"]
-            q = {"queued": True} if busy and text.strip() else {}
+                c["title"] = (task_title or (text.splitlines() or ["Изображение"])[0])[:48] or c["title"]
+            q = {"queued": True} if busy and (text.strip() or images) else {}
+            if images:
+                q["images"] = list(images)
             if c.get("waiting") and not task_title and not system:
                 q["answer"] = True  # the reply to the agent's question continues its task, it is not a new goal
             c["messages"] = [m for m in c["messages"] if m["role"] != "error"] + [msg("user", text.strip(), **({"system": True} if system else {}), **q)]
@@ -906,7 +912,7 @@ class Runner:
             self._interrupted(cid)
             return f"Пользователь остановил субагента «{title}»."
         if t.exception():
-            err = str(t.exception()) or type(t.exception()).__name__
+            err = root_error(t.exception())
             self.update(cid, lambda c: ([m.update(streaming=False) for m in c["messages"] if m.get("streaming")], c["messages"].append(msg("error", err))))
             return f"Субагент «{title}» завершился с ошибкой: {err}"
         res = t.result() or "Субагент не дал текстового итога."
@@ -1000,6 +1006,7 @@ class Runner:
                 return (f"Команда {why}, поэтому отправлена пользователю на подтверждение (id {it['id']} в «Нужно вам»). "
                         "Результат придёт сообщением в этот чат после его решения. Не повторяй команду и не обходи подтверждение.")
             tools = build_tools(st, vault, ask_exec)
+            tools += images.image_tools(st, self.remote if s.get("sshTool", True) and not jroot else None)
             if prof:
                 tools.append(agent_memory_tool(self.store, prof["id"]))
             mtools, mnames = await mcp_tools.load(stack, bots.scoped_mcp(self.store.mcp(), prof))
@@ -1089,6 +1096,16 @@ class Runner:
                     specs = [t.spec() for t in sel]
                     rest = [t for t in rest if t not in sel]
                 full = sp + ("\n\n## Другие инструменты\nЕсли нужно, вызывай их по имени (параметры — как в описании): " + ", ".join(t.name for t in rest) if rest else "")
+                if not llm.has_vision(s) and (s.get("visionModel") or "").strip():
+                    for um in [m for m in c["messages"] if m["role"] == "user" and m.get("images") and "imageText" not in m][-images.KEEP_SHOWN:]:
+                        try:
+                            d = await images.describe(s, self.store.root, um["images"], um.get("content") or "")
+                        except Exception as e:
+                            d = f"(модель для изображений не ответила: {root_error(e)})"
+                        if d:
+                            d = self.redact(d) if maximum(self.store) else d
+                            self.set_msg(chat_id, um["id"], imageText=d)
+                            um["imageText"] = d
                 hist = history(group_view(c["messages"], speaker) if speaker else c["messages"], s["contextChars"], llm.has_vision(s), self.store.root)
                 step_s, extra = s, ""
                 pm = (s.get("plannerModel") or "").strip()
@@ -1250,6 +1267,15 @@ class Runner:
                     if imgs:
                         text = re.sub(r"\n?\[\[image:[\w.-]+\]\]", "", text)
                         self.set_msg(chat_id, tm["id"], images=imgs)
+                        if not llm.has_vision(s):
+                            if (s.get("visionModel") or "").strip():
+                                try:
+                                    d = await images.describe(s, self.store.root, imgs, args.get("question") or "")
+                                except Exception as e:
+                                    d = f"(модель для изображений не ответила: {root_error(e)})"
+                                self.set_msg(chat_id, tm["id"], imageText=self.redact(d) if maximum(self.store) else d)
+                            else:
+                                text += "\n[Модель чата не видит изображения, а модель для изображений в Настройках не задана — содержимое картинки тебе недоступно]"
                     if maximum(self.store):
                         text = self.redact(text or "")  # data policy: no secret value leaves a tool, whatever the tool
                     text = smart.clip(text, int(s.get("toolOutputChars") or 12000))
