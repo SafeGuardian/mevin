@@ -1103,6 +1103,7 @@ class Runner:
                         except Exception as e:
                             d = f"(модель для изображений не ответила: {root_error(e)})"
                         if d:
+                            d = self.redact(d) if maximum(self.store) else d
                             self.set_msg(chat_id, um["id"], imageText=d)
                             um["imageText"] = d
                 hist = history(group_view(c["messages"], speaker) if speaker else c["messages"], s["contextChars"], llm.has_vision(s), self.store.root)
@@ -1272,7 +1273,7 @@ class Runner:
                                     d = await images.describe(s, self.store.root, imgs, args.get("question") or "")
                                 except Exception as e:
                                     d = f"(модель для изображений не ответила: {root_error(e)})"
-                                self.set_msg(chat_id, tm["id"], imageText=d)
+                                self.set_msg(chat_id, tm["id"], imageText=self.redact(d) if maximum(self.store) else d)
                             else:
                                 text += "\n[Модель чата не видит изображения, а модель для изображений в Настройках не задана — содержимое картинки тебе недоступно]"
                     if maximum(self.store):
