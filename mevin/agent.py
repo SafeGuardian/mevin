@@ -870,7 +870,11 @@ class Runner:
         last_user = next((m for m in reversed(msgs) if m["role"] == "user"), None)
         carry = msgs.index(last_user) < cut if last_user else False
         transcript = "\n\n".join(f"[{m['role']}{(' ' + m.get('toolName', '')) if m['role'] == 'tool' else ''}] {m.get('content', '')[:4000]}" for m in part)
-        win = llm.known_ctx(inference.route(s) if inference.enabled(s) else s)  # the summarising model may have a smaller window; cache only, no request
+        rs = inference.route(s) if inference.enabled(s) else s  # the summarising model may have a smaller window
+        if self.engines.on("data_policy"):
+            self.engines.data_guard(llm.resolve(rs))  # the metadata request carries the key: same rule as the chat call
+            rs = {**rs, "_ops_no_proxy": True}
+        win = await llm.model_ctx(rs)
         transcript = transcript[-fit_context(max(s["contextChars"] * 2, 20000), win):]
         r = await self._llm(s, [{"role": "system", "content": COMPRESS_SYSTEM}, {"role": "user", "content": "Сожми эту историю диалога в конспект:\n\n" + transcript}], [], None, effort="none", service=True)
         text = (r["content"].strip() + (f"\n\n**Текущий запрос пользователя (дословно):** {last_user['content']}" if carry else "")
