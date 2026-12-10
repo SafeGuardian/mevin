@@ -870,7 +870,7 @@ class Runner:
         last_user = next((m for m in reversed(msgs) if m["role"] == "user"), None)
         carry = msgs.index(last_user) < cut if last_user else False
         transcript = "\n\n".join(f"[{m['role']}{(' ' + m.get('toolName', '')) if m['role'] == 'tool' else ''}] {m.get('content', '')[:4000]}" for m in part)
-        win = await llm.model_ctx(inference.route(s) if inference.enabled(s) else s)  # the model that summarises may have a smaller window
+        win = llm.known_ctx(inference.route(s) if inference.enabled(s) else s)  # the summarising model may have a smaller window; cache only, no request
         transcript = transcript[-fit_context(max(s["contextChars"] * 2, 20000), win):]
         r = await self._llm(s, [{"role": "system", "content": COMPRESS_SYSTEM}, {"role": "user", "content": "Сожми эту историю диалога в конспект:\n\n" + transcript}], [], None, effort="none", service=True)
         text = (r["content"].strip() + (f"\n\n**Текущий запрос пользователя (дословно):** {last_user['content']}" if carry else "")
