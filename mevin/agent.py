@@ -336,9 +336,21 @@ def compress_cut(msgs: list, frm: int, keep: int) -> int | None:
     return cut if frm < cut < len(msgs) else None
 
 
+CHARS_PER_TOKEN = 1.6
+AUTO_SHARE = 0.85
+
+
 def fit_context(chars: int, ctx_tokens: int) -> int:
     """History budget in characters that leaves room for the system prompt, tool schemas and the answer in a ctx_tokens window."""
-    return min(chars, max(16000, int(ctx_tokens * 1.6))) if ctx_tokens else chars
+    return min(chars, max(16000, int(ctx_tokens * CHARS_PER_TOKEN))) if ctx_tokens else chars
+
+
+def context_budget(s: dict, ctx_tokens: int, mode: str = "") -> int:
+    """contextAuto: 85% of the model's window (half in lite mode); otherwise, or when the window is unknown, the manual contextChars."""
+    if s.get("contextAuto", True) and ctx_tokens:
+        full = max(16000, int(ctx_tokens * CHARS_PER_TOKEN * AUTO_SHARE))
+        return max(16000, full // 2) if mode == "lite" else full
+    return fit_context(s["contextChars"], ctx_tokens)
 
 
 def overflow(e: Exception) -> bool:
@@ -981,11 +993,12 @@ class Runner:
             s = {**s, "model": prof["model"].strip()}
         if not speaker and ((self.store.chat(chat_id) or {}).get("model") or "").strip():
             s = {**s, "model": self.store.chat(chat_id)["model"].strip()}
-        s = smart.apply_mode(s, (self.store.chat(chat_id) or {}) if not speaker else {})
+        mchat = (self.store.chat(chat_id) or {}) if not speaker else {}
+        s = smart.apply_mode(s, mchat)
         if self.engines.on("data_policy"):
             self.engines.data_guard(llm.resolve(s))
             s = {**s, "_ops_no_proxy": True}
-        s = {**s, "contextChars": fit_context(s["contextChars"], await llm.model_ctx(s))}
+        s = {**s, "contextChars": context_budget(s, await llm.model_ctx(s), mchat.get("mode") or s.get("defaultMode") or "")}
         jroot = (self.store.chat(chat_id) or {}).get("workspaceRoot")
         st = Jail(self.store, jroot, self.store.root / "vm-layers" / chat_id) if jroot else self.store  # a sub-agent in a worktree sees only that folder
         async with AsyncExitStack() as stack:

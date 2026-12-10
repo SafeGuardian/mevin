@@ -17,7 +17,7 @@ from . import config
 PROTECTED = ("avatarPath", "onboarded", "hostShell", "securityLevel", "skillGitRepos", "optionalEngines")
 DEFAULT_SETTINGS = {
     "baseUrl": "", "apiKey": "", "model": "", "temperature": None,
-    "reasoningEffort": "auto", "maxSteps": 30, "maxRunMinutes": 120, "contextChars": 60000, "autoCompress": True,
+    "reasoningEffort": "auto", "maxSteps": 30, "maxRunMinutes": 120, "contextChars": 60000, "contextAuto": True, "autoCompress": True,
     "agentName": "Мой агент", "agentDescription": "Мой персональный AI-агент: проекты, знания, файлы и автоматизация.",
     "webTools": True, "shellTool": True,
     "llmConcurrency": 2, "autoMemory": True, "agents": [], "groupTurns": 6, "browserTool": True, "sshTool": True,
