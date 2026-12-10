@@ -18,7 +18,8 @@ from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 
 from . import config, llm
-from .agent import Runner
+from . import smart
+from .agent import Runner, context_budget
 from .public_mcp import router as public_mcp
 from .scheduler import Scheduler
 from . import bots
@@ -437,8 +438,10 @@ def chat_get(cid: str, tail: int = 0, since: int = 0, _: str = Depends(auth)):
     at = max((i for i, m in enumerate(ms) if m.get("role") == "summary"), default=0)
     ctx = sum(len(m.get("content") or "") + len(m.get("toolArgs") or "") for m in ms[at:] if isinstance(m.get("content") or "", str))
     off = max(0, len(ms) - tail) if tail > 0 else 0
+    s = smart.apply_mode(store.settings(), c)
+    budget = context_budget(s, llm.known_ctx(s), c.get("mode") or s.get("defaultMode") or "")
     subs = {x["parentCallId"]: {**x, "messages": x["messages"][-60:], "running": x["id"] in run} for x in store.chats() if x.get("parentId") == cid and x.get("parentCallId")}
-    return {**c, "messages": ms[off:], "msgOffset": off, "msgTotal": len(ms), "ctxChars": ctx, "running": cid in run, "status": status, "subchats": subs}
+    return {**c, "messages": ms[off:], "msgOffset": off, "msgTotal": len(ms), "ctxChars": ctx, "ctxBudget": budget, "running": cid in run, "status": status, "subchats": subs}
 
 
 @app.delete("/api/chats/{cid}")

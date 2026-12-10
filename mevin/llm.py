@@ -62,6 +62,13 @@ def meta_ctx(meta: dict) -> int:
     return 0
 
 
+def known_ctx(s: dict) -> int:
+    """The window model_ctx has already learned (0 if not yet), without a request."""
+    r = resolve(s)
+    key = (r.get("baseUrl"), r["model"])
+    return (CAPS_CACHE.get(key) or {}).get("ctx") or CTX_CACHE.get(key) or 0
+
+
 async def model_ctx(s: dict) -> int:
     """The chat model's context window in tokens, from Ollama's /api/show or the provider's /models; 0 when it is not reported."""
     r = resolve(s)
