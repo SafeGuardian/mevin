@@ -1176,10 +1176,13 @@ class Runner:
                 if par:
                     par = inference.timed(par, step_s, self.store.usage(), s)
                     eff, budget = par["effort"], par["budget"]
-                    step_s = {**step_s, "_thinkBudget": budget, "_thinkSec": par["hardSec"]}
+                    # A prefix model keeps one effort and lets the server end thinking at the budget: a new effort or a
+                    # thinking-time retry would change the prompt start and re-read the whole conversation.
+                    pin = notes and (s.get("thinkBudgetParam") or "reasoning_budget_tokens") != "none"
+                    step_s = {**step_s, "_thinkBudget": budget, "_thinkSec": None if pin else par["hardSec"]}
                     self.set_msg(chat_id, a["id"], effort=eff, thinkBudget=budget, thinkWhy=par["reason"])
                 try:
-                    call_llm = self._llm(step_s, messages, specs, on_delta, lambda n: self.set_msg(chat_id, a["id"], notice=n), None if eff in (None, "auto") or notes else eff)
+                    call_llm = self._llm(step_s, messages, specs, on_delta, lambda n: self.set_msg(chat_id, a["id"], notice=n), None if eff in (None, "auto") or (par and pin) else eff)
                     try:
                         r = await (asyncio.wait_for(call_llm, max(1.0, deadline - time.time())) if deadline else call_llm)
                     except asyncio.TimeoutError:

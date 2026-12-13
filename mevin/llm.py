@@ -235,8 +235,6 @@ async def chat(settings: dict, messages: list, tools: list, on_delta=None, reaso
     content, reasoning, calls, finish, done, usage = [], [], {}, None, False, None
     in_think, timings, t0, first, th, cut = False, None, time.time(), None, [None, None], False
     hard = float(settings.get("_thinkSec") or 0)
-    if hard and has_cap(settings, "prefix") and body.get(param):
-        hard = 0  # the server ends the thinking at the budget itself; a retry at another effort would re-read the whole prompt
     counter=settings.get("_ops_count")
     if callable(counter):
         counter(settings)
