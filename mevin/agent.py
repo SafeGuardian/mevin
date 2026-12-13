@@ -197,12 +197,14 @@ def history(messages: list, budget: int, vision: bool = False, store_root=None) 
                      else f"\n[изображений: {len(m['images'])}, на сервере не показаны]" if m.get("images") else "")
             pre = "[Пользователь написал, пока ты работал. Если это вопрос или просьба — сначала коротко ответь (message_user, если есть), затем учти и продолжай]\n" if m.get("midRun") else ""
             body = pre + (poll_text(m) if m.get("poll") else m["content"])
+            note = "\n\n" + m["stateNote"] if m.get("stateNote") else ""
             if m["id"] in shown_u:
                 parts = [{"type": "text", "text": body or "[изображение]"}]
                 parts += [{"type": "image_url", "image_url": {"url": u}} for u in (images.data_url(store_root, n) for n in m["images"]) if u]
+                parts += [{"type": "text", "text": m["stateNote"]}] if note else []
                 out.append({"role": "user", "content": parts})
             else:
-                out.append({"role": "user", "content": body + extra})
+                out.append({"role": "user", "content": body + extra + note})
         elif m["role"] == "assistant":
             o = {"role": "assistant", "content": m.get("content", "")}
             if m.get("toolCalls"):
@@ -213,7 +215,8 @@ def history(messages: list, budget: int, vision: bool = False, store_root=None) 
                     out.append({"role": "tool", "tool_call_id": t["id"], "name": t["name"], "content": "Вызов был прерван и не выполнен."})
         else:
             out.append({"role": "tool", "tool_call_id": m.get("toolCallId"), "name": m.get("toolName"),
-                        "content": m.get("content", "") + (f"\n\n[Описание изображений (сделано vision-моделью)]:\n{m['imageText']}" if m.get("imageText") else "")})
+                        "content": m.get("content", "") + (f"\n\n[Описание изображений (сделано vision-моделью)]:\n{m['imageText']}" if m.get("imageText") else "")
+                        + ("\n\n" + m["stateNote"] if m.get("stateNote") else "")})
             if vision and store_root and m.get("images") and m["id"] in shown:
                 parts = [{"type": "text", "text": f"[Изображение из {m.get('toolName')}]"}]
                 parts += [{"type": "image_url", "image_url": {"url": u}} for u in (images.data_url(store_root, n) for n in m["images"]) if u]
@@ -1140,8 +1143,15 @@ class Runner:
                     hint = smart.skill_hints(self.store.skills(), c["messages"])
                     extra = (extra + "\n" + hint).strip() if hint else extra
                 note = smart.state_note(c.get("plan"), c.get("planTips") or "", context_size(c["messages"]), s["contextChars"], extra, c.get("task"))
-                if not note:
-                    pass
+                keep = llm.has_cap(s, "prefix") and lastm and hist and hist[-1]["role"] == lastm["role"] and not hist[-1].get("_img")
+                if not note or (keep and lastm.get("stateNote")):
+                    pass  # "prefix" models: the note already in the history stays as it was, so the prompt only grows
+                elif keep:
+                    # A server that reuses only a prompt it saw whole (Inkling on Strata) keeps each step's note in the history.
+                    lid = lastm["id"]
+                    self.update(chat_id, lambda c: [x.__setitem__("stateNote", note) for x in c["messages"] if x["id"] == lid], touch=False)
+                    hc = hist[-1].get("content") or ""
+                    hist[-1] = {**hist[-1], "content": hc + [{"type": "text", "text": note}] if isinstance(hc, list) else hc + "\n\n" + note}
                 elif hist and hist[-1]["role"] in ("user", "tool"):
                     hc = hist[-1].get("content") or ""
                     hist[-1] = {**hist[-1], "content": hc + [{"type": "text", "text": note}] if isinstance(hc, list) else hc + "\n\n" + note}

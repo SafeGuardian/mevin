@@ -175,6 +175,12 @@ async def list_models(s: dict) -> list[dict]:
     return list(await asyncio.gather(*(one(*x) for x in srcs)))
 
 
+def has_cap(s: dict, cap: str) -> bool:
+    """A capability set only by hand in settings.modelCaps (e.g. "prefix")."""
+    over = (s.get("modelCaps") or {}).get(s.get("model") or "")
+    return isinstance(over, list) and cap in over
+
+
 def has_vision(s: dict) -> bool:
     """Whether the chat's model takes images: manual modelCaps, then Ollama's /api/show, then a guess by name."""
     full = s.get("model") or ""

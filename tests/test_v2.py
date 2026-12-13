@@ -1153,3 +1153,14 @@ def test_checks_order_nested_keys_and_nested_edits(tmp_path):
     code.note_change(m / "svc" / "tests" / "test_b.py")  # an edit filed under the nested project
     first = asyncio.run(t["run_checks"].run({"path": "mono", "steps": ["test"]}))
     assert first.startswith("run_checks: FAILED") and "первый прогон" not in first, first
+
+
+def test_history_keeps_state_note_for_prefix_models():
+    from mevin import agent, llm
+    ms = [{"id": "u1", "role": "user", "content": "сделай"},
+          {"id": "a1", "role": "assistant", "content": "", "toolCalls": [{"id": "t1", "name": "shell", "arguments": "{}"}]},
+          {"id": "r1", "role": "tool", "toolCallId": "t1", "toolName": "shell", "content": "ok", "stateNote": "[Состояние] 1"}]
+    h = agent.history(ms, 100000)
+    assert h[-1]["content"].endswith("ok\n\n[Состояние] 1")
+    assert llm.has_cap({"model": "p|m", "modelCaps": {"p|m": ["tools", "prefix"]}}, "prefix")
+    assert not llm.has_cap({"model": "p|m"}, "prefix")
