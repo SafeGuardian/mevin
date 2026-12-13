@@ -1,0 +1,77 @@
+From fe76614230c69249b99d4110c67bd6b3eac4f3e7 Mon Sep 17 00:00:00 2001
+From: Devin AI <158243242+devin-ai-integration[bot]@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 21:03:57 +0000
+Subject: [PATCH] [Engine] STRATA_INKLING_VISION_READER=gpu|cpu: pass
+ --vision-reader to an Inkling engine that takes it but does not say so in
+ --info (opt-in)
+
+Co-Authored-By: Avgust Lanhart <avgustlanhart@gmail.com>
+---
+ terminal/serve/inkling_kind.py               | 15 +++++++++++++++
+ terminal/serve/test_inkling_ckpt_position.py | 13 +++++++++++++
+ 2 files changed, 28 insertions(+)
+
+diff --git a/terminal/serve/inkling_kind.py b/terminal/serve/inkling_kind.py
+index 9c35658df..0c6bbea3f 100644
+--- a/terminal/serve/inkling_kind.py
++++ b/terminal/serve/inkling_kind.py
+@@ -424,6 +424,13 @@ def detected_reader(cfg: dict) -> tuple[str | None, float]:
+     return VR.inkling_reader(None, gib), gib
+ 
+ 
++def forced_reader(environ=None) -> str | None:
++    """STRATA_INKLING_VISION_READER=gpu|cpu (opt-in): the reader passed to an engine that takes `--vision-reader` but does not say so in `--info`
++    (0.1.74.2 on CUDA), over the run config and the 24 GB rule.  None when unset or not one of the two."""
++    v = str((os.environ if environ is None else environ).get("STRATA_INKLING_VISION_READER") or "").strip().lower()
++    return v if v in ("gpu", "cpu") else None
++
++
+ def fit_vision_reader(args: list, cfg: dict, info: dict | None, announce: bool = True) -> list:
+     """`--vision-reader` for the engine that knows it (`--info` says vision_reader=1), dropped for one that does not (it refuses an option it does not know).
+     A run config with `--vision` and no reader flag (written before the rule, or by the app's Pictures step) gets the reader this machine's rule gives, when the
+@@ -431,6 +438,11 @@ def fit_vision_reader(args: list, cfg: dict, info: dict | None, announce: bool =
+     from strata_control import vision_reader as VR
+     if "--vision" not in args:
+         return VR.set_reader_arg(args, None)
++    forced = forced_reader()
++    if forced:
++        if announce:
++            print(f"[strata] Inkling-2-Mini: STRATA_INKLING_VISION_READER={forced}: pictures are read on the {forced.upper()}", flush=True)
++        return VR.set_reader_arg(args, forced)
+     knows = (info or {}).get("vision_reader") == "1"
+     have = VR.reader_arg(args)
+     if have is not None and not knows:
+@@ -476,6 +488,9 @@ def picture_reader(cfg: dict | None, info: dict | None = None) -> str | None:
+     said = str((info or {}).get("vision_reader") or "").strip().lower()
+     if said in ("gpu", "cpu"):
+         return said
++    forced = forced_reader()
++    if forced:
++        return forced
+     from strata_control import vision_reader as VR
+     asked = VR.reader_arg((cfg or {}).get("args"))
+     return asked if asked in ("gpu", "cpu") else None
+diff --git a/terminal/serve/test_inkling_ckpt_position.py b/terminal/serve/test_inkling_ckpt_position.py
+index d3b169bef..03896dde3 100644
+--- a/terminal/serve/test_inkling_ckpt_position.py
++++ b/terminal/serve/test_inkling_ckpt_position.py
+@@ -117,3 +117,16 @@ class SlotPrefix(unittest.TestCase):
+ 
+ if __name__ == "__main__":
+     unittest.main()
++
++
++def test_forced_vision_reader_env(monkeypatch):
++    from serve import inkling_kind as K
++    args = ["--native", "m.strata", "--vision", "v.strata", "--vision-reader", "cpu"]
++    monkeypatch.delenv("STRATA_INKLING_VISION_READER", raising=False)
++    assert "--vision-reader" not in K.fit_vision_reader(list(args), {"backend": "cuda"}, {}, announce=False)
++    monkeypatch.setenv("STRATA_INKLING_VISION_READER", "gpu")
++    out = K.fit_vision_reader(list(args), {"backend": "cuda"}, {}, announce=False)
++    assert out[-2:] == ["--vision-reader", "gpu"] and out.count("--vision-reader") == 1
++    assert K.picture_reader({"args": args}) == "gpu"
++    assert K.picture_reader({"args": args}, {"vision_reader": "cpu"}) == "cpu"
++    assert K.fit_vision_reader(["--native", "m.strata"], {}, {}, announce=False) == ["--native", "m.strata"]
+-- 
+2.56.0
+
