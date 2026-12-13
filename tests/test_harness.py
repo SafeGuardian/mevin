@@ -1,0 +1,66 @@
+from mevin import smart
+from mevin.tools import P, make_tool
+
+
+async def _noop(a):
+    return "ok"
+
+
+def _t(name, desc, params=None, req=()):
+    return make_tool(name, desc, params or {}, list(req), _noop)
+
+
+def test_find_tools_by_name_and_query():
+    tools = [_t("weather_now", "Погода в городе", {"city": P("string", "Город")}, ["city"]), _t("crypto_price", "Курс криптовалюты")]
+    hit, text = smart.find_tools(tools, names=["weather_now"])
+    assert [t.name for t in hit] == ["weather_now"] and "city (string, обязательно): Город" in text
+    hit, _ = smart.find_tools(tools, query="курс криптовалюты")
+    assert hit and hit[0].name == "crypto_price"
+    assert smart.find_tools(tools, names="crypto_price,weather_now")[0]
+    assert smart.find_tools(tools, query="zzzz")[0] == []
+
+
+def test_normalize_plan_one_in_progress():
+    items, fix = smart.normalize_plan([{"title": "a", "status": "in_progress"}, {"title": "b", "status": "in_progress"}])
+    assert [x["status"] for x in items] == ["in_progress", "pending"] and fix
+    items, fix = smart.normalize_plan([{"title": "a", "status": "done"}, {"title": "b", "status": "pending"}])
+    assert items[1]["status"] == "in_progress" and "Шаг 2" in fix
+    assert smart.normalize_plan([{"title": "a", "status": "done"}])[1] == ""
+    assert smart.plan_step(items) == "Шаг 2 из 2: b"
+    note = smart.state_note(items, "", 0, 100)
+    assert "Шаг 2 из 2: b" in note
+
+
+def test_situation_hints():
+    ms = [{"role": "user", "content": "сделай"},
+          {"role": "assistant", "toolCalls": [{"id": "1", "name": "shell_exec", "arguments": "{}"}]},
+          {"role": "tool", "toolName": "shell_exec", "toolStatus": "ERROR", "content": "exit 1\nboom"}]
+    assert any("Прошлый шаг завершился ошибкой" in x for x in smart.situation(ms, None))
+    plan = [{"title": "a", "status": "in_progress"}]
+    many = [{"role": "user", "content": "x"}] + [{"role": "assistant", "toolCalls": [{"id": str(i), "name": "fs_read"}]} for i in range(smart.STALE_PLAN)]
+    assert any("План не обновлялся" in x for x in smart.situation(many, plan))
+    mid = [{"role": "user", "content": "задача"}, {"role": "user", "content": "а сколько ещё?", "midRun": True},
+           {"role": "assistant", "toolCalls": [{"id": "9", "name": "fs_read"}]}]
+    assert any("сколько ещё" in x for x in smart.situation(mid, None))
+    mid.append({"role": "assistant", "toolCalls": [{"id": "10", "name": "message_user"}]})
+    assert not any("сколько ещё" in x for x in smart.situation(mid, None))
+
+
+def test_spill_keeps_full_output(tmp_path):
+    text = "a" * 5000 + "MIDDLE" + "b" * 5000
+    out = smart.spill(text, 1000, tmp_path, "m1", "workspace/.mevin-out")
+    assert "MIDDLE" not in out and "workspace/.mevin-out/m1.txt" in out
+    assert (tmp_path / "m1.txt").read_text() == text
+    assert smart.spill("short", 1000, tmp_path, "m2", "x") == "short" and not (tmp_path / "m2.txt").exists()
+
+
+def test_project_and_rules(tmp_path):
+    assert smart.project_of(None, "fs_read", {"path": "workspace/proj/a.py"}) == "proj"
+    assert smart.project_of(None, "shell_exec", {"cwd": "proj/sub"}) == "proj"
+    assert smart.project_of(None, "pc_exec", {"machine": "pc", "cwd": "proj"}) == ""
+    assert smart.project_of(None, "fs_read", {"path": "notes/a.md"}) == ""
+    t = smart.task_state({}, "fs_read", '{"path": "workspace/proj/a.py"}', "DONE", "ok")
+    assert t["project"] == "proj"
+    (tmp_path / "AGENTS.md").write_text("Run make test")
+    assert smart.project_rules(tmp_path) == "Run make test"
+    assert smart.project_rules(tmp_path / "none") == ""

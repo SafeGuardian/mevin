@@ -16,7 +16,7 @@ from .store import Jail, Store, new_id, now_ms
 from .browser import Browser, browser_tools
 from .scheduler import task_tools
 from .vault import Vault, redact, vault_tools
-from .tools import P, Tool, build_tools
+from .tools import P, Tool, build_tools, make_tool
 from .policy import maximum
 from . import config
 from .devin_tools import MESSAGE, WAIT, plan_text, session_tools
@@ -145,6 +145,7 @@ def system_prompt(store: Store, tool_names: set, mcp_names: list, task: str | No
 
 
 ASK = "ask_user"
+SPILL = ".mevin-out"  # full tool outputs that were cut for the prompt
 LESSONS = "lessons.md"
 V2_PROMPT = ("\n\n## Как работать с пользователем\n"
              "- Многошаговую задачу начинай с plan_update и обновляй статусы шагов по ходу.\n"
@@ -1063,14 +1064,24 @@ class Runner:
             tools += self.engines.artifact_tools(profile_id,chat_id,st.workspace)
             self.engines.catalog(chat_id, profile_id, tools)
             tools = [t for t in tools if self.engines.permission(profile_id, t.name)]
+            pinned: set = set()  # tools found with tool_search: their schemas are sent from the next step on
+            if s.get("toolSelect", True) and len(tools) > 14 + len(smart.CORE):
+                async def tool_search(a, pool=list(tools)):
+                    hit, text = smart.find_tools(pool, a.get("query") or "", a.get("names") or [])
+                    pinned.update(t.name for t in hit)
+                    return text
+                tools.append(make_tool("tool_search", "Найти инструмент из «Других инструментов» и узнать его описание и параметры: query — что нужно сделать, "
+                                       "names — точные имена. Найденные инструменты со следующего шага доступны полностью.",
+                                       {"query": P("string", "Что нужно сделать (ключевые слова)"), "names": {"type": "array", "items": {"type": "string"}, "description": "Точные имена инструментов"}},
+                                       [], tool_search))
             by = {t.name: t for t in tools}
             specs = [t.spec() for t in tools]
             last, guard, critic_rounds, nudges, ctx_retry, empty_retries = "", smart.LoopGuard(), 0, 0, False, 0
             # nudges/empty/cut-off retries count failures in a row and reset after a successful tool call;
             # recoveries is the budget for the whole run, so a model that keeps stalling still stops.
-            recoveries, cut_retries, unverified = 0, 0, False
+            recoveries, cut_retries, unverified, plan_nudges = 0, 0, False, 0
             focus = smart.task_of((self.store.chat(chat_id) or {}).get("messages", []))
-            sp, sel, rest, stage = None, None, [], None
+            sp, sel, rest, stage, sp_project = None, None, [], None, None
             run_start = len((self.store.chat(chat_id) or {}).get("messages", []))
             ms0 = (self.store.chat(chat_id) or {}).get("messages", [])
             goal = next((m.get("content") or "" for m in reversed(ms0) if m["role"] == "user" and not m.get("system")), "")
@@ -1082,7 +1093,7 @@ class Runner:
                     if ms0[-1].get("answer") and t.get("goal"):
                         c["task"] = {**t, "updates": ((t.get("updates") or []) + [goal[:500]])[-3:]}
                     else:
-                        c["task"] = {"goal": goal[:1500], **({"where": t["where"]} if t.get("where") else {})}  # the project stays on that PC
+                        c["task"] = {"goal": goal[:1500], **{k: t[k] for k in ("where", "project") if t.get(k)}}  # the project stays where it was
                 self.update(chat_id, set_goal, touch=False)
             top = depth == 0 and not speaker
             if top and (s.get("plannerModel") or "").strip():
@@ -1104,10 +1115,15 @@ class Runner:
                     c = self.store.chat(chat_id)
                 # The system prompt and tool list stay byte-identical between steps (the model server reuses its prompt cache);
                 # they are rebuilt only after compression or when the plan moves to another step. Volatile state goes to the tail.
-                if sp is None or compressed:
+                project = jroot or (c.get("task") or {}).get("project") or ""
+                if sp is None or compressed or project != sp_project:
                     sp = system_prompt(self.store, set(by), mnames, task_title, prof, group, speaker, focus=focus or smart.recent_text(c["messages"]))
                     if MESSAGE in by:
                         sp += V2_PROMPT
+                    sp_project = project
+                    pr = smart.project_rules(Path(jroot) if jroot else self.store.workspace / project if project else None)
+                    if pr:
+                        sp += f"\n\n## Правила проекта {'(твой worktree)' if jroot else 'workspace/' + project} (из его AGENTS.md / CLAUDE.md — соблюдай их)\n{pr}"
                 if s.get("toolSelect", True):
                     cur = next((x.get("title") for x in c.get("plan") or [] if x.get("status") == "in_progress"), None)
                     if sel is None or cur != stage:
@@ -1115,10 +1131,10 @@ class Runner:
                         fresh, rest = smart.select_tools(tools, c["messages"], c.get("plan"), earlier=c.get("usedTools") or ())
                         sel = [t for t in sel or [] if t in fresh] + [t for t in fresh if t not in (sel or [])]
                     used = smart.used_tools(c["messages"], c.get("usedTools"))
-                    sel += [t for t in tools if t.name in used and t not in sel]  # a tool the model already called keeps its schema
+                    sel += [t for t in tools if (t.name in used or t.name in pinned) and t not in sel]  # a tool the model already called or found keeps its schema
                     specs = [t.spec() for t in sel]
                     rest = [t for t in rest if t not in sel]
-                full = sp + ("\n\n## Другие инструменты\nЕсли нужно, вызывай их по имени (параметры — как в описании): " + ", ".join(t.name for t in rest) if rest else "")
+                full = sp + ("\n\n## Другие инструменты\nИх описание и параметры здесь не показаны: узнай через tool_search (names=[…] или query=…), потом вызывай. Имена: " + ", ".join(t.name for t in rest) if rest else "")
                 if not llm.has_vision(s) and (s.get("visionModel") or "").strip():
                     for um in [m for m in c["messages"] if m["role"] == "user" and m.get("images") and "imageText" not in m][-images.KEEP_SHOWN:]:
                         try:
@@ -1144,6 +1160,8 @@ class Runner:
                 if top and lastm and lastm["role"] == "user" and s.get("skillHints", True):
                     hint = smart.skill_hints(self.store.skills(), c["messages"])
                     extra = (extra + "\n" + hint).strip() if hint else extra
+                if s.get("situationHints", True):
+                    extra = "\n".join([extra, *smart.situation(c["messages"], c.get("plan"), MESSAGE in by)]).strip()
                 note = smart.state_note(c.get("plan"), c.get("planTips") or "", context_size(c["messages"]), s["contextChars"], extra, c.get("task"))
                 keep = notes and lastm and hist and hist[-1]["role"] == lastm["role"] and not hist[-1].get("_img")
                 if not note or (keep and lastm.get("stateNote")):
@@ -1239,6 +1257,13 @@ class Runner:
                     self.update(chat_id, lambda c: c["messages"].append(msg("error", "Модель вернула пустой ответ. Обычно это значит, что запрос не влез в окно контекста модели: "
                                                                               f"системный промпт сейчас {len(sp)} символов. Сожмите контекст или уменьшите базу знаний и навыки.")))
                     return last
+                left = smart.plan_left(self.store.chat(chat_id).get("plan")) if not r["tool_calls"] and top else []
+                if left and plan_nudges < 1 and recoveries < 8 and sum(m["role"] == "tool" for m in self.store.chat(chat_id)["messages"][run_start:]) >= 1:
+                    plan_nudges += 1; recoveries += 1
+                    hint = ("[Подсказка системы] Ты заканчиваешь ход, а в плане остались невыполненные шаги: " + "; ".join(left[:5])
+                            + ". Доделай их или, если они больше не нужны или ждут пользователя, обнови план (plan_update) и тогда дай итог.")
+                    self.update(chat_id, lambda c: c["messages"].append(msg("user", hint, system=True)))
+                    continue
                 if not r["tool_calls"]:
                     if top and s.get("critic", True) and critic_rounds < 2 and sum(m["role"] == "tool" for m in self.store.chat(chat_id)["messages"][run_start:]) >= 3:
                         self.set_msg(chat_id, a["id"], notice="Проверяю результат…")
@@ -1312,7 +1337,7 @@ class Runner:
                                 text += "\n[Модель чата не видит изображения, а модель для изображений в Настройках не задана — содержимое картинки тебе недоступно]"
                     if maximum(self.store):
                         text = self.redact(text or "")  # data policy: no secret value leaves a tool, whatever the tool
-                    text = smart.clip(text, int(s.get("toolOutputChars") or 12000))
+                    text = smart.spill(text, int(s.get("toolOutputChars") or 12000), None if jroot else self.store.workspace / SPILL, tm["id"], f"workspace/{SPILL}")
                     if tool is not None and sel is not None and tool not in sel:
                         sel.append(tool)  # called by name from "other tools": send its schema from now on (appended, prefix unchanged)
                     text += guard.note(call["name"], call["arguments"], status, text)

@@ -10,7 +10,7 @@ log = logging.getLogger("mirage.smart")
 
 from . import llm
 
-CORE = {"message_user", "ask_user", "plan_update", "wait", "fs_read", "fs_edit", "fs_write", "fs_list", "grep", "shell_exec",
+CORE = {"tool_search", "message_user", "ask_user", "plan_update", "wait", "fs_read", "fs_edit", "fs_write", "fs_list", "grep", "shell_exec",
         "skill_search", "skill_load", "memory_update", "agent_memory_update", "delegate_task", "kb_read", "repo_map", "task_propose", "task_record", "task_records", "task_update"}
 WORD = re.compile(r"[\wа-яё]{3,}", re.I)
 HINTS = {  # Russian task words → tool name fragments they usually need
@@ -65,6 +65,142 @@ def select_tools(tools: list, messages: list, plan: list | None, limit: int = 14
     extra = [t for sc, t in scored[:limit] if sc > 0]
     rest = [t for sc, t in scored if t not in extra]
     return keep + extra, rest
+
+
+def find_tools(tools: list, query: str = "", names=()) -> tuple[list, str]:
+    """tool_search: the description and parameters of tools the model sees only by name (up to 8)."""
+    if isinstance(names, str):
+        names = names.split(",")
+    want = {str(n).strip() for n in names or () if str(n).strip()}
+    if want:
+        hit = [t for t in tools if t.name in want]
+    else:
+        ws, low = words(query), (query or "").strip().lower()
+        scored = sorted(((len(ws & words(t.name.replace("_", " ") + " " + t.description)) + 3 * bool(low and low in t.name), t) for t in tools),
+                        key=lambda x: -x[0])
+        hit = [t for sc, t in scored[:8] if sc > 0]
+    if not hit:
+        return [], "Ничего не нашёл. Попробуй другие слова (query) или точные имена (names)."
+    out = []
+    for t in hit[:8]:
+        req = set(t.required or [])
+        ps = "; ".join(f"{k} ({v.get('type', '?')}{', обязательно' if k in req else ''}): {str(v.get('description', ''))[:150]}"
+                       for k, v in (t.params or {}).items()) or "без параметров"
+        out.append(f"### {t.name}\n{t.description[:600]}\nПараметры: {ps}")
+    return hit[:8], "\n\n".join(out) + "\n\nСо следующего шага эти инструменты доступны полностью: вызывай их обычным вызовом."
+
+
+def normalize_plan(items: list) -> tuple[list, str]:
+    """Exactly one step in progress while any step is left: extra in_progress steps go back to pending,
+    and with none in progress the first pending step starts. Returns (items, what was corrected)."""
+    items = [dict(x) for x in items]
+    cur = [i for i, x in enumerate(items) if x.get("status") == "in_progress"]
+    fix = ""
+    for i in cur[1:]:
+        items[i]["status"] = "pending"
+        fix = "В работе может быть только один шаг: остальные возвращены в pending."
+    if not cur:
+        nxt = next((i for i, x in enumerate(items) if x.get("status") != "done"), None)
+        if nxt is not None:
+            items[nxt]["status"] = "in_progress"
+            fix = f"Шаг {nxt + 1} отмечен как in_progress (в работе всегда один шаг)."
+    return items, fix
+
+
+def plan_step(plan: list | None) -> str:
+    """"Шаг 2 из 5: …" for the step in progress."""
+    plan = plan or []
+    i = next((i for i, x in enumerate(plan) if x.get("status") == "in_progress"), None)
+    if i is None:
+        return f"Все шаги плана ({len(plan)}) выполнены." if plan and all(x.get("status") == "done" for x in plan) else ""
+    return f"Шаг {i + 1} из {len(plan)}: {plan[i].get('title', '')}"
+
+
+def plan_left(plan: list | None) -> list:
+    return [x.get("title", "") for x in plan or [] if x.get("status") != "done"]
+
+
+STALE_PLAN = 8
+
+
+def situation(messages: list, plan: list | None, message_tool: bool = True) -> list:
+    """Short reminders for the situation right now: the last step failed, the plan was not updated for a while,
+    a question the user asked during the run is still unanswered."""
+    out = []
+    last = next((i for i in range(len(messages) - 1, -1, -1) if messages[i]["role"] == "assistant" and messages[i].get("toolCalls")), None)
+    if last is not None:
+        bad = [m for m in messages[last + 1:] if m["role"] == "tool" and m.get("toolStatus") == "ERROR"]
+        if bad:
+            head = re.sub(r"\s+", " ", (bad[-1].get("content") or ""))[:200]
+            out.append(f"Прошлый шаг завершился ошибкой ({bad[-1].get('toolName')}: {head}). Сначала разберись в причине, не повторяй тот же вызов вслепую.")
+    if plan_left(plan):
+        steps = 0
+        for m in reversed(messages):
+            if m["role"] == "user" and not m.get("system"):
+                break
+            if m["role"] == "assistant" and m.get("toolCalls"):
+                if any(t.get("name") == "plan_update" for t in m["toolCalls"]):
+                    break
+                steps += 1
+        if steps >= STALE_PLAN:
+            out.append(f"План не обновлялся {steps} шагов: отметь сделанное и текущий шаг через plan_update.")
+    q = next((i for i in range(len(messages) - 1, -1, -1) if messages[i]["role"] == "user" and messages[i].get("midRun")), None)
+    if q is not None and any(m["role"] == "assistant" for m in messages[q + 1:]):  # right after it, its own prefix in the history says the same
+        answered = any((m["role"] == "assistant" and (m.get("content") or "").strip() and not message_tool)
+                       or (m["role"] == "assistant" and any(t.get("name") in ("message_user", "ask_user") for t in m.get("toolCalls") or []))
+                       for m in messages[q + 1:])
+        if not answered:
+            text = re.sub(r"\s+", " ", messages[q].get("content") or "")[:200]
+            out.append(f"Пользователь написал по ходу работы: «{text}». Если это вопрос или просьба — сначала ответь ему" + (" (message_user)." if message_tool else "."))
+    return out
+
+
+SPILL_KEEP = 200
+
+
+def spill(text: str, limit: int, folder: Path | None = None, name: str = "", rel: str = "") -> str:
+    """Like clip(), but a long result is also saved whole to folder/name.txt, so nothing is lost for good:
+    the model reads the cut middle there with grep / fs_read. Keeps the newest SPILL_KEEP files."""
+    if len(text) <= limit or folder is None or not name:
+        return clip(text, limit)
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / f"{name}.txt").write_text(text, "utf-8")
+        for old in sorted(folder.glob("*.txt"), key=lambda f: f.stat().st_mtime)[:-SPILL_KEEP]:
+            old.unlink(missing_ok=True)
+    except OSError:
+        log.warning("tool output spill failed", exc_info=True)
+        return clip(text, limit)
+    return clip(text, limit) + f"\n[Полный вывод ({len(text)} символов) сохранён в {rel}/{name}.txt — ищи в нём через grep, читай fs_read со start_line]"
+
+
+PROJECT_RULES = ("AGENTS.md", "CLAUDE.md", ".cursorrules")
+
+
+def project_of(task: dict | None, name: str, args: dict) -> str:
+    """The workspace project a tool call works in ("proj" for workspace/proj/… or cwd=proj), or ""."""
+    if (args or {}).get("machine"):
+        return ""
+    for k in ("path", "root", "repo", "file"):
+        v = str((args or {}).get(k) or "")
+        m = re.match(r"workspace/([^/\s]+)/", v + "/")
+        if m and "." not in m.group(1)[:1]:
+            return m.group(1)
+    cwd = str((args or {}).get("cwd") or "") if name in ("shell_exec", "shell_start", "run_checks", "git") else ""
+    m = re.match(r"(?:workspace/)?([^/\s.][^/\s]*)", cwd)
+    return m.group(1) if m else ""
+
+
+def project_rules(root: Path | None, limit: int = 8000) -> str:
+    """The project's own agent rules (AGENTS.md / CLAUDE.md / .cursorrules), for the system prompt."""
+    if not root or not root.is_dir():
+        return ""
+    for n in PROJECT_RULES:
+        f = root / n
+        if f.is_file():
+            t = f.read_text("utf-8", errors="replace").strip()
+            return (t[:limit] + ("\n[…обрезано, полностью — fs_read]" if len(t) > limit else "")) if t else ""
+    return ""
 
 
 def validate(tool, raw: str) -> tuple[dict | None, str]:
@@ -202,6 +338,8 @@ def state_note(plan: list | None, tips: str, used: int, budget: int, extra: str 
         if task.get("updates"):
             out.append("Ответы пользователя по ходу задачи: " + " | ".join(task["updates"]))
     if plan:
+        if plan_step(plan):
+            out.append(plan_step(plan))
         out += ["План:", "\n".join(f"- [{x.get('status')}] {x.get('title')}" for x in plan)]
         if tips:
             out.append(f"Советы планировщика: {tips}")
@@ -369,6 +507,8 @@ def task_state(task: dict | None, name: str, args: str, status: str, text: str) 
         t["where"] = {"machine": str(d["machine"])[:60], "path": str(d.get("path") or d.get("cwd") or (t.get("where") or {}).get("path") or "")[:200]}
     if isinstance(d, dict) and status == "DONE":
         _code_state(t, name, d, text or "")
+        if project_of(t, name, d):
+            t["project"] = project_of(t, name, d)
     if name == "run_checks" and status == "DONE" and re.match(r"run_checks: FAILED", text or ""):
         status = "ERROR"
     if status == "DONE" and re.match(r"exit (?!0\b)-?\d+", text or ""):
