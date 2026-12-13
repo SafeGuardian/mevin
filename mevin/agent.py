@@ -1179,7 +1179,7 @@ class Runner:
                     step_s = {**step_s, "_thinkBudget": budget, "_thinkSec": par["hardSec"]}
                     self.set_msg(chat_id, a["id"], effort=eff, thinkBudget=budget, thinkWhy=par["reason"])
                 try:
-                    call_llm = self._llm(step_s, messages, specs, on_delta, lambda n: self.set_msg(chat_id, a["id"], notice=n), None if eff in (None, "auto") else eff)
+                    call_llm = self._llm(step_s, messages, specs, on_delta, lambda n: self.set_msg(chat_id, a["id"], notice=n), None if eff in (None, "auto") or notes else eff)
                     try:
                         r = await (asyncio.wait_for(call_llm, max(1.0, deadline - time.time())) if deadline else call_llm)
                     except asyncio.TimeoutError:
