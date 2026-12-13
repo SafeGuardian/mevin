@@ -165,7 +165,8 @@ def poll_text(m: dict) -> str:
     return "\n".join(lines)
 
 
-def history(messages: list, budget: int, vision: bool = False, store_root=None) -> list:
+def history(messages: list, budget: int, vision: bool = False, store_root=None, notes: bool = False) -> list:
+    """notes: replay each message's saved state note (models marked "prefix" in modelCaps)."""
     sa = max((i for i, m in enumerate(messages) if m["role"] == "summary" and not m.get("streaming")), default=-1)
     summary = messages[sa]["content"] if sa >= 0 else ""
     usable = [m for m in messages[sa + 1:] if m["role"] in ("user", "assistant", "tool") and not m.get("streaming") and not m.get("queued")]
@@ -174,7 +175,7 @@ def history(messages: list, budget: int, vision: bool = False, store_root=None) 
     size, start, step = 0, len(usable), len(usable)
     for i in range(len(usable) - 1, -1, -1):
         m = usable[i]
-        size += len(m.get("content", "")) + len(m.get("toolArgs") or "") + sum(len(t["arguments"]) for t in m.get("toolCalls", [])) + 200
+        size += len(m.get("content", "")) + len(m.get("toolArgs") or "") + (len(m.get("stateNote") or "") if notes else 0) + sum(len(t["arguments"]) for t in m.get("toolCalls", [])) + 200
         if m["role"] == "user":
             start = i
         elif m["role"] == "assistant" and (size <= budget or step == len(usable)):
@@ -197,7 +198,7 @@ def history(messages: list, budget: int, vision: bool = False, store_root=None) 
                      else f"\n[изображений: {len(m['images'])}, на сервере не показаны]" if m.get("images") else "")
             pre = "[Пользователь написал, пока ты работал. Если это вопрос или просьба — сначала коротко ответь (message_user, если есть), затем учти и продолжай]\n" if m.get("midRun") else ""
             body = pre + (poll_text(m) if m.get("poll") else m["content"])
-            note = "\n\n" + m["stateNote"] if m.get("stateNote") else ""
+            note = "\n\n" + m["stateNote"] if notes and m.get("stateNote") else ""
             if m["id"] in shown_u:
                 parts = [{"type": "text", "text": body or "[изображение]"}]
                 parts += [{"type": "image_url", "image_url": {"url": u}} for u in (images.data_url(store_root, n) for n in m["images"]) if u]
@@ -216,7 +217,7 @@ def history(messages: list, budget: int, vision: bool = False, store_root=None) 
         else:
             out.append({"role": "tool", "tool_call_id": m.get("toolCallId"), "name": m.get("toolName"),
                         "content": m.get("content", "") + (f"\n\n[Описание изображений (сделано vision-моделью)]:\n{m['imageText']}" if m.get("imageText") else "")
-                        + ("\n\n" + m["stateNote"] if m.get("stateNote") else "")})
+                        + ("\n\n" + m["stateNote"] if notes and m.get("stateNote") else "")})
             if vision and store_root and m.get("images") and m["id"] in shown:
                 parts = [{"type": "text", "text": f"[Изображение из {m.get('toolName')}]"}]
                 parts += [{"type": "image_url", "image_url": {"url": u}} for u in (images.data_url(store_root, n) for n in m["images"]) if u]
@@ -363,7 +364,7 @@ def overflow(e: Exception) -> bool:
 
 def context_size(messages: list) -> int:
     sa = max((i for i, m in enumerate(messages) if m["role"] == "summary"), default=0)
-    return sum(len(m.get("content", "")) + len(m.get("toolArgs") or "") for m in messages[sa:])
+    return sum(len(m.get("content", "")) + len(m.get("toolArgs") or "") + len(m.get("stateNote") or "") for m in messages[sa:])
 
 
 def add_chat_usage(c: dict, u: dict):
@@ -1128,7 +1129,8 @@ class Runner:
                             d = self.redact(d) if maximum(self.store) else d
                             self.set_msg(chat_id, um["id"], imageText=d)
                             um["imageText"] = d
-                hist = history(group_view(c["messages"], speaker) if speaker else c["messages"], s["contextChars"], llm.has_vision(s), self.store.root)
+                notes = llm.has_cap(s, "prefix") and not speaker
+                hist = history(group_view(c["messages"], speaker) if speaker else c["messages"], s["contextChars"], llm.has_vision(s), self.store.root, notes)
                 step_s, extra = s, ""
                 pm = (s.get("plannerModel") or "").strip()
                 eff = {"off": "none"}.get(s.get("reasoningEffort"), s.get("reasoningEffort"))
@@ -1143,7 +1145,7 @@ class Runner:
                     hint = smart.skill_hints(self.store.skills(), c["messages"])
                     extra = (extra + "\n" + hint).strip() if hint else extra
                 note = smart.state_note(c.get("plan"), c.get("planTips") or "", context_size(c["messages"]), s["contextChars"], extra, c.get("task"))
-                keep = llm.has_cap(s, "prefix") and lastm and hist and hist[-1]["role"] == lastm["role"] and not hist[-1].get("_img")
+                keep = notes and lastm and hist and hist[-1]["role"] == lastm["role"] and not hist[-1].get("_img")
                 if not note or (keep and lastm.get("stateNote")):
                     pass  # "prefix" models: the note already in the history stays as it was, so the prompt only grows
                 elif keep:

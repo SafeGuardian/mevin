@@ -1160,7 +1160,8 @@ def test_history_keeps_state_note_for_prefix_models():
     ms = [{"id": "u1", "role": "user", "content": "сделай"},
           {"id": "a1", "role": "assistant", "content": "", "toolCalls": [{"id": "t1", "name": "shell", "arguments": "{}"}]},
           {"id": "r1", "role": "tool", "toolCallId": "t1", "toolName": "shell", "content": "ok", "stateNote": "[Состояние] 1"}]
-    h = agent.history(ms, 100000)
+    h = agent.history(ms, 100000, notes=True)
     assert h[-1]["content"].endswith("ok\n\n[Состояние] 1")
+    assert agent.history(ms, 100000)[-1]["content"] == "ok"
     assert llm.has_cap({"model": "p|m", "modelCaps": {"p|m": ["tools", "prefix"]}}, "prefix")
     assert not llm.has_cap({"model": "p|m"}, "prefix")
