@@ -57,3 +57,4 @@ timeout = 90
 [backup]
 dir = "/var/backups"
 exclude = ["workspace", "vm"]
+keep = 0            # all archives stay, as with the old script; delete old ones by hand
