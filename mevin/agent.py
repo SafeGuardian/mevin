@@ -1,6 +1,5 @@
 import asyncio
 import shutil
-import base64
 import re
 import secrets
 import json
@@ -12,12 +11,12 @@ from pathlib import Path
 
 import httpx
 
-from . import bots, llm, mcp_tools
+from . import bots, images, llm, mcp_tools
 from .store import Jail, Store, new_id, now_ms
 from .browser import Browser, browser_tools
 from .scheduler import task_tools
 from .vault import Vault, redact, vault_tools
-from .tools import P, Tool, build_tools
+from .tools import P, Tool, build_tools, make_tool
 from .policy import maximum
 from . import config
 from .devin_tools import MESSAGE, WAIT, plan_text, session_tools
@@ -146,6 +145,7 @@ def system_prompt(store: Store, tool_names: set, mcp_names: list, task: str | No
 
 
 ASK = "ask_user"
+SPILL = ".mevin-out"  # full tool outputs that were cut for the prompt
 LESSONS = "lessons.md"
 V2_PROMPT = ("\n\n## Как работать с пользователем\n"
              "- Многошаговую задачу начинай с plan_update и обновляй статусы шагов по ходу.\n"
@@ -166,7 +166,11 @@ def poll_text(m: dict) -> str:
     return "\n".join(lines)
 
 
-def history(messages: list, budget: int, vision: bool = False, store_root=None) -> list:
+FOLD_AFTER = 0.6  # models with a prompt cache: below this share of the budget, old results stay whole and the prefix stays cached
+
+
+def history(messages: list, budget: int, vision: bool = False, store_root=None, notes: bool = False) -> list:
+    """notes: replay each message's saved state note (models marked "prefix" in modelCaps)."""
     sa = max((i for i, m in enumerate(messages) if m["role"] == "summary" and not m.get("streaming")), default=-1)
     summary = messages[sa]["content"] if sa >= 0 else ""
     usable = [m for m in messages[sa + 1:] if m["role"] in ("user", "assistant", "tool") and not m.get("streaming") and not m.get("queued")]
@@ -175,7 +179,7 @@ def history(messages: list, budget: int, vision: bool = False, store_root=None) 
     size, start, step = 0, len(usable), len(usable)
     for i in range(len(usable) - 1, -1, -1):
         m = usable[i]
-        size += len(m.get("content", "")) + len(m.get("toolArgs") or "") + sum(len(t["arguments"]) for t in m.get("toolCalls", [])) + 200
+        size += len(m.get("content", "")) + len(m.get("toolArgs") or "") + (len(m.get("stateNote") or "") if notes else 0) + sum(len(t["arguments"]) for t in m.get("toolCalls", [])) + 200
         if m["role"] == "user":
             start = i
         elif m["role"] == "assistant" and (size <= budget or step == len(usable)):
@@ -186,7 +190,9 @@ def history(messages: list, budget: int, vision: bool = False, store_root=None) 
         start = step
     sl = usable[start:]
     answered = {m.get("toolCallId") for m in sl if m["role"] == "tool"}
-    shown = {m["id"] for m in [x for x in sl if x["role"] == "tool" and x.get("images")][-2:]}
+    shown = {m["id"] for m in [x for x in sl if x["role"] == "tool" and x.get("images")][-images.KEEP_SHOWN:]}
+    on_server = [x for x in sl if x["role"] == "user" and x.get("images") and store_root and any((Path(store_root) / "images" / Path(n).name).is_file() for n in x["images"])]
+    shown_u = {m["id"] for m in on_server[-images.KEEP_SHOWN:]} if vision else set()
     out = []
     if summary:
         out += [{"role": "user", "content": "[Сжатый контекст предыдущей части разговора]\n" + summary}, {"role": "assistant", "content": "Понял, продолжаю с учётом этого контекста."}]
@@ -195,7 +201,15 @@ def history(messages: list, budget: int, vision: bool = False, store_root=None) 
             extra = (f"\n\n[Описание изображений (сделано vision-моделью, ты их не видишь)]:\n{m['imageText']}" if m.get("imageText")
                      else f"\n[изображений: {len(m['images'])}, на сервере не показаны]" if m.get("images") else "")
             pre = "[Пользователь написал, пока ты работал. Если это вопрос или просьба — сначала коротко ответь (message_user, если есть), затем учти и продолжай]\n" if m.get("midRun") else ""
-            out.append({"role": "user", "content": pre + (poll_text(m) if m.get("poll") else m["content"]) + extra})
+            body = pre + (poll_text(m) if m.get("poll") else m["content"])
+            note = "\n\n" + m["stateNote"] if notes and m.get("stateNote") else ""
+            if m["id"] in shown_u:
+                parts = [{"type": "text", "text": body or "[изображение]"}]
+                parts += [{"type": "image_url", "image_url": {"url": u}} for u in (images.data_url(store_root, n) for n in m["images"]) if u]
+                parts += [{"type": "text", "text": m["stateNote"]}] if note else []
+                out.append({"role": "user", "content": parts})
+            else:
+                out.append({"role": "user", "content": body + extra + note})
         elif m["role"] == "assistant":
             o = {"role": "assistant", "content": m.get("content", "")}
             if m.get("toolCalls"):
@@ -206,16 +220,14 @@ def history(messages: list, budget: int, vision: bool = False, store_root=None) 
                     out.append({"role": "tool", "tool_call_id": t["id"], "name": t["name"], "content": "Вызов был прерван и не выполнен."})
         else:
             out.append({"role": "tool", "tool_call_id": m.get("toolCallId"), "name": m.get("toolName"),
-                        "content": m.get("content", "") + (f"\n\n[Описание изображений (сделано vision-моделью)]:\n{m['imageText']}" if m.get("imageText") else "")})
+                        "content": m.get("content", "") + (f"\n\n[Описание изображений (сделано vision-моделью)]:\n{m['imageText']}" if m.get("imageText") else "")
+                        + ("\n\n" + m["stateNote"] if notes and m.get("stateNote") else "")})
             if vision and store_root and m.get("images") and m["id"] in shown:
                 parts = [{"type": "text", "text": f"[Изображение из {m.get('toolName')}]"}]
-                for name in m["images"]:
-                    f = Path(store_root) / "images" / Path(name).name
-                    if f.is_file():
-                        parts.append({"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + base64.b64encode(f.read_bytes()).decode()}})
+                parts += [{"type": "image_url", "image_url": {"url": u}} for u in (images.data_url(store_root, n) for n in m["images"]) if u]
                 if len(parts) > 1:
                     out.append({"role": "user", "content": parts, "_img": True})
-    return alternate(smart.fold(out))
+    return alternate(smart.fold(out, after=int(budget * FOLD_AFTER) if notes else 0))
 
 
 TOOL_TEXT_KEYS = (("name", "arguments"), ("name", "parameters"), ("tool", "arguments"), ("tool", "parameters"), ("tool_name", "arguments"))
@@ -324,7 +336,7 @@ def compress_cut(msgs: list, frm: int, keep: int) -> int | None:
     size, cut = 0, len(msgs)
     for i in range(len(msgs) - 1, frm, -1):
         m = msgs[i]
-        size += len(m.get("content", "")) + len(m.get("toolArgs") or "")
+        size += len(m.get("content", "")) + len(m.get("toolArgs") or "") + len(m.get("stateNote") or "")
         if m["role"] in ("user", "assistant") and not m.get("streaming"):
             cut = i
         if size >= keep and cut == i:
@@ -332,9 +344,21 @@ def compress_cut(msgs: list, frm: int, keep: int) -> int | None:
     return cut if frm < cut < len(msgs) else None
 
 
+CHARS_PER_TOKEN = 1.6
+AUTO_SHARE = 0.85
+
+
 def fit_context(chars: int, ctx_tokens: int) -> int:
     """History budget in characters that leaves room for the system prompt, tool schemas and the answer in a ctx_tokens window."""
-    return min(chars, max(16000, int(ctx_tokens * 1.6))) if ctx_tokens else chars
+    return min(chars, max(16000, int(ctx_tokens * CHARS_PER_TOKEN))) if ctx_tokens else chars
+
+
+def context_budget(s: dict, ctx_tokens: int, mode: str = "") -> int:
+    """contextAuto: 85% of the model's window (half in lite mode); otherwise, or when the window is unknown, the manual contextChars."""
+    if s.get("contextAuto", True) and ctx_tokens:
+        full = max(16000, int(ctx_tokens * CHARS_PER_TOKEN * AUTO_SHARE))
+        return max(16000, full // 2) if mode == "lite" else full
+    return fit_context(s["contextChars"], ctx_tokens)
 
 
 def overflow(e: Exception) -> bool:
@@ -344,7 +368,7 @@ def overflow(e: Exception) -> bool:
 
 def context_size(messages: list) -> int:
     sa = max((i for i, m in enumerate(messages) if m["role"] == "summary"), default=0)
-    return sum(len(m.get("content", "")) + len(m.get("toolArgs") or "") for m in messages[sa:])
+    return sum(len(m.get("content", "")) + len(m.get("toolArgs") or "") + len(m.get("stateNote") or "") for m in messages[sa:])
 
 
 def add_chat_usage(c: dict, u: dict):
@@ -403,13 +427,15 @@ class Runner:
                     m.update(kw)
         self.update(chat_id, f, touch=touch)
 
-    def send(self, chat_id: str, text: str, task_title: str | None = None, system: bool = False, on_done=None, expand_macros=True) -> bool:
+    def send(self, chat_id: str, text: str, task_title: str | None = None, system: bool = False, on_done=None, expand_macros=True, images: list | None = None) -> bool:
         if not system and expand_macros:
             text = smart.expand_macro(self.store.settings(), text)
         def f(c):
             if not c.get("members") and not any(m["role"] == "user" for m in c["messages"]):
-                c["title"] = (task_title or text.splitlines()[0])[:48] or c["title"]
-            q = {"queued": True} if busy and text.strip() else {}
+                c["title"] = (task_title or (text.splitlines() or ["Изображение"])[0])[:48] or c["title"]
+            q = {"queued": True} if busy and (text.strip() or images) else {}
+            if images:
+                q["images"] = list(images)
             if c.get("waiting") and not task_title and not system:
                 q["answer"] = True  # the reply to the agent's question continues its task, it is not a new goal
             c["messages"] = [m for m in c["messages"] if m["role"] != "error"] + [msg("user", text.strip(), **({"system": True} if system else {}), **q)]
@@ -476,6 +502,24 @@ class Runner:
         for cid, w in self._waits().items():
             if w.get("shell") == sid:
                 self._wake_due(cid, w)
+
+    def _on_task_machine(self, chat_id, call, by):
+        """shell_exec goes to the computer the request named (pc_exec there) while it is online, unless server=true."""
+        m = ((self.store.chat(chat_id) or {}).get("task") or {}).get("machine")
+        if not m or call["name"] != "shell_exec" or "pc_exec" not in by or m not in self.remote.online():
+            return call
+        try:
+            a = json.loads(call["arguments"] or "{}")
+        except ValueError:
+            return call
+        if not isinstance(a, dict) or a.get("server") in (True, "true") or a.get("vm") or a.get("secrets"):
+            return call
+        from .remote import pcs
+        cwd = smart.pc_cwd(str(a.get("cwd") or ""), (pcs(self.store).get(m) or {}).get("folder"))
+        if cwd is None:  # a folder that is not synced with that PC
+            return call
+        b = {"machine": m, **{k: a[k] for k in ("command", "timeout") if k in a}, **({"cwd": cwd} if cwd else {})}
+        return {**call, "name": "pc_exec", "arguments": json.dumps(b, ensure_ascii=False)}
 
     def task_done(self, tid, status):
         self.task_finished[tid] = (now_ms(), status)
@@ -849,9 +893,17 @@ class Runner:
         part = [m for m in msgs[frm:cut] if m["role"] in ("summary", "user", "assistant", "tool")]
         if not any(m["role"] != "summary" for m in part):
             return False
+        if chars and sum(len(m.get("content") or "") + len(m.get("stateNote") or "") for m in part) < s["contextChars"] * 0.2:
+            return False  # a summary would be about as long as what it replaces
         last_user = next((m for m in reversed(msgs) if m["role"] == "user"), None)
         carry = msgs.index(last_user) < cut if last_user else False
-        transcript = "\n\n".join(f"[{m['role']}{(' ' + m.get('toolName', '')) if m['role'] == 'tool' else ''}] {m.get('content', '')[:4000]}" for m in part)[-max(s["contextChars"] * 2, 20000):]
+        transcript = "\n\n".join(f"[{m['role']}{(' ' + m.get('toolName', '')) if m['role'] == 'tool' else ''}] {m.get('content', '')[:4000]}" for m in part)
+        rs = inference.route(s) if inference.enabled(s) else s  # the summarising model may have a smaller window
+        if self.engines.on("data_policy"):
+            self.engines.data_guard(llm.resolve(rs))  # the metadata request carries the key: same rule as the chat call
+            rs = {**rs, "_ops_no_proxy": True}
+        win = await llm.model_ctx(rs)
+        transcript = transcript[-fit_context(max(s["contextChars"] * 2, 20000), win):]
         r = await self._llm(s, [{"role": "system", "content": COMPRESS_SYSTEM}, {"role": "user", "content": "Сожми эту историю диалога в конспект:\n\n" + transcript}], [], None, effort="none", service=True)
         text = (r["content"].strip() + (f"\n\n**Текущий запрос пользователя (дословно):** {last_user['content']}" if carry else "")
                 + f"\n\n_Полная история до сжатия сохранена: chat_read(chat_id=\"{chat_id}\")._")
@@ -906,7 +958,7 @@ class Runner:
             self._interrupted(cid)
             return f"Пользователь остановил субагента «{title}»."
         if t.exception():
-            err = str(t.exception()) or type(t.exception()).__name__
+            err = root_error(t.exception())
             self.update(cid, lambda c: ([m.update(streaming=False) for m in c["messages"] if m.get("streaming")], c["messages"].append(msg("error", err))))
             return f"Субагент «{title}» завершился с ошибкой: {err}"
         res = t.result() or "Субагент не дал текстового итога."
@@ -975,11 +1027,12 @@ class Runner:
             s = {**s, "model": prof["model"].strip()}
         if not speaker and ((self.store.chat(chat_id) or {}).get("model") or "").strip():
             s = {**s, "model": self.store.chat(chat_id)["model"].strip()}
-        s = smart.apply_mode(s, (self.store.chat(chat_id) or {}) if not speaker else {})
+        mchat = (self.store.chat(chat_id) or {}) if not speaker else {}
+        s = smart.apply_mode(s, mchat)
         if self.engines.on("data_policy"):
             self.engines.data_guard(llm.resolve(s))
             s = {**s, "_ops_no_proxy": True}
-        s = {**s, "contextChars": fit_context(s["contextChars"], await llm.model_ctx(s))}
+        s = {**s, "contextChars": context_budget(s, await llm.model_ctx(s), mchat.get("mode") or s.get("defaultMode") or "")}
         jroot = (self.store.chat(chat_id) or {}).get("workspaceRoot")
         st = Jail(self.store, jroot, self.store.root / "vm-layers" / chat_id) if jroot else self.store  # a sub-agent in a worktree sees only that folder
         async with AsyncExitStack() as stack:
@@ -1000,6 +1053,7 @@ class Runner:
                 return (f"Команда {why}, поэтому отправлена пользователю на подтверждение (id {it['id']} в «Нужно вам»). "
                         "Результат придёт сообщением в этот чат после его решения. Не повторяй команду и не обходи подтверждение.")
             tools = build_tools(st, vault, ask_exec)
+            tools += images.image_tools(st, self.remote if s.get("sshTool", True) and not jroot else None)
             if prof:
                 tools.append(agent_memory_tool(self.store, prof["id"]))
             mtools, mnames = await mcp_tools.load(stack, bots.scoped_mcp(self.store.mcp(), prof))
@@ -1033,14 +1087,24 @@ class Runner:
             tools += self.engines.artifact_tools(profile_id,chat_id,st.workspace)
             self.engines.catalog(chat_id, profile_id, tools)
             tools = [t for t in tools if self.engines.permission(profile_id, t.name)]
+            pinned: set = set()  # tools found with tool_search: their schemas are sent from the next step on
+            if s.get("toolSelect", True) and len(tools) > 14 + len(smart.CORE):
+                async def tool_search(a, pool=list(tools)):
+                    hit, text = smart.find_tools(pool, a.get("query") or "", a.get("names") or [])
+                    pinned.update(t.name for t in hit)
+                    return text
+                tools.append(make_tool("tool_search", "Найти инструмент из «Других инструментов» и узнать его описание и параметры: query — что нужно сделать, "
+                                       "names — точные имена. Найденные инструменты со следующего шага доступны полностью.",
+                                       {"query": P("string", "Что нужно сделать (ключевые слова)"), "names": {"type": "array", "items": {"type": "string"}, "description": "Точные имена инструментов"}},
+                                       [], tool_search))
             by = {t.name: t for t in tools}
             specs = [t.spec() for t in tools]
             last, guard, critic_rounds, nudges, ctx_retry, empty_retries = "", smart.LoopGuard(), 0, 0, False, 0
             # nudges/empty/cut-off retries count failures in a row and reset after a successful tool call;
             # recoveries is the budget for the whole run, so a model that keeps stalling still stops.
-            recoveries, cut_retries, unverified = 0, 0, False
+            recoveries, cut_retries, unverified, plan_nudges = 0, 0, False, 0
             focus = smart.task_of((self.store.chat(chat_id) or {}).get("messages", []))
-            sp, sel, rest, stage = None, None, [], None
+            sp, sel, rest, stage, sp_project = None, None, [], None, None
             run_start = len((self.store.chat(chat_id) or {}).get("messages", []))
             ms0 = (self.store.chat(chat_id) or {}).get("messages", [])
             goal = next((m.get("content") or "" for m in reversed(ms0) if m["role"] == "user" and not m.get("system")), "")
@@ -1052,13 +1116,20 @@ class Runner:
                     if ms0[-1].get("answer") and t.get("goal"):
                         c["task"] = {**t, "updates": ((t.get("updates") or []) + [goal[:500]])[-3:]}
                     else:
-                        c["task"] = {"goal": goal[:1500], **({"where": t["where"]} if t.get("where") else {})}  # the project stays on that PC
+                        c["task"] = {"goal": goal[:1500], "request": goal[:6000], "since": ms0[-1]["id"],
+                                     **{k: t[k] for k in ("where", "project") if t.get(k)}}  # the project stays where it was
+                    from .remote import pcs
+                    names = list(pcs(self.store))  # the latest answer that names a PC wins over the request
+                    for text in [*reversed(c["task"].get("updates") or []), c["task"].get("goal", "")]:
+                        if m := smart.task_machine(text, names):
+                            c["task"]["machine"] = m
+                            break
                 self.update(chat_id, set_goal, touch=False)
             top = depth == 0 and not speaker
             if top and (s.get("plannerModel") or "").strip():
                 await self._plan_first(chat_id, s)
             deadline = time.time() + 60 * float(s.get("maxRunMinutes") or 0) if s.get("maxRunMinutes") else None
-            if inference.enabled(s):
+            if inference.enabled(s) and not llm.has_cap(s, "prefix"):  # with a prompt cache only the new tail is read, whatever the history size
                 s = {**s, "contextChars": inference.context_chars(s, self.store.usage())}
             for _ in range(int(s.get("maxSteps", 30)) if not task_title else max(int(s.get("maxSteps", 30)), 60)):
                 if self.draining and depth == 0 and chat_id not in self.callbacks:
@@ -1074,22 +1145,47 @@ class Runner:
                     c = self.store.chat(chat_id)
                 # The system prompt and tool list stay byte-identical between steps (the model server reuses its prompt cache);
                 # they are rebuilt only after compression or when the plan moves to another step. Volatile state goes to the tail.
-                if sp is None or compressed:
+                project = jroot or (c.get("task") or {}).get("project") or ""
+                notes = llm.has_cap(s, "prefix") and not speaker
+                late_rules = ""
+                if notes and sp is not None and not compressed and project != sp_project:
+                    # a "prefix" model would reread the whole prompt for a new system prompt: the new project's rules go into the note once
+                    old = "" if sp_project in (None, "") else f"Работа перешла из workspace/{sp_project} в workspace/{project or '…'}: правила workspace/{sp_project} из системного промпта больше не действуют."
+                    sp_project = project
+                    pr = smart.project_rules(self.store.workspace / project) if project else ""
+                    late_rules = "\n".join(x for x in (old, f"Правила проекта workspace/{project} (из его AGENTS.md / CLAUDE.md — соблюдай их):\n{pr}" if pr else "") if x)
+                if sp is None or compressed or project != sp_project:
                     sp = system_prompt(self.store, set(by), mnames, task_title, prof, group, speaker, focus=focus or smart.recent_text(c["messages"]))
                     if MESSAGE in by:
                         sp += V2_PROMPT
+                    sp_project = project
+                    pr = smart.project_rules(Path(jroot) if jroot else self.store.workspace / project if project else None)
+                    if pr:
+                        sp += f"\n\n## Правила проекта {'(твой worktree)' if jroot else 'workspace/' + project} (из его AGENTS.md / CLAUDE.md — соблюдай их)\n{pr}"
                 if s.get("toolSelect", True):
+                    # A "prefix" model rereads the whole prompt whenever the tool list changes: there the selection is made once
+                    # and only grows by the tools the model calls or finds.
                     cur = next((x.get("title") for x in c.get("plan") or [] if x.get("status") == "in_progress"), None)
-                    if sel is None or cur != stage:
+                    if sel is None or (cur != stage and not notes):
                         stage = cur
                         fresh, rest = smart.select_tools(tools, c["messages"], c.get("plan"), earlier=c.get("usedTools") or ())
                         sel = [t for t in sel or [] if t in fresh] + [t for t in fresh if t not in (sel or [])]
                     used = smart.used_tools(c["messages"], c.get("usedTools"))
-                    sel += [t for t in tools if t.name in used and t not in sel]  # a tool the model already called keeps its schema
+                    sel += [t for t in tools if (t.name in used or t.name in pinned) and t not in sel]  # a tool the model already called or found keeps its schema
                     specs = [t.spec() for t in sel]
-                    rest = [t for t in rest if t not in sel]
-                full = sp + ("\n\n## Другие инструменты\nЕсли нужно, вызывай их по имени (параметры — как в описании): " + ", ".join(t.name for t in rest) if rest else "")
-                hist = history(group_view(c["messages"], speaker) if speaker else c["messages"], s["contextChars"], llm.has_vision(s), self.store.root)
+                    rest = rest if notes else [t for t in rest if t not in sel]
+                full = sp + ("\n\n## Другие инструменты\nИх описание и параметры здесь не показаны: узнай через tool_search (names=[…] или query=…), потом вызывай. Имена: " + ", ".join(t.name for t in rest) if rest else "")
+                if not llm.has_vision(s) and (s.get("visionModel") or "").strip():
+                    for um in [m for m in c["messages"] if m["role"] == "user" and m.get("images") and "imageText" not in m][-images.KEEP_SHOWN:]:
+                        try:
+                            d = await images.describe(s, self.store.root, um["images"], um.get("content") or "")
+                        except Exception as e:
+                            d = f"(модель для изображений не ответила: {root_error(e)})"
+                        if d:
+                            d = self.redact(d) if maximum(self.store) else d
+                            self.set_msg(chat_id, um["id"], imageText=d)
+                            um["imageText"] = d
+                hist = history(group_view(c["messages"], speaker) if speaker else c["messages"], s["contextChars"], llm.has_vision(s), self.store.root, notes)
                 step_s, extra = s, ""
                 pm = (s.get("plannerModel") or "").strip()
                 eff = {"off": "none"}.get(s.get("reasoningEffort"), s.get("reasoningEffort"))
@@ -1103,9 +1199,22 @@ class Runner:
                 if top and lastm and lastm["role"] == "user" and s.get("skillHints", True):
                     hint = smart.skill_hints(self.store.skills(), c["messages"])
                     extra = (extra + "\n" + hint).strip() if hint else extra
-                note = smart.state_note(c.get("plan"), c.get("planTips") or "", context_size(c["messages"]), s["contextChars"], extra, c.get("task"))
-                if not note:
-                    pass
+                if s.get("situationHints", True):
+                    extra = "\n".join([extra, *smart.situation(c["messages"], c.get("plan"), MESSAGE in by)]).strip()
+                if late_rules:
+                    extra = (extra + "\n" + late_rules).strip()
+                sa = max((i for i, m in enumerate(c["messages"]) if m["role"] in ("summary", "user")), default=0)
+                brief = notes and any(m.get("stateNote") for m in c["messages"][sa:])  # a full note once per request
+                note = smart.state_note(c.get("plan"), c.get("planTips") or "", context_size(c["messages"]), s["contextChars"], extra, c.get("task"), brief)
+                keep = notes and lastm and hist and hist[-1]["role"] == lastm["role"] and not hist[-1].get("_img")
+                if not note or (keep and lastm.get("stateNote")):
+                    pass  # "prefix" models: the note already in the history stays as it was, so the prompt only grows
+                elif keep:
+                    # A server that reuses only a prompt it saw whole (Inkling on Strata) keeps each step's note in the history.
+                    lid = lastm["id"]
+                    self.update(chat_id, lambda c: [x.__setitem__("stateNote", note) for x in c["messages"] if x["id"] == lid], touch=False)
+                    hc = hist[-1].get("content") or ""
+                    hist[-1] = {**hist[-1], "content": hc + [{"type": "text", "text": note}] if isinstance(hc, list) else hc + "\n\n" + note}
                 elif hist and hist[-1]["role"] in ("user", "tool"):
                     hc = hist[-1].get("content") or ""
                     hist[-1] = {**hist[-1], "content": hc + [{"type": "text", "text": note}] if isinstance(hc, list) else hc + "\n\n" + note}
@@ -1128,10 +1237,13 @@ class Runner:
                 if par:
                     par = inference.timed(par, step_s, self.store.usage(), s)
                     eff, budget = par["effort"], par["budget"]
-                    step_s = {**step_s, "_thinkBudget": budget, "_thinkSec": par["hardSec"]}
+                    # A prefix model keeps one effort and lets the server end thinking at the budget: a new effort or a
+                    # thinking-time retry would change the prompt start and re-read the whole conversation.
+                    pin = notes and (s.get("thinkBudgetParam") or "reasoning_budget_tokens") != "none"
+                    step_s = {**step_s, "_thinkBudget": budget, "_thinkSec": None if pin else par["hardSec"]}
                     self.set_msg(chat_id, a["id"], effort=eff, thinkBudget=budget, thinkWhy=par["reason"])
                 try:
-                    call_llm = self._llm(step_s, messages, specs, on_delta, lambda n: self.set_msg(chat_id, a["id"], notice=n), None if eff in (None, "auto") else eff)
+                    call_llm = self._llm(step_s, messages, specs, on_delta, lambda n: self.set_msg(chat_id, a["id"], notice=n), None if eff in (None, "auto") or (par and pin) else eff)
                     try:
                         r = await (asyncio.wait_for(call_llm, max(1.0, deadline - time.time())) if deadline else call_llm)
                     except asyncio.TimeoutError:
@@ -1188,19 +1300,29 @@ class Runner:
                     self.update(chat_id, lambda c: c["messages"].append(msg("error", "Модель вернула пустой ответ. Обычно это значит, что запрос не влез в окно контекста модели: "
                                                                               f"системный промпт сейчас {len(sp)} символов. Сожмите контекст или уменьшите базу знаний и навыки.")))
                     return last
+                left = smart.plan_left(self.store.chat(chat_id).get("plan")) if not r["tool_calls"] and top else []
+                if left and plan_nudges < 1 and recoveries < 8 and sum(m["role"] == "tool" for m in self.store.chat(chat_id)["messages"][run_start:]) >= 1:
+                    plan_nudges += 1; recoveries += 1
+                    hint = ("[Подсказка системы] Ты заканчиваешь ход, а в плане остались невыполненные шаги: " + "; ".join(left[:5])
+                            + ". Доделай их или, если они больше не нужны или ждут пользователя, обнови план (plan_update) и тогда дай итог.")
+                    self.update(chat_id, lambda c: c["messages"].append(msg("user", hint, system=True)))
+                    continue
                 if not r["tool_calls"]:
-                    if top and s.get("critic", True) and critic_rounds < 2 and sum(m["role"] == "tool" for m in self.store.chat(chat_id)["messages"][run_start:]) >= 3:
+                    ms = self.store.chat(chat_id)["messages"]
+                    t0 = self.store.chat(chat_id).get("task") or {}
+                    start = run_start - 1 if run_start and ms[run_start - 1]["role"] == "user" else run_start
+                    # A run resumed after a restart or an answer to the agent's question is judged with the whole task since its request.
+                    start = min(start, next((i for i, m in enumerate(ms) if t0.get("since") and m.get("id") == t0["since"]), start))
+                    if top and s.get("critic", True) and critic_rounds < 2 and sum(m["role"] == "tool" for m in ms[start:]) >= 3:
                         self.set_msg(chat_id, a["id"], notice="Проверяю результат…")
-                        ms = self.store.chat(chat_id)["messages"]
-                        start = run_start - 1 if run_start and ms[run_start - 1]["role"] == "user" else run_start
-                        cv = smart.checks_verdict(self.store.chat(chat_id).get("task"))
-                        v = cv or await smart.verify(
-                            s, ms[start:], self.store.chat(chat_id).get("plan"), r["content"],
-                            task=smart.task_with_checks((ms[start].get("content") or "")[:6000] if start < run_start else "", self.store.chat(chat_id).get("task")))
+                        req = (t0.get("request") or ms[start].get("content") or "") if start < run_start else ""
+                        req = req[:6000] + ("\n\nУточнения: " + "; ".join(t0["updates"]) if req and t0.get("updates") else "")
+                        vm = smart.views_missing(req, ms[start:]) if "browser_screenshot" in by else []
+                        cv = smart.checks_verdict(t0) or ({"status": smart.FAILED, "missing": vm} if vm else None)
+                        v = cv or await smart.verify(s, ms[start:], self.store.chat(chat_id).get("plan"), r["content"], task=smart.task_with_checks(req, t0))
                         if v["status"] == smart.UNVERIFIED and not unverified and not cv:
                             unverified = True  # one more try: a flaky judge call should not leave the result unchecked
-                            v = await smart.verify(s, ms[start:], self.store.chat(chat_id).get("plan"), r["content"],
-                                                   task=smart.task_with_checks((ms[start].get("content") or "")[:6000] if start < run_start else "", self.store.chat(chat_id).get("task")))
+                            v = await smart.verify(s, ms[start:], self.store.chat(chat_id).get("plan"), r["content"], task=smart.task_with_checks(req, t0))
                         missing = v["missing"] if v["status"] == smart.FAILED else []
                         self.set_msg(chat_id, a["id"], notice="", verification=v["status"], **({"verifyNote": v["reason"]} if v.get("reason") else {}))
                         if missing:
@@ -1210,6 +1332,7 @@ class Runner:
                             continue
                     return last
                 async def run_call(call):
+                    call = self._on_task_machine(chat_id, call, by)
                     started = time.monotonic()
                     tm = msg("tool", by[call["name"]].description[:60] if call["name"] in by else call["name"], toolCallId=call["id"], toolName=call["name"], toolArgs=call["arguments"], toolStatus="RUNNING")
                     self.update(chat_id, lambda c: c["messages"].append(tm))
@@ -1250,9 +1373,18 @@ class Runner:
                     if imgs:
                         text = re.sub(r"\n?\[\[image:[\w.-]+\]\]", "", text)
                         self.set_msg(chat_id, tm["id"], images=imgs)
+                        if not llm.has_vision(s):
+                            if (s.get("visionModel") or "").strip():
+                                try:
+                                    d = await images.describe(s, self.store.root, imgs, args.get("question") or "")
+                                except Exception as e:
+                                    d = f"(модель для изображений не ответила: {root_error(e)})"
+                                self.set_msg(chat_id, tm["id"], imageText=self.redact(d) if maximum(self.store) else d)
+                            else:
+                                text += "\n[Модель чата не видит изображения, а модель для изображений в Настройках не задана — содержимое картинки тебе недоступно]"
                     if maximum(self.store):
                         text = self.redact(text or "")  # data policy: no secret value leaves a tool, whatever the tool
-                    text = smart.clip(text, int(s.get("toolOutputChars") or 12000))
+                    text = smart.spill(text, int(s.get("toolOutputChars") or 12000), None if jroot else self.store.workspace / SPILL, tm["id"], f"workspace/{SPILL}")
                     if tool is not None and sel is not None and tool not in sel:
                         sel.append(tool)  # called by name from "other tools": send its schema from now on (appended, prefix unchanged)
                     text += guard.note(call["name"], call["arguments"], status, text)

@@ -18,11 +18,13 @@ from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 
 from . import config, llm
-from .agent import Runner
+from . import smart
+from .agent import Runner, context_budget
 from .public_mcp import router as public_mcp
 from .scheduler import Scheduler
 from . import bots
 from . import remote as remote_mod
+from . import images as images_mod
 from .store import Store, new_id, now_ms, safe_rel
 from .tools import maximum, strict
 
@@ -436,8 +438,10 @@ def chat_get(cid: str, tail: int = 0, since: int = 0, _: str = Depends(auth)):
     at = max((i for i, m in enumerate(ms) if m.get("role") == "summary"), default=0)
     ctx = sum(len(m.get("content") or "") + len(m.get("toolArgs") or "") for m in ms[at:] if isinstance(m.get("content") or "", str))
     off = max(0, len(ms) - tail) if tail > 0 else 0
+    s = smart.apply_mode(store.settings(), c)
+    budget = context_budget(s, llm.known_ctx(s), c.get("mode") or s.get("defaultMode") or "")
     subs = {x["parentCallId"]: {**x, "messages": x["messages"][-60:], "running": x["id"] in run} for x in store.chats() if x.get("parentId") == cid and x.get("parentCallId")}
-    return {**c, "messages": ms[off:], "msgOffset": off, "msgTotal": len(ms), "ctxChars": ctx, "running": cid in run, "status": status, "subchats": subs}
+    return {**c, "messages": ms[off:], "msgOffset": off, "msgTotal": len(ms), "ctxChars": ctx, "ctxBudget": budget, "running": cid in run, "status": status, "subchats": subs}
 
 
 @app.delete("/api/chats/{cid}")
@@ -455,7 +459,8 @@ async def chat_send(cid: str, body: dict = Body(...), _: str = Depends(auth)):
         else:
             raise HTTPException(404, "Нет чата")
     text = body.get("text", "").strip()
-    ok = runner.send(cid, text) if text else runner.start(cid)
+    imgs = [Path(str(n)).name for n in body.get("images") or [] if (store.root / "images" / Path(str(n)).name).is_file()][:8]
+    ok = runner.send(cid, text, images=imgs) if text or imgs else runner.start(cid)
     if not ok:
         raise HTTPException(409, "Агент уже работает в этом чате")
     return {"ok": True}
@@ -666,7 +671,7 @@ async def pc_poll(name: str = "", info: str = "", m: dict = Depends(pc_auth)):
 
 @app.post("/api/pc/result")
 def pc_result(body: dict = Body(...), m: dict = Depends(pc_auth)):
-    return {"ok": runner.remote.result(str(body.get("id")), str(body.get("output") or "")[:200_000], body.get("code"), m.get("name"))}
+    return {"ok": runner.remote.result(str(body.get("id")), str(body.get("output") or "")[:15_000_000], body.get("code"), m.get("name"))}
 
 
 @app.get("/api/pc")
@@ -722,12 +727,24 @@ def shell_del(sid: str, _: str = Depends(admin)):
 
 
 
+@app.post("/api/images")
+async def image_upload(request: Request, _: str = Depends(auth)):
+    """Raw image bytes in the body (from the chat's attach button or paste); the returned name goes to /send as images."""
+    if int(request.headers.get("content-length") or 0) > images_mod.MAX_BYTES:
+        raise HTTPException(413, f"Изображение больше {images_mod.MAX_BYTES >> 20} МБ")
+    data = await request.body()
+    try:
+        return {"name": images_mod.save(store.root, data, "up")}
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
 @app.get("/api/images/{name}")
 def image_get(name: str, _: str = Depends(auth)):
     f = store.root / "images" / Path(name).name
     if not f.is_file():
         raise HTTPException(404, "Нет изображения")
-    return Response(f.read_bytes(), media_type="image/png" if f.suffix == ".png" else "image/jpeg", headers={"Cache-Control": "private, max-age=86400"})
+    return Response(f.read_bytes(), media_type=images_mod.mime(f.name), headers={"Cache-Control": "private, max-age=86400"})
 
 # ---- live browser view / takeover ----
 def _page(cid: str):

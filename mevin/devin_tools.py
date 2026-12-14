@@ -148,8 +148,10 @@ def session_tools(runner, chat_id: str, depth: int = 0, shell: bool = True, vaul
     async def plan_update(a):
         items = [{"title": str(x.get("title", ""))[:200], "status": x.get("status") if x.get("status") in ("pending", "in_progress", "done") else "pending"}
                  for x in (a.get("items") or []) if isinstance(x, dict) and x.get("title")]
+        from .smart import normalize_plan
+        items, fix = normalize_plan(items)
         runner.update(chat_id, lambda c: c.update(plan=items))
-        return "План обновлён:\n" + plan_text(items)
+        return "План обновлён:\n" + plan_text(items) + (f"\n{fix}" if fix else "")
 
     async def shell_start(a):
         from .tools import HOST_DENIED, STRICT_DENIED, host_shell_ok, strict
@@ -397,7 +399,7 @@ def session_tools(runner, chat_id: str, depth: int = 0, shell: bool = True, vaul
         ]
     tools.append(
         T("plan_update", "Записать план работы списком шагов со статусами (pending, in_progress, done). Пользователь видит его во вкладке «План». "
-                         "Для многошаговых задач создай план в начале и обновляй статусы по ходу; всегда передавай весь список.",
+                         "Для многошаговых задач создай план в начале и обновляй статусы по ходу; всегда передавай весь список. В работе (in_progress) ровно один шаг.",
           {"items": {"type": "array", "description": "Все шаги плана", "items": {"type": "object", "properties": {"title": P("string", "Шаг"), "status": P("string", "pending|in_progress|done")}, "required": ["title"]}}},
           ["items"], plan_update))
     if shell:

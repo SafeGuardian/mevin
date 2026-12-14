@@ -7,6 +7,7 @@ in sync (both ways) with /workspace in Mevin's own machine.
 --install sets it up as a background service that starts with your session (systemd --user, launchd or a Windows
 scheduled task) and stores the token in a private config file. --uninstall removes it. Only the standard library."""
 import argparse
+import base64
 import fnmatch
 import hashlib
 import io
@@ -43,6 +44,20 @@ def request(server, token, path, body=None, method=None, raw=None, timeout=40):
 
 def call(server, token, path, body=None, timeout=40):
     return json.loads(request(server, token, path, body, timeout=timeout) or b"null")
+
+
+def read_file(job, workspace=None):
+    """A picture for the agent's view_image: base64 of the file, at most 10 MB."""
+    base = Path(workspace) if workspace else Path.home()
+    p = base / os.path.expanduser(job.get("path") or "")
+    try:
+        if not p.is_file():
+            return f"Нет файла {p}", 1
+        if p.stat().st_size > 10 << 20:
+            return "Файл больше 10 МБ", 1
+        return "MEVIN-B64:" + base64.b64encode(p.read_bytes()).decode(), 0
+    except Exception as e:
+        return f"Не удалось прочитать {p}: {e}", 1
 
 
 def run(job, workspace=None):
@@ -368,6 +383,9 @@ def main():
                 out, code = (json.dumps(st, ensure_ascii=False), 0) if st else ("Синхронизация выключена на этом компьютере (--no-sync)", 1)
             except Exception as e:
                 out, code = f"Синхронизация не удалась: {e}", 1
+        elif job.get("type") == "file":
+            print(f"файл {job.get('path')}")
+            out, code = read_file(job, a.workspace)
         else:
             print(f"$ {job['command']}")
             out, code = run(job, a.workspace)

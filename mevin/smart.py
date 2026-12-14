@@ -10,7 +10,7 @@ log = logging.getLogger("mirage.smart")
 
 from . import llm
 
-CORE = {"message_user", "ask_user", "plan_update", "wait", "fs_read", "fs_edit", "fs_write", "fs_list", "grep", "shell_exec",
+CORE = {"tool_search", "message_user", "ask_user", "plan_update", "wait", "fs_read", "fs_edit", "fs_write", "fs_list", "grep", "shell_exec",
         "skill_search", "skill_load", "memory_update", "agent_memory_update", "delegate_task", "kb_read", "repo_map", "task_propose", "task_record", "task_records", "task_update"}
 WORD = re.compile(r"[\wа-яё]{3,}", re.I)
 HINTS = {  # Russian task words → tool name fragments they usually need
@@ -67,6 +67,163 @@ def select_tools(tools: list, messages: list, plan: list | None, limit: int = 14
     return keep + extra, rest
 
 
+def find_tools(tools: list, query: str = "", names=()) -> tuple[list, str]:
+    """tool_search: the description and parameters of tools the model sees only by name (up to 8)."""
+    if isinstance(names, str):
+        names = names.split(",")
+    want = {str(n).strip() for n in names or () if str(n).strip()}
+    if want:
+        hit = [t for t in tools if t.name in want]
+    else:
+        ws, low = words(query), (query or "").strip().lower()
+        scored = sorted(((len(ws & words(t.name.replace("_", " ") + " " + t.description)) + 3 * bool(low and low in t.name), t) for t in tools),
+                        key=lambda x: -x[0])
+        hit = [t for sc, t in scored[:8] if sc > 0]
+    if not hit:
+        return [], "Ничего не нашёл. Попробуй другие слова (query) или точные имена (names)."
+    out = []
+    for t in hit[:8]:
+        req = set(t.required or [])
+        ps = "; ".join(f"{k} ({v.get('type', '?')}{', обязательно' if k in req else ''}): {str(v.get('description', ''))[:150]}"
+                       for k, v in (t.params or {}).items()) or "без параметров"
+        out.append(f"### {t.name}\n{t.description[:600]}\nПараметры: {ps}")
+    return hit[:8], "\n\n".join(out) + "\n\nСо следующего шага эти инструменты доступны полностью: вызывай их обычным вызовом."
+
+
+def normalize_plan(items: list) -> tuple[list, str]:
+    """Exactly one step in progress while any step is left: extra in_progress steps go back to pending,
+    and with none in progress the first pending step starts. Returns (items, what was corrected)."""
+    items = [dict(x) for x in items]
+    cur = [i for i, x in enumerate(items) if x.get("status") == "in_progress"]
+    fix = ""
+    for i in cur[1:]:
+        items[i]["status"] = "pending"
+        fix = "В работе может быть только один шаг: остальные возвращены в pending."
+    if not cur:
+        nxt = next((i for i, x in enumerate(items) if x.get("status") != "done"), None)
+        if nxt is not None:
+            items[nxt]["status"] = "in_progress"
+            fix = f"Шаг {nxt + 1} отмечен как in_progress (в работе всегда один шаг)."
+    return items, fix
+
+
+def plan_step(plan: list | None) -> str:
+    """"Шаг 2 из 5: …" for the step in progress."""
+    plan = plan or []
+    i = next((i for i, x in enumerate(plan) if x.get("status") == "in_progress"), None)
+    if i is None:
+        return f"Все шаги плана ({len(plan)}) выполнены." if plan and all(x.get("status") == "done" for x in plan) else ""
+    return f"Шаг {i + 1} из {len(plan)}: {plan[i].get('title', '')}"
+
+
+def plan_left(plan: list | None) -> list:
+    return [x.get("title", "") for x in plan or [] if x.get("status") != "done"]
+
+
+STALE_PLAN = 8
+
+
+def situation(messages: list, plan: list | None, message_tool: bool = True) -> list:
+    """Short reminders for the situation right now: the last step failed, the plan was not updated for a while,
+    a question the user asked during the run is still unanswered."""
+    out = []
+    last = next((i for i in range(len(messages) - 1, -1, -1) if messages[i]["role"] == "assistant" and messages[i].get("toolCalls")), None)
+    if last is not None:
+        bad = [m for m in messages[last + 1:] if m["role"] == "tool" and m.get("toolStatus") == "ERROR"]
+        if bad:
+            head = re.sub(r"\s+", " ", (bad[-1].get("content") or ""))[:200]
+            out.append(f"Прошлый шаг завершился ошибкой ({bad[-1].get('toolName')}: {head}). Сначала разберись в причине, не повторяй тот же вызов вслепую.")
+    if plan_left(plan):
+        steps = 0
+        for m in reversed(messages):
+            if m["role"] == "user" and not m.get("system"):
+                break
+            if m["role"] == "assistant" and m.get("toolCalls"):
+                if any(t.get("name") == "plan_update" for t in m["toolCalls"]):
+                    break
+                steps += 1
+        if steps >= STALE_PLAN:
+            out.append(f"План не обновлялся {steps} шагов: отметь сделанное и текущий шаг через plan_update.")
+    q = next((i for i in range(len(messages) - 1, -1, -1) if messages[i]["role"] == "user" and messages[i].get("midRun")), None)
+    if q is not None and any(m["role"] == "assistant" for m in messages[q + 1:]):  # right after it, its own prefix in the history says the same
+        answered = any((m["role"] == "assistant" and (m.get("content") or "").strip() and not message_tool)
+                       or (m["role"] == "assistant" and any(t.get("name") in ("message_user", "ask_user") for t in m.get("toolCalls") or []))
+                       for m in messages[q + 1:])
+        if not answered:
+            text = re.sub(r"\s+", " ", messages[q].get("content") or "")[:200]
+            out.append(f"Пользователь написал по ходу работы: «{text}». Если это вопрос или просьба — сначала ответь ему" + (" (message_user)." if message_tool else "."))
+    return out
+
+
+SPILL_KEEP = 200
+
+
+def spill(text: str, limit: int, folder: Path | None = None, name: str = "", rel: str = "") -> str:
+    """Like clip(), but a long result is also saved whole to folder/name.txt, so nothing is lost for good:
+    the model reads the cut middle there with grep / fs_read. Keeps the newest SPILL_KEEP files."""
+    if len(text) <= limit or folder is None or not name:
+        return clip(text, limit)
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / f"{name}.txt").write_text(text, "utf-8")
+        for old in sorted(folder.glob("*.txt"), key=lambda f: f.stat().st_mtime)[:-SPILL_KEEP]:
+            old.unlink(missing_ok=True)
+    except OSError:
+        log.warning("tool output spill failed", exc_info=True)
+        return clip(text, limit)
+    return clip(text, limit) + f"\n[Полный вывод ({len(text)} символов) сохранён в {rel}/{name}.txt — ищи в нём через grep, читай fs_read со start_line]"
+
+
+PROJECT_RULES = ("AGENTS.md", "CLAUDE.md", ".cursorrules")
+
+
+def project_of(task: dict | None, name: str, args: dict) -> str:
+    """The workspace project a tool call works in ("proj" for workspace/proj/… or cwd=proj), or ""."""
+    if (args or {}).get("machine"):
+        return ""
+    for k in ("path", "root", "repo", "file"):
+        v = str((args or {}).get(k) or "")
+        m = re.match(r"workspace/([^/\s]+)/", v + "/")
+        if m and "." not in m.group(1)[:1]:
+            return m.group(1)
+    cwd = str((args or {}).get("cwd") or "") if name in ("shell_exec", "shell_start", "run_checks", "git") else ""
+    m = re.match(r"(?:workspace/)?([^/\s.][^/\s]*)", cwd)
+    return m.group(1) if m else ""
+
+
+def project_rules(root: Path | None, limit: int = 8000) -> str:
+    """The project's own agent rules (AGENTS.md / CLAUDE.md / .cursorrules), for the system prompt."""
+    if not root or not root.is_dir():
+        return ""
+    for n in PROJECT_RULES:
+        f = root / n
+        if f.is_file():
+            t = f.read_text("utf-8", errors="replace").strip()
+            return (t[:limit] + ("\n[…обрезано, полностью — fs_read]" if len(t) > limit else "")) if t else ""
+    return ""
+
+
+def task_machine(goal: str, names) -> str:
+    """The user's computer the request names ("на машине ai-agent-server"), or "": its commands go there by default."""
+    found = [n for n in names or [] if len(n) >= 3 and re.search(rf"(?<![\w.-]){re.escape(n)}(?![\w-])", goal or "", re.I)]
+    return max(found, key=len) if found else ""
+
+
+def pc_cwd(cwd: str, folder) -> str | None:
+    """A server workspace folder as the PC sees it, None when that PC does not have it.
+    folder: the workspace subfolder synced with the PC ("" the whole workspace, None no sync)."""
+    cwd = (cwd or "").strip()
+    if not cwd or cwd.startswith(("/", "~", "\\")) or re.match(r"[A-Za-z]:[\\/]", cwd) or folder is None:
+        return cwd  # the PC's own default folder, or a path on the PC
+    cwd = re.sub(r"^(\./)?(workspace/)?", "", cwd).rstrip("/")
+    f = folder.strip("/")
+    if not f:
+        return cwd
+    if cwd == f or cwd.startswith(f + "/"):
+        return cwd[len(f) + 1:]
+    return None
+
+
 def validate(tool, raw: str) -> tuple[dict | None, str]:
     """Parses and checks tool arguments against the schema; on failure returns a message that tells the model how to fix the call."""
     try:
@@ -78,6 +235,12 @@ def validate(tool, raw: str) -> tuple[dict | None, str]:
     props = tool.params or {}
     args = {k: v for k, v in args.items() if not str(k).startswith("_") or k in props}  # undeclared "_..." flags (approvals) come from Mevin, never from the model
     missing = [k for k in tool.required or [] if args.get(k) in (None, "")]
+    extra = [k for k in args if k not in props]
+    v = args[extra[0]] if len(extra) == 1 else None
+    if len(missing) == 1 and (props.get(missing[0]) or {}).get("type", "string") in ("string", "integer", "number") \
+            and isinstance(v, (str, int, float)) and not isinstance(v, bool) and v != "":
+        args[missing[0]] = args.pop(extra[0])  # {"command": "x"} for shell_kill(id): the only value it gave is the one it lacks
+        missing = []
     if missing:
         sch = ", ".join(f"{k} ({v.get('type', '?')}{', обязательно' if k in (tool.required or []) else ''})" for k, v in props.items())
         return None, f"Не хватает обязательных полей: {', '.join(missing)}. Поля {tool.name}: {sch}. Повтори вызов со всеми полями."
@@ -152,16 +315,20 @@ class LoopGuard:
         return False
 
 
-def fold(out: list, keep: int = 6, chunk: int = 6, limit: int = 600) -> list:
+def fold(out: list, keep: int = 6, chunk: int = 6, limit: int = 600, after: int = 0) -> list:
     """Observation masking: results of older tool calls shrink to a one-line stub (the newest `keep` stay whole).
-    Folding happens in chunks so the prompt prefix stays the same for several steps and the model server can reuse its cache."""
+    Folding happens in chunks so the prompt prefix stays the same for several steps and the model server can reuse its cache.
+    after: fold only once the history is longer than this many characters (each fold re-reads everything after it)."""
+    if after and sum(len(m.get("content") or "") if isinstance(m.get("content"), str) else 0 for m in out) <= after:
+        return out
     idx = [i for i, m in enumerate(out) if m["role"] == "tool"]
     n = max(0, (len(idx) - keep) // chunk * chunk)
     for i in idx[:n]:
         c = out[i].get("content") or ""
+        c, sep, note = c.partition("\n\n[Состояние — служебная заметка")  # a saved state note (project rules too) stays whole
         if len(c) > limit:
             head = c[:limit // 2].rstrip()
-            out[i] = {**out[i], "content": f"{head}\n[…свёрнуто, было {len(c)} символов; если нужно — вызови инструмент снова]"}
+            out[i] = {**out[i], "content": f"{head}\n[…свёрнуто, было {len(c)} символов; если нужно — вызови инструмент снова]" + sep + note}
     return out
 
 
@@ -189,22 +356,33 @@ def text_call(content: str, names: set) -> str:
     return m.group(1) if m and m.group(1) in names else ""
 
 
-def state_note(plan: list | None, tips: str, used: int, budget: int, extra: str = "", task: dict | None = None) -> str:
+def state_note(plan: list | None, tips: str, used: int, budget: int, extra: str = "", task: dict | None = None, brief: bool = False) -> str:
     """Per-step state that changes often. It goes at the end of the last message, not into the system prompt,
-    so the long prefix stays byte-identical between steps. Empty while there is nothing worth saying."""
+    so the long prefix stays byte-identical between steps. Empty while there is nothing worth saying.
+    brief: a "prefix" model keeps every note in its history, so after the first one the goal, the whole plan,
+    the tips and the facts (all already in the history) are left out and the history does not fill up with them."""
     task = task or {}
-    if not plan and not extra and not any(task.get(k) for k in ("facts", "failed", "where", "checks", "dirty", "tests_touched")) and used < budget * 0.5:
+    if not plan and not extra and not any(task.get(k) for k in ("facts", "failed", "where", "machine", "checks", "dirty", "tests_touched")) and used < budget * 0.5:
         return ""
     out = ["[Состояние — служебная заметка, не от пользователя]", f"Сейчас {datetime.now().strftime('%H:%M')}. Контекст занят на {min(99, used * 100 // max(1, budget))}%"
            + (" — скоро будет сжатие: держи важное в плане (plan_update)." if used > budget * 0.7 else ".")]
-    if task.get("goal") and (plan or task.get("facts")):
+    if task.get("goal") and (plan or task.get("facts")) and not brief:
         out.append(f"Цель: {task['goal']}")
         if task.get("updates"):
             out.append("Ответы пользователя по ходу задачи: " + " | ".join(task["updates"]))
     if plan:
-        out += ["План:", "\n".join(f"- [{x.get('status')}] {x.get('title')}" for x in plan)]
-        if tips:
+        if plan_step(plan):
+            out.append(plan_step(plan))
+        nxt = next((i for i, x in enumerate(plan) if x.get("status") != "done"), None)
+        if not brief:
+            out += ["План:", "\n".join(f"- [{x.get('status')}] {x.get('title')}" for x in plan)]
+        elif not plan_step(plan) and nxt is not None:
+            out.append(f"Следующий шаг {nxt + 1} из {len(plan)}: {plan[nxt].get('title', '')} (отметь его in_progress через plan_update)")
+        if tips and not brief:
             out.append(f"Советы планировщика: {tips}")
+    if task.get("machine"):
+        out.append(f"Машина задачи: «{task['machine']}». shell_exec выполняется на ней (через pc_exec), пока она в сети; "
+                   "на сервере — shell_exec с server=true.")
     if task.get("where"):
         w = task["where"]
         out.append(f"Работа идёт на компьютере пользователя «{w['machine']}»" + (f", папка {w['path']}" if w.get("path") else "")
@@ -215,7 +393,7 @@ def state_note(plan: list | None, tips: str, used: int, budget: int, extra: str 
         out.append("Код менялся после последней полной проверки: перед итогом запусти run_checks (без scope) и исправь новые падения.")
     if task.get("tests_touched"):
         out.append("Ты менял существующие тесты: " + ", ".join(task["tests_touched"]) + ". Не ослабляй и не удаляй проверки, чтобы тесты прошли; объясни каждое изменение в итоге.")
-    if task.get("facts"):
+    if task.get("facts") and not brief:
         out += ["Уже сделано и подтверждено инструментами (не повторяй без причины):", "\n".join(f"- {f}" for f in task["facts"])]
     if task.get("failed"):
         out += ["Ещё не исправленные ошибки:", "\n".join(f"- {f}" for f in task["failed"])]
@@ -252,7 +430,10 @@ def add_lessons(cur: str, new: list, limit: int = 12000) -> str:
 
 CRITIC_SYSTEM = ("Ты строгий проверяющий. Тебе дают задачу пользователя, план, журнал действий агента и его итоговый ответ. "
                  "Реши, выполнена ли задача полностью по каждому требованию: файлы реально созданы, команды реально запускались и прошли, "
-                 "ничего не придумано. Ответь только JSON: {\"done\": true|false, \"missing\": [\"что конкретно не сделано или не проверено\", ...]}.")
+                 "ничего не придумано. Если в задаче есть нумерованные пункты, проверь каждый по журналу: невыполненный или не подтверждённый "
+                 "журналом пункт добавь в missing с номером («п. 6: …»). Сверь итоговый ответ с журналом и списком изменённых файлов: "
+                 "если ответ утверждает то, чего в журнале нет (файл, эндпоинт, проверку, скриншот, запуск), добавь в missing «отчёт: …». "
+                 "Ответь только JSON: {\"done\": true|false, \"missing\": [\"что конкретно не сделано или не проверено\", ...]}.")
 PLANNER_SYSTEM = ("Ты планировщик для агента-исполнителя (маленькой модели). Разбей задачу пользователя на 3–10 конкретных проверяемых шагов "
                   "в порядке выполнения; в каждом шаге — что сделать и как проверить. Учитывай инструменты: fs_write/fs_edit/fs_read, shell_exec, git, plan_update. "
                   "Ответь только JSON: {\"steps\": [\"шаг\", ...], \"tips\": \"1–3 коротких совета исполнителю\"}.")
@@ -272,6 +453,63 @@ def journal(messages: list, limit: int = 40) -> str:
             c = c if len(c) <= 500 else c[:150] + " … " + c[-350:]
             out.append(f"- {m.get('toolName')}({(m.get('toolArgs') or '')[:160]}) → {m.get('toolStatus')}: {c}")
     return "\n".join(out[-limit:]) or "(инструменты не вызывались)"
+
+
+def task_items(text: str) -> list:
+    """The numbered items of a request ("1. …", "2) …"): the critic checks each of them, not only the plan."""
+    return [re.sub(r"\s+", " ", m.group(1)).strip()[:300] for m in re.finditer(r"(?m)^\s*\d{1,2}[.)]\s+(\S.*)$", text or "")][:15]
+
+
+_WRITE_FAILED = ("Ошибка", "Не найдено", "Фрагмент old", "Укажи ", "Патч не применён")
+_SHELL_WRITE = re.compile(r"(?:>>?|\btee(?:\s+-a)?)\s*['\"]?((?:/|~|\.|\w)[\w./~-]*\.\w{1,8})\b")
+
+
+def changed_files(messages: list) -> list:
+    """Files the journal shows as written, with the machine: the critic matches the report's claims against them."""
+    out = {}
+    for m in messages:
+        if m.get("role") != "tool" or m.get("toolStatus") != "DONE" or (m.get("content") or "").startswith(_WRITE_FAILED):
+            continue
+        try:
+            a = json.loads(m.get("toolArgs") or "{}")
+        except ValueError:
+            continue
+        if not isinstance(a, dict):
+            continue
+        n = m.get("toolName") or ""
+        if n in ("fs_write", "fs_edit"):
+            paths = [a.get("path")]
+        elif n == "apply_patch":
+            paths = re.findall(r"(?m)^\+\+\+ (?:b/)?(\S+)", a.get("patch") or "")
+        elif n in ("shell_exec", "pc_exec"):
+            paths = _SHELL_WRITE.findall(a.get("command") or "")
+        else:
+            continue
+        for f in paths:
+            if f and not str(f).startswith(("/dev/", "/tmp/", "/proc/")):
+                out.pop(f, None)
+                out[f] = a.get("machine") or "сервер"
+    return [f"{f} ({w})" for f, w in list(out.items())[-40:]]
+
+
+def required_views(text: str) -> list:
+    """Window widths the request asks to look at in a screenshot ("390 px", "1440×900")."""
+    if not re.search(r"скриншот|screenshot|окн|viewport|ширин", text or "", re.I):
+        return []
+    ws = {int(m.group(1)) for m in re.finditer(r"(?<!\d)(\d{3,4})\s*(?:[×xх]\s*\d{3,4}|px\b|пикс)", text, re.I)
+          if not re.search(r"(?:высот|height)\D{0,12}$", text[max(0, m.start() - 20):m.start()], re.I)}
+    return sorted(w for w in ws if 240 <= w <= 3840)
+
+
+def views_missing(text: str, messages: list) -> list:
+    """Widths the request names but no screenshot of this task was taken at: checked without the critic."""
+    seen = set()
+    for m in messages:
+        if m.get("role") == "tool" and m.get("toolName") == "browser_screenshot" and m.get("toolStatus") == "DONE":
+            w = re.search(r"\((\d+)×\d+\)", m.get("content") or "")
+            seen.add(int(w.group(1)) if w else 1280)
+    return [f"Нет скриншота при ширине окна {w} px, а задача его просит: сделай browser_screenshot(width={w}), посмотри на него и исправь вёрстку."
+            for w in required_views(text) if w not in seen]
 
 
 def parse_json(text: str) -> dict | None:
@@ -306,7 +544,12 @@ async def verify(s: dict, messages: list, plan: list | None, final: str, task: s
     messages should be the current run only: in a scheduled chat earlier runs made the same calls, and judging them as
     part of this run made the critic demand "exactly one ssh_exec" after dozens of past runs."""
     plan_s = "\n".join(f"- [{x.get('status')}] {x.get('title')}" for x in plan or []) or "(нет)"
-    q = f"## Задача\n{task or task_of(messages)}\n\n## План\n{plan_s}\n\n## Журнал действий\n{journal(messages)}\n\n## Итоговый ответ агента\n{final[:3000]}"
+    task = task or task_of(messages)
+    items = "\n".join(f"{i}. {x}" for i, x in enumerate(task_items(task), 1))
+    files = "\n".join(changed_files(messages))
+    q = (f"## Задача\n{task}" + (f"\n\n## Пункты задания (проверь каждый)\n{items}" if items else "")
+         + f"\n\n## План\n{plan_s}\n\n## Журнал действий\n{journal(messages, 60)}"
+         + (f"\n\n## Файлы, изменённые по журналу\n{files}" if files else "") + f"\n\n## Итоговый ответ агента\n{final[:3000]}")
     try:
         content = await judge(s, CRITIC_SYSTEM, q, 0.1)
     except Exception as e:
@@ -366,9 +609,14 @@ def task_state(task: dict | None, name: str, args: str, status: str, text: str) 
     except (TypeError, ValueError):
         d = {}
     if isinstance(d, dict) and d.get("machine") and status == "DONE":
-        t["where"] = {"machine": str(d["machine"])[:60], "path": str(d.get("path") or d.get("cwd") or (t.get("where") or {}).get("path") or "")[:200]}
+        path = str(d.get("cwd") or d.get("path") or "")
+        if path and not d.get("cwd") and re.search(r"\.\w{1,5}$", path):
+            path = path.rsplit("/", 1)[0] if "/" in path else ""  # a file: its folder is where the work goes on
+        t["where"] = {"machine": str(d["machine"])[:60], "path": (path or (t.get("where") or {}).get("path") or "")[:200]}
     if isinstance(d, dict) and status == "DONE":
         _code_state(t, name, d, text or "")
+        if project_of(t, name, d):
+            t["project"] = project_of(t, name, d)
     if name == "run_checks" and status == "DONE" and re.match(r"run_checks: FAILED", text or ""):
         status = "ERROR"
     if status == "DONE" and re.match(r"exit (?!0\b)-?\d+", text or ""):
@@ -378,7 +626,11 @@ def task_state(task: dict | None, name: str, args: str, status: str, text: str) 
         if len(t["facts"]) > 13:
             t["facts"] = t["facts"][:3] + t["facts"][-10:]  # the first results (setup, paths) matter for the whole task
         t["failed"] = [f for f in t.get("failed") or [] if not f.startswith(f"{name}({a})")]
+        t["ok_run"] = t.get("ok_run", 0) + 1
+        if t["ok_run"] >= 3:
+            t["failed"] = []  # three good steps in a row: the model has moved past those errors
     elif status == "ERROR":
+        t["ok_run"] = 0
         t["facts"] = [f for f in t.get("facts") or [] if not f.startswith(f"{name}({a})")]
         t["failed"] = ([f for f in t.get("failed") or [] if not f.startswith(f"{name}({a})")] + [f"{name}({a}) → {head}"])[-4:]
     return t

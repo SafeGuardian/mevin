@@ -132,8 +132,8 @@ document.addEventListener("click", async e => {
 
 // ---------- composer ----------
 function composer(placeholder, home) {
-  return `<div class="composer"><textarea id="inp" rows="${home ? 3 : 1}" placeholder="${esc(placeholder)}"></textarea>
-    <div class="cbar"><button class="ib" id="cplus" title="Добавить: сессия, навык, плейбук, папка, секрет">${icon("add")}</button><button class="mpick" id="mpick" title="Модель для этого чата">${icon("neurology")}<span class="ell">${esc(modelLabel(curModel()))}</span>${icon("expand_more")}</button><button class="mpick" id="mmode" title="Режим"></button><button class="mpick" id="meff" title="Размышления модели"></button><span class="grow"></span><button class="ib ${S.voice ? "on" : ""}" id="cmic" title="Голосовой режим: говорите, агент отвечает голосом">${icon(S.voice ? "graphic_eq" : "mic")}</button>
+  return `<div class="composer"><div class="cimgs" id="cimgs"></div><textarea id="inp" rows="${home ? 3 : 1}" placeholder="${esc(placeholder)}"></textarea>
+    <div class="cbar"><button class="ib" id="cplus" title="Добавить: сессия, навык, плейбук, папка, секрет">${icon("add")}</button><button class="ib" id="cimg" title="Прикрепить изображение (можно вставить Ctrl+V)">${icon("image")}</button><input type="file" id="cfile" accept="image/png,image/jpeg,image/gif,image/webp" multiple hidden><button class="mpick" id="mpick" title="Модель для этого чата">${icon("neurology")}<span class="ell">${esc(modelLabel(curModel()))}</span>${icon("expand_more")}</button><button class="mpick" id="mmode" title="Режим"></button><button class="mpick" id="meff" title="Размышления модели"></button><span class="grow"></span><button class="ib ${S.voice ? "on" : ""}" id="cmic" title="Голосовой режим: говорите, агент отвечает голосом">${icon(S.voice ? "graphic_eq" : "mic")}</button>
     ${home ? "" : `<button class="ib" id="cmp" title="Сжать контекст">${icon("compress")}</button>`}<button class="send" id="send" title="Отправить">${icon("arrow_upward")}</button></div></div>`;
 }
 // ---------- model picker ----------
@@ -258,17 +258,36 @@ function bindComposer(onSend) {
   $("#meff").onclick = e => { e.preventDefault(); $(".mmenu") ? $(".mmenu").remove() : pickList($("#meff"), "Размышления модели", Object.entries(EFF).map(([k, n]) => ({k, name: n, sub: k === "off" ? "Модель отвечает сразу, без размышлений" : k === "auto" ? "Как в настройках" : "", on: k === curEff()})), x => setChatOpt("effort", x.k)); };
   $("#cplus").onclick = e => { e.preventDefault(); $(".mmenu") ? $(".mmenu").remove() : openPlus($("#cplus")); };
   $("#cmic").onclick = e => { e.preventDefault(); voiceToggle(); };
+  S.pending = []; drawPending();
+  $("#cimg").onclick = e => { e.preventDefault(); $("#cfile").click(); };
+  $("#cfile").onchange = e => { [...e.target.files].forEach(uploadImage); e.target.value = ""; };
+  inp.onpaste = e => { const fs = [...(e.clipboardData?.files || [])].filter(f => f.type.startsWith("image/")); if (fs.length) { e.preventDefault(); fs.forEach(uploadImage); } };
   updChips();
   const fit = () => { inp.style.height = "auto"; inp.style.height = Math.min(inp.scrollHeight, 260) + "px"; };
   inp.oninput = () => { fit(); updSend(); slashMenu(); };
-  inp.onkeydown = e => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); if (inp.value.trim()) onSend(); } };
-  btn.onclick = () => { if (btn.classList.contains("stop") && !inp.value.trim()) api(`/api/chats/${S.chatId}/stop`, {method: "POST"}).then(loadChat); else if (inp.value.trim()) onSend(); };
+  const ready = () => inp.value.trim() || S.pending.length;
+  inp.onkeydown = e => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); if (ready()) onSend(); } };
+  btn.onclick = () => { if (btn.classList.contains("stop") && !ready()) api(`/api/chats/${S.chatId}/stop`, {method: "POST"}).then(loadChat); else if (ready()) onSend(); };
   updSend();
+}
+async function uploadImage(f) {
+  if (f.size > 10 << 20) return toast("Изображение больше 10 МБ");
+  try {
+    const r = await fetch("/api/images", {method: "POST", body: f, credentials: "same-origin", headers: {"Content-Type": f.type || "application/octet-stream"}});
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(d.detail || r.statusText);
+    S.pending.push(d.name); drawPending(); updSend();
+  } catch (e) { toast(e.message); }
+}
+function drawPending() {
+  const box = $("#cimgs"); if (!box) return;
+  box.innerHTML = (S.pending || []).map((n, i) => `<span class="cimg"><img src="/api/images/${encodeURIComponent(n)}"><button data-unimg="${i}" title="Убрать">${icon("close")}</button></span>`).join("");
+  box.querySelectorAll("[data-unimg]").forEach(b => b.onclick = e => { e.preventDefault(); S.pending.splice(+b.dataset.unimg, 1); drawPending(); updSend(); });
 }
 function updSend() {
   const b = $("#send"), inp = $("#inp"); if (!b || !inp) return;
-  const run = S.chat?.status === "working", stop = run && !inp.value.trim();
-  b.classList.toggle("stop", stop); b.innerHTML = icon(stop ? "stop" : "arrow_upward"); b.disabled = !stop && !inp.value.trim();
+  const has = inp.value.trim() || S.pending?.length, run = S.chat?.status === "working", stop = run && !has;
+  b.classList.toggle("stop", stop); b.innerHTML = icon(stop ? "stop" : "arrow_upward"); b.disabled = !stop && !has;
   b.title = stop ? "Остановить" : run ? "В очередь: агент увидит после текущего шага" : "Отправить";
 }
 
@@ -283,10 +302,10 @@ async function homeView() {
   $("#menu").onclick = openSide;
   $$("[data-pb]").forEach(b => b.onclick = () => runPlaybook(pbs.find(p => p.id === b.dataset.pb)));
   bindComposer(async () => {
-    const t = $("#inp").value.trim(); $("#inp").value = "";
+    const t = $("#inp").value.trim(), images = (S.pending || []).splice(0); $("#inp").value = ""; drawPending();
     const c = await api("/api/chats", {method: "POST", body: S.nextModel ? {model: S.nextModel} : {}}); S.nextModel = "";
     if (S.nextMode || S.nextEffort) { await api(`/api/chats/${c.id}/mode`, {method: "PUT", body: {mode: S.nextMode || "normal", effort: S.nextEffort || "auto"}}); S.nextMode = S.nextEffort = ""; }
-    await api(`/api/chats/${c.id}/send`, {method: "POST", body: {text: t}});
+    await api(`/api/chats/${c.id}/send`, {method: "POST", body: {text: t, images}});
     await refreshChats(); go("s/" + c.id);
   });
   $("#inp").focus();
@@ -449,7 +468,7 @@ function feedHtml(c) {
     if (m.role === "user") {
       if (m.system) out.push(`<div class="sysline"><span class="in">${icon("alarm")}<span class="ell">${esc(m.content.replace(/^\[|\]$/g, "").split("\n")[0])}</span></span></div>`);
       else if (m.poll) out.push(`<div class="sysline"><span class="in">${icon("ballot")}Опрос: ${esc(m.poll.question || "")}</span></div>`);
-      else out.push(`<div class="msg u ${m.queued ? "queued" : ""}"><div class="ububble">${esc(m.content)}${m.images?.length ? `<div class="dim small">${icon("image")} ${m.images.length}</div>` : ""}</div>${m.queued ? `<div class="qtag">${icon("schedule")}В очереди — агент увидит после текущего шага</div>` : m.midRun ? `<div class="qtag">${icon("bolt")}Отправлено во время работы</div>` : ""}</div>`);
+      else out.push(`<div class="msg u ${m.queued ? "queued" : ""}"><div class="ububble">${m.images?.length ? `<div class="uimgs">${m.images.map(n => `<a href="/api/images/${encodeURIComponent(n)}" target="_blank"><img src="/api/images/${encodeURIComponent(n)}" loading="lazy" onerror="this.parentNode.outerHTML='<span class=&quot;dim small&quot;>[изображение на устройстве]</span>'"></a>`).join("")}</div>` : ""}${esc(m.content)}</div>${m.queued ? `<div class="qtag">${icon("schedule")}В очереди — агент увидит после текущего шага</div>` : m.midRun ? `<div class="qtag">${icon("bolt")}Отправлено во время работы</div>` : ""}</div>`);
     } else if (m.role === "assistant") {
       const r = m.reasoning?.trim(), t = m.content?.trim();
       if (!t && !r && !m.streaming) continue;
@@ -505,7 +524,7 @@ function usageCard(u) {
   return `<div class="card"><h3 style="margin:0 0 6px;font-size:14px">Расход токенов за ${days.length} дн.</h3><table class="small" style="width:100%"><tr class="dim"><td>Модель</td><td>Вход</td><td>Выход</td><td>Запросов</td><td>Скорость</td></tr>${rows}</table><div style="margin-top:6px">${byDay}</div></div>`;
 }
 function ctxPct(c) {
-  if (c.ctxChars != null) return Math.round(c.ctxChars / (S.settings.contextChars || 60000) * 100);
+  if (c.ctxChars != null) return Math.round(c.ctxChars / (c.ctxBudget || S.settings.contextChars || 60000) * 100);
   const ms = c.messages || [], at = ms.map(m => m.role).lastIndexOf("summary");
   const n = ms.slice(Math.max(at, 0)).reduce((s, m) => s + (m.content || "").length + (m.toolArgs || "").length, 0);
   return Math.round(n / (S.settings.contextChars || 60000) * 100);
@@ -538,11 +557,12 @@ async function compressNow() {
   loadChat();
 }
 async function sendMsg() {
-  const inp = $("#inp"), t = inp.value.trim(); if (!t) return;
-  inp.value = ""; inp.style.height = "auto"; updSend();
-  if (["/compress", "/compact", "/сжать"].includes(t.toLowerCase())) return compressNow();
-  try { await api(`/api/chats/${S.chatId}/send`, {method: "POST", body: {text: t}}); }
-  catch (e) { toast(e.message); inp.value = t; }
+  const inp = $("#inp"), t = inp.value.trim(); if (!t && !S.pending?.length) return;
+  if (["/compress", "/compact", "/сжать"].includes(t.toLowerCase())) { inp.value = ""; updSend(); return compressNow(); }
+  const images = S.pending.splice(0);
+  inp.value = ""; inp.style.height = "auto"; drawPending(); updSend();
+  try { await api(`/api/chats/${S.chatId}/send`, {method: "POST", body: {text: t, images}}); }
+  catch (e) { toast(e.message); inp.value = t; S.pending.push(...images); drawPending(); updSend(); }
   loadChat(); refreshChats().then(() => renderSide());
 }
 async function loadChat(scroll) {
@@ -961,7 +981,8 @@ async function settingsPage() {
   const ml = (models.groups ? models.groups.flatMap(g => g.models || []) : (models.models || models.data || [])).map(m => m.id || m.name || m).filter(x => typeof x === "string");
   page("Настройки", `Основные параметры.${S.me?.classic ? ` Остальное (MCP, агенты) — в <a href="${esc(S.me.classic)}" target="_blank">классическом интерфейсе</a>; данные общие.` : ""} <a href="#welcome">Мастер первой настройки</a>`,
     `${usageCard(usage)}<div class="card"><div class="grid2"><label class="field"><span>Модель</span><input id="sM" list="mlist" value="${esc(s.model)}"><datalist id="mlist">${ml.map(m => `<option value="${esc(m)}">`).join("")}</datalist></label>
-      <label class="field"><span>Бюджет истории (символов)</span><input id="sC" type="number" value="${s.contextChars}"></label>
+      <label class="field"><span>Бюджет истории (символов, если окно модели неизвестно или авто выключено)</span><input id="sC" type="number" value="${s.contextChars}"></label>
+      <label class="row small" style="margin:8px 0"><input type="checkbox" id="sCa" ${s.contextAuto !== false ? "checked" : ""}> Бюджет по модели: 85% её окна контекста</label>
       <label class="field"><span>Максимум шагов за ход</span><input id="sSt" type="number" value="${s.maxSteps}"></label><label class="field"><span>Имя агента</span><input id="sN" value="${esc(s.agentName)}"></label>
       <label class="field"><span>Машина: память на команду, МБ</span><input id="vM" type="number" value="${(s.vmLimits || {}).memMb || 3072}"></label><label class="field"><span>Машина: диск, ГБ</span><input id="vD" type="number" value="${(s.vmLimits || {}).diskGb || 6}"></label>
       <label class="field"><span>Машина: процессов</span><input id="vP" type="number" value="${(s.vmLimits || {}).procs || 1024}"></label></div>
@@ -970,6 +991,7 @@ async function settingsPage() {
       <h3 style="margin:18px 0 4px;font-size:14px">Помощь слабой модели</h3>
       <label class="field"><span>Модель-планировщик и критик (пусто — основная модель; например qwen3-coder:30b)</span><input id="sPl" list="mlist" value="${esc(s.plannerModel || "")}"></label>
       <label class="field"><span>Запасная модель, если основная недоступна (любой провайдер; пусто — без запасной)</span><input id="sFb" list="mlist" value="${esc(s.fallbackModel || "")}"></label>
+      <label class="field"><span>Модель для изображений, если модель чата их не видит: она опишет картинку текстом (пусто — без описания)</span><input id="sVm" list="mlist" value="${esc(s.visionModel || "")}"></label>
       <label class="field"><span>Режим по умолчанию для новых чатов</span><select id="sDm">${Object.entries(MODES).map(([k, m]) => `<option value="${k}" ${(s.defaultMode || "normal") === k ? "selected" : ""}>${m[0]}</option>`).join("")}</select></label>
       <label class="field"><span>Модель для режима «Максимум» (пусто — текущая модель чата)</span><input id="sUl" list="mlist" value="${esc(s.ultraModel || "")}"></label>
       <label class="row small" style="margin:8px 0"><input type="checkbox" id="sDr" ${s.diffReview !== false ? "checked" : ""}> Ревью диффа планировщиком перед git commit</label>
@@ -1057,8 +1079,8 @@ async function settingsPage() {
     const chain = ch ? (ch.ok ? `<div class="small dim">Цепочка записей цела (${ch.records}), последний хеш ${esc((ch.head || "").slice(0, 16))}</div>` : `<div class="small" style="color:var(--red,#e55)">Цепочка нарушена на записи ${ch.broken + 1} из ${ch.records}: журнал изменяли</div>`) : "";
     dialog(`<h3>Журнал политики</h3>${chain}<div style="max-height:60vh;overflow:auto">${log.map(r => `<div class="small" style="padding:4px 0;border-bottom:1px solid var(--line)"><b>${esc(EF[r.effect] || r.effect)}</b> · ${esc(r.tool)} · ${new Date(r.t).toLocaleString("ru-RU")}${r.rule ? ` · ${esc(r.rule)}` : ""}<div class="dim ell">${esc(JSON.stringify(r.args))}</div></div>`).join("") || '<div class="dim">Пока пусто</div>'}</div><div class="row" style="justify-content:flex-end;margin-top:10px"><button class="btn" onclick="closeDialog()">Закрыть</button></div>`);
   };
-  $("#sS").onclick = async () => { await api("/api/settings/security", {method: "PUT", body: {level: $("#sSec").value, hostShell: $("#sHs").checked}}).catch(e => toast(e.message)); S.settings = await api("/api/settings", {method: "PUT", body: {...s, model: $("#sM").value.trim(), contextChars: +$("#sC").value || 60000, vmLimits: {...(s.vmLimits || {}), memMb: +$("#vM").value || 3072, diskGb: +$("#vD").value || 6, procs: +$("#vP").value || 1024}, maxSteps: +$("#sSt").value || 30, agentName: $("#sN").value.trim() || s.agentName, sessionTools: $("#sT").checked, autoCompress: $("#sA").checked,
-    plannerModel: $("#sPl").value.trim(), fallbackModel: $("#sFb").value.trim(), ultraModel: $("#sUl").value.trim(), defaultMode: $("#sDm").value, diffReview: $("#sDr").checked, skillHints: $("#sSh").checked, inferenceController: $("#sIc").checked, fastModel: $("#sFm").value.trim(),
+  $("#sS").onclick = async () => { await api("/api/settings/security", {method: "PUT", body: {level: $("#sSec").value, hostShell: $("#sHs").checked}}).catch(e => toast(e.message)); S.settings = await api("/api/settings", {method: "PUT", body: {...s, model: $("#sM").value.trim(), contextChars: +$("#sC").value || 60000, vmLimits: {...(s.vmLimits || {}), memMb: +$("#vM").value || 3072, diskGb: +$("#vD").value || 6, procs: +$("#vP").value || 1024}, maxSteps: +$("#sSt").value || 30, agentName: $("#sN").value.trim() || s.agentName, sessionTools: $("#sT").checked, contextAuto: $("#sCa").checked, autoCompress: $("#sA").checked,
+    plannerModel: $("#sPl").value.trim(), fallbackModel: $("#sFb").value.trim(), visionModel: $("#sVm").value.trim(), ultraModel: $("#sUl").value.trim(), defaultMode: $("#sDm").value, diffReview: $("#sDr").checked, skillHints: $("#sSh").checked, inferenceController: $("#sIc").checked, fastModel: $("#sFm").value.trim(),
     thinkLevels: $("#sTl").value.split(/[\s,;]+/).map(Number).filter(x => x > 0), thinkStart: +$("#sTst").value || 1024, thinkMin: +$("#sTmn").value || 256, thinkMax: +$("#sTm").value || 4096,
     thinkMaxSec: +$("#sTsec").value || 0, thinkHardSec: +$("#sThs").value || 0, thinkNoProgressSteps: +$("#sTnp").value || 5, thinkEscalateAfter: +$("#sTea").value || 2, thinkArchFiles: +$("#sTaf").value || 4,
     escalateModel: $("#sTem").value.trim(), thinkBudgetParam: $("#sTbp").value.trim(), publicUrl: $("#sPu").value.trim(),

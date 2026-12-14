@@ -226,7 +226,7 @@ def clean_candidates(store, days: int = 14) -> list:
         if nm.parent.stat().st_mtime < old:
             out.append((nm, f"node_modules проекта, не менялся {days}+ дн."))
     for f in (store.root / "images").glob("*"):
-        if f.stat().st_mtime < old:
+        if f.stat().st_mtime < old and not f.name.startswith("up-"):  # the user's chat attachments stay
             out.append((f, "старый скриншот"))
     return out
 

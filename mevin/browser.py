@@ -151,8 +151,16 @@ def browser_tools(br: Browser, key: str, vault=None) -> list:
         d = br.dir.parent / "images"
         d.mkdir(parents=True, exist_ok=True)
         name = f"shot-{int(time.time() * 1000)}.jpg"
+        vs = p.viewport_size or {"width": 1280, "height": 900}
+        try:
+            w, h = int(float(a.get("width") or 0)), int(float(a.get("height") or 0))
+        except (TypeError, ValueError):
+            w = h = 0
+        if w or h:
+            vs = {"width": max(240, min(w or vs["width"], 3840)), "height": max(240, min(h or vs["height"], 2400))}
+            await p.set_viewport_size(vs)
         await p.screenshot(path=str(d / name), type="jpeg", quality=70, full_page=bool(a.get("full")))
-        return f"Скриншот {p.url}\n[[image:{name}]]"
+        return f"Скриншот {p.url} ({vs['width']}×{vs['height']})\n[[image:{name}]]"
 
     async def js(a):
         p = await br.page(key)
@@ -171,7 +179,9 @@ def browser_tools(br: Browser, key: str, vault=None) -> list:
         make_tool("browser_snapshot", "Заново прочитать текущую страницу браузера.", {}, [], snap),
         make_tool("browser_scroll", "Прокрутить страницу (direction=down|up).", {"direction": P("string", "down|up")}, [], scroll),
         make_tool("browser_back", "Назад в истории браузера.", {}, [], back),
-        make_tool("browser_screenshot", "Скриншот страницы: показывает, как она выглядит (вёрстка, картинки, ошибки). full=true — вся страница целиком.",
-                  {"full": P("boolean", "Вся страница, а не только экран")}, [], shot),
+        make_tool("browser_screenshot", "Скриншот страницы: показывает, как она выглядит (вёрстка, картинки, ошибки). full=true — вся страница целиком. "
+                  "width/height меняют размер окна (390 — телефон, 1440 — ноутбук); размер остаётся до следующей смены.",
+                  {"full": P("boolean", "Вся страница, а не только экран"), "width": P("integer", "Ширина окна, px"),
+                   "height": P("integer", "Высота окна, px")}, [], shot),
         make_tool("browser_eval", "Выполнить JavaScript на странице и вернуть результат (для извлечения данных).", {"code": P("string", "JS-выражение или () => {...}")}, ["code"], js),
     ]

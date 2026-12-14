@@ -200,6 +200,9 @@ class Index:
             CREATE TABLE IF NOT EXISTS crefs(root TEXT, path TEXT, name TEXT, line INTEGER);
             CREATE INDEX IF NOT EXISTS crefs_name ON crefs(root, name);
             CREATE TABLE IF NOT EXISTS cimps(root TEXT, path TEXT, module TEXT, line INTEGER);
+            CREATE INDEX IF NOT EXISTS csyms_path ON csyms(root, path);
+            CREATE INDEX IF NOT EXISTS crefs_path ON crefs(root, path);
+            CREATE INDEX IF NOT EXISTS cimps_path ON cimps(root, path);
         """)
         if self.db.execute("PRAGMA user_version").fetchone()[0] < SCHEMA:
             self.db.executescript("DELETE FROM cfiles; DELETE FROM csyms; DELETE FROM crefs; DELETE FROM cimps;")
@@ -808,7 +811,8 @@ def code_tools(store, remote=None, shell: bool = True) -> list:
             return f"run_checks: UNVERIFIED — ПК «{m}» не в сети, проверить на нём нельзя."
         if not m and not shell:
             return "run_checks: UNVERIFIED — терминал на сервере выключен в настройках, команды проверки здесь не запускаются."
-        root, _ = await prep(a, fresh=bool(m))  # the PC must build what was just edited here
+        root, notes["last"] = await project_dir(store, a.get("path") or "", m, remote, bool(m))  # the PC must build what was just edited here
+        # no symbol index: checks don't read it, and its reindex of a big tree would hold the index lock for minutes
         if m and notes["last"]:
             note, notes["last"] = notes["last"], ""
             return f"run_checks: UNVERIFIED — {note.lstrip('⚠ ')} Проверка на ПК шла бы по старой копии, поэтому не запускалась."

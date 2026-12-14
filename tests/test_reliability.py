@@ -85,6 +85,10 @@ def test_history_budget_fits_model_window():
     assert agent.fit_context(120000, 32768) == 52428
     assert agent.fit_context(120000, 0) == 120000
     assert agent.fit_context(30000, 262144) == 30000
+    assert agent.context_budget({"contextChars": 30000}, 786432) == 1069547
+    assert agent.context_budget({"contextChars": 30000}, 786432, "lite") == 534773
+    assert agent.context_budget({"contextChars": 30000}, 0) == 30000
+    assert agent.context_budget({"contextChars": 30000, "contextAuto": False}, 786432) == 30000
     assert llm.meta_ctx({"limit": {"context": 32768}}) == 32768 and llm.meta_ctx({"max_model_len": 8192}) == 8192 and llm.meta_ctx({}) == 0
     e = llm.LlmError("HTTP 400: request exceeds the context window: prompt (33009 tokens) leaves no room to answer", 400)
     assert agent.overflow(e) and not agent.overflow(llm.LlmError("HTTP 400: bad tool schema", 400))

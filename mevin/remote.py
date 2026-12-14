@@ -41,7 +41,7 @@ class Remote:
         f.set_result((output, code))
         return True
 
-    async def run(self, name: str, command: str, cwd: str = "", timeout: int = 120, kind: str = "exec") -> str:
+    async def run(self, name: str, command: str, cwd: str = "", timeout: int = 120, kind: str = "exec", path: str = "") -> str:
         on = self.online()
         if name not in on:  # exact name only: "PC" and "pc" may be two registered computers
             raise ValueError(f"Компьютер «{name}» не на связи. В сети: {', '.join(on) or 'никого'}. "
@@ -49,12 +49,14 @@ class Remote:
         jid = secrets.token_hex(16)
         f = asyncio.get_running_loop().create_future()
         self.waiters[jid] = (f, name)
-        await self.machines[name]["queue"].put({"id": jid, "type": kind, "command": command, "cwd": cwd, "timeout": timeout})
+        await self.machines[name]["queue"].put({"id": jid, "type": kind, "command": command, "cwd": cwd, "timeout": timeout, **({"path": path} if path else {})})
         try:
             out, code = await asyncio.wait_for(f, timeout + 30)
         except asyncio.TimeoutError:
             self.waiters.pop(jid, None)
             return f"Компьютер «{name}» не ответил за {timeout + 30} с"
+        if kind == "file":
+            return out if code == 0 else f"{out}\n[код выхода {code}]"
         out = out if len(out) <= 12000 else out[:6000] + f"\n[…{len(out) - 12000} символов пропущено…]\n" + out[-6000:]
         return f"{out}\n[код выхода {code}]"
 
@@ -78,7 +80,7 @@ def dangerous(command: str) -> bool:
 
 
 # ---- workspace sync (server side of mevin_pc.py --workspace) ----
-EXCLUDE = ["node_modules", ".venv", "venv", "__pycache__", ".mevin-trash", ".mevin-sync.json", ".gradle", ".cache", "*.pyc", ".DS_Store",
+EXCLUDE = [".mevin-out", "node_modules", ".venv", "venv", "__pycache__", ".mevin-trash", ".mevin-sync.json", ".gradle", ".cache", "*.pyc", ".DS_Store",
            ".npm", ".pnpm-store", ".yarn-cache", ".bun", ".cargo", ".rustup", ".m2", ".nuget", ".tools", "go/pkg", "*.mevin-tmp"]
 MAX_FILE = 50 << 20
 HASHES: dict = {}
