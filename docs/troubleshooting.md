@@ -33,3 +33,24 @@ are found.
 | Check ended UNVERIFIED | No completed verification; rerun the missing checks. Do not interpret it as a pass. |
 
 See [skills](skills.md), [security](security.md) and [engineering tools](tools.md).
+
+## The server cannot reach the model or PyPI
+
+Some providers filter outbound traffic, for example allowing only part of the Russian address space. Then requests to
+the model fail with `ConnectError` and `pip install` reports `Network is unreachable`. `deploy/egress-pool.py` is a
+local HTTP and SOCKS5 proxy that tries each destination directly, then through fixed upstreams, then through public
+SOCKS5 proxies that it downloads, checks against your hosts over TLS and refreshes every 20 minutes.
+
+```sh
+sudo install -m755 deploy/egress-pool.py /usr/local/bin/egress-pool
+sudo cp deploy/egress-pool.service /etc/systemd/system/
+# check the hosts Mevin needs, e.g. --check ai.example.ru:443 --check pypi.org:443 in ExecStart
+sudo systemctl enable --now egress-pool
+sudo mkdir -p /etc/systemd/system/mevin.service.d
+printf '[Service]\nEnvironment=HTTPS_PROXY=http://127.0.0.1:1088 HTTP_PROXY=http://127.0.0.1:1088 NO_PROXY=localhost,127.0.0.1,::1\n' \
+  | sudo tee /etc/systemd/system/mevin.service.d/egress.conf
+sudo systemctl daemon-reload && sudo systemctl restart mevin
+```
+
+A filter that inspects the destination also blocks it inside a plain SOCKS connection. Then add an encrypted upstream,
+for example `ssh -N -R 127.0.0.1:1089 root@server` from a machine with full access, and `--upstream 127.0.0.1:1089`.

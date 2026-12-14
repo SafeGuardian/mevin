@@ -1,0 +1,13 @@
+[Unit]
+Description=egress-pool: local proxy around outbound filtering
+After=network-online.target
+
+[Service]
+ExecStart=/usr/bin/python3 /usr/local/bin/egress-pool --listen 127.0.0.1:1088 --check pypi.org:443
+DynamicUser=yes
+StateDirectory=egress-pool
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
