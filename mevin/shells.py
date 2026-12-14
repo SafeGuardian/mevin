@@ -5,11 +5,14 @@ import os
 import shutil
 import re
 import signal
+import threading
+import time
 from pathlib import Path
 
 from .store import now_ms
 
 MAX_LOG = 4_000_000
+KILL_AFTER = 3
 NAME = re.compile(r"[^A-Za-z0-9_.-]+")
 
 
@@ -19,6 +22,24 @@ def _killpg(p):
         os.killpg(p.pid, signal.SIGKILL)
     except (ProcessLookupError, PermissionError):
         pass
+
+
+def _alive(p) -> bool:
+    """A process of the group still runs; zombies (exited, not yet reaped) do not count."""
+    if not os.path.isdir("/proc/self"):
+        try:
+            os.killpg(p.pid, 0)
+            return True
+        except (ProcessLookupError, PermissionError):
+            return False
+    for d in os.listdir("/proc"):
+        try:
+            f = Path(f"/proc/{d}/stat").read_text().rpartition(")")[2].split()
+        except (OSError, ValueError):
+            continue
+        if f and f[0] != "Z" and f[2] == str(p.pid):
+            return True
+    return False
 
 
 async def run_cmd(command: str, cwd, env: dict, timeout: float, on_out=None) -> tuple:
@@ -186,6 +207,12 @@ class Shells:
             os.killpg(p.pid, signal.SIGTERM)
         except ProcessLookupError:
             return False
+        try:  # the sandbox (unshare and its PID 1) ignores SIGTERM
+            asyncio.get_running_loop().call_later(KILL_AFTER, _killpg, p)
+        except RuntimeError:  # a sync API handler runs in a worker thread without a loop
+            t = threading.Timer(KILL_AFTER, _killpg, (p,))
+            t.daemon = True
+            t.start()
         return True
 
     def delete(self, sid: str):
@@ -195,5 +222,10 @@ class Shells:
         self.log(sid).unlink(missing_ok=True)
 
     def close(self):
-        for sid in list(self.procs):
-            self.kill(sid)
+        procs = [p for sid, p in list(self.procs.items()) if self.kill(sid)]
+        end = time.monotonic() + KILL_AFTER
+        while procs and time.monotonic() < end:
+            procs = [p for p in procs if _alive(p)]
+            time.sleep(0.1)
+        for p in procs:
+            _killpg(p)
