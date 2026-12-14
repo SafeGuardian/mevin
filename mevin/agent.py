@@ -872,7 +872,7 @@ class Runner:
         part = [m for m in msgs[frm:cut] if m["role"] in ("summary", "user", "assistant", "tool")]
         if not any(m["role"] != "summary" for m in part):
             return False
-        if sum(len(m.get("content") or "") + len(m.get("stateNote") or "") for m in part) < s["contextChars"] * 0.2:
+        if chars and sum(len(m.get("content") or "") + len(m.get("stateNote") or "") for m in part) < s["contextChars"] * 0.2:
             return False  # a summary would be about as long as what it replaces
         last_user = next((m for m in reversed(msgs) if m["role"] == "user"), None)
         carry = msgs.index(last_user) < cut if last_user else False
