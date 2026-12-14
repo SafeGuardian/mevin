@@ -325,23 +325,26 @@ def text_call(content: str, names: set) -> str:
     return m.group(1) if m and m.group(1) in names else ""
 
 
-def state_note(plan: list | None, tips: str, used: int, budget: int, extra: str = "", task: dict | None = None) -> str:
+def state_note(plan: list | None, tips: str, used: int, budget: int, extra: str = "", task: dict | None = None, brief: bool = False) -> str:
     """Per-step state that changes often. It goes at the end of the last message, not into the system prompt,
-    so the long prefix stays byte-identical between steps. Empty while there is nothing worth saying."""
+    so the long prefix stays byte-identical between steps. Empty while there is nothing worth saying.
+    brief: a "prefix" model keeps every note in its history, so after the first one the goal, the whole plan,
+    the tips and the facts (all already in the history) are left out and the history does not fill up with them."""
     task = task or {}
     if not plan and not extra and not any(task.get(k) for k in ("facts", "failed", "where", "checks", "dirty", "tests_touched")) and used < budget * 0.5:
         return ""
     out = ["[Состояние — служебная заметка, не от пользователя]", f"Сейчас {datetime.now().strftime('%H:%M')}. Контекст занят на {min(99, used * 100 // max(1, budget))}%"
            + (" — скоро будет сжатие: держи важное в плане (plan_update)." if used > budget * 0.7 else ".")]
-    if task.get("goal") and (plan or task.get("facts")):
+    if task.get("goal") and (plan or task.get("facts")) and not brief:
         out.append(f"Цель: {task['goal']}")
         if task.get("updates"):
             out.append("Ответы пользователя по ходу задачи: " + " | ".join(task["updates"]))
     if plan:
         if plan_step(plan):
             out.append(plan_step(plan))
-        out += ["План:", "\n".join(f"- [{x.get('status')}] {x.get('title')}" for x in plan)]
-        if tips:
+        if not brief:
+            out += ["План:", "\n".join(f"- [{x.get('status')}] {x.get('title')}" for x in plan)]
+        if tips and not brief:
             out.append(f"Советы планировщика: {tips}")
     if task.get("where"):
         w = task["where"]
@@ -353,7 +356,7 @@ def state_note(plan: list | None, tips: str, used: int, budget: int, extra: str 
         out.append("Код менялся после последней полной проверки: перед итогом запусти run_checks (без scope) и исправь новые падения.")
     if task.get("tests_touched"):
         out.append("Ты менял существующие тесты: " + ", ".join(task["tests_touched"]) + ". Не ослабляй и не удаляй проверки, чтобы тесты прошли; объясни каждое изменение в итоге.")
-    if task.get("facts"):
+    if task.get("facts") and not brief:
         out += ["Уже сделано и подтверждено инструментами (не повторяй без причины):", "\n".join(f"- {f}" for f in task["facts"])]
     if task.get("failed"):
         out += ["Ещё не исправленные ошибки:", "\n".join(f"- {f}" for f in task["failed"])]

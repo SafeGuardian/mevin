@@ -64,3 +64,14 @@ def test_project_and_rules(tmp_path):
     (tmp_path / "AGENTS.md").write_text("Run make test")
     assert smart.project_rules(tmp_path) == "Run make test"
     assert smart.project_rules(tmp_path / "none") == ""
+
+
+def test_brief_state_note_for_prefix_models():
+    plan = [{"title": "a" * 300, "status": "in_progress"}, {"title": "b", "status": "pending"}]
+    t = {"goal": "g" * 1000, "facts": ["f" * 200] * 5, "failed": ["boom"], "dirty": True}
+    full = smart.state_note(plan, "tips", 0, 100000, "hint", t)
+    short = smart.state_note(plan, "tips", 0, 100000, "hint", t, brief=True)
+    assert "Цель:" in full and "План:" in full and "Уже сделано" in full
+    assert "Цель:" not in short and "План:" not in short and "Уже сделано" not in short and "tips" not in short
+    assert "Шаг 1 из 2" in short and "boom" in short and "hint" in short and "run_checks" in short
+    assert len(short) < len(full) // 3
