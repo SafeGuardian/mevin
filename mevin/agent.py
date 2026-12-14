@@ -1162,8 +1162,8 @@ class Runner:
                     extra = (extra + "\n" + hint).strip() if hint else extra
                 if s.get("situationHints", True):
                     extra = "\n".join([extra, *smart.situation(c["messages"], c.get("plan"), MESSAGE in by)]).strip()
-                sa = max((i for i, m in enumerate(c["messages"]) if m["role"] == "summary"), default=-1)
-                brief = notes and any(m.get("stateNote") for m in c["messages"][sa + 1:])
+                sa = max((i for i, m in enumerate(c["messages"]) if m["role"] in ("summary", "user")), default=0)
+                brief = notes and any(m.get("stateNote") for m in c["messages"][sa:])  # a full note once per request
                 note = smart.state_note(c.get("plan"), c.get("planTips") or "", context_size(c["messages"]), s["contextChars"], extra, c.get("task"), brief)
                 keep = notes and lastm and hist and hist[-1]["role"] == lastm["role"] and not hist[-1].get("_img")
                 if not note or (keep and lastm.get("stateNote")):

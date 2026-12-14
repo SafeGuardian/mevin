@@ -342,7 +342,7 @@ def state_note(plan: list | None, tips: str, used: int, budget: int, extra: str 
     if plan:
         if plan_step(plan):
             out.append(plan_step(plan))
-        if not brief:
+        if not brief or not plan_step(plan):
             out += ["План:", "\n".join(f"- [{x.get('status')}] {x.get('title')}" for x in plan)]
         if tips and not brief:
             out.append(f"Советы планировщика: {tips}")

@@ -75,3 +75,5 @@ def test_brief_state_note_for_prefix_models():
     assert "Цель:" not in short and "План:" not in short and "Уже сделано" not in short and "tips" not in short
     assert "Шаг 1 из 2" in short and "boom" in short and "hint" in short and "run_checks" in short
     assert len(short) < len(full) // 3
+    pending = [{"title": "x", "status": "pending"}, {"title": "y", "status": "pending"}]
+    assert "План:" in smart.state_note(pending, "", 0, 100000, "", {}, brief=True)
