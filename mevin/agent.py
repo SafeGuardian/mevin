@@ -1308,13 +1308,13 @@ class Runner:
                     self.update(chat_id, lambda c: c["messages"].append(msg("user", hint, system=True)))
                     continue
                 if not r["tool_calls"]:
-                    if top and s.get("critic", True) and critic_rounds < 2 and sum(m["role"] == "tool" for m in self.store.chat(chat_id)["messages"][run_start:]) >= 3:
+                    ms = self.store.chat(chat_id)["messages"]
+                    t0 = self.store.chat(chat_id).get("task") or {}
+                    start = run_start - 1 if run_start and ms[run_start - 1]["role"] == "user" else run_start
+                    # A run resumed after a restart or an answer to the agent's question is judged with the whole task since its request.
+                    start = min(start, next((i for i, m in enumerate(ms) if t0.get("since") and m.get("id") == t0["since"]), start))
+                    if top and s.get("critic", True) and critic_rounds < 2 and sum(m["role"] == "tool" for m in ms[start:]) >= 3:
                         self.set_msg(chat_id, a["id"], notice="Проверяю результат…")
-                        ms = self.store.chat(chat_id)["messages"]
-                        t0 = self.store.chat(chat_id).get("task") or {}
-                        start = run_start - 1 if run_start and ms[run_start - 1]["role"] == "user" else run_start
-                        # A run resumed after a restart or an answer to the agent's question is judged with the whole task since its request.
-                        start = min(start, next((i for i, m in enumerate(ms) if t0.get("since") and m.get("id") == t0["since"]), start))
                         req = (t0.get("request") or ms[start].get("content") or "") if start < run_start else ""
                         req = req[:6000] + ("\n\nУточнения: " + "; ".join(t0["updates"]) if req and t0.get("updates") else "")
                         vm = smart.views_missing(req, ms[start:]) if "browser_screenshot" in by else []
