@@ -1122,9 +1122,10 @@ class Runner:
                 late_rules = ""
                 if notes and sp is not None and not compressed and project != sp_project:
                     # a "prefix" model would reread the whole prompt for a new system prompt: the new project's rules go into the note once
+                    old = "" if sp_project in (None, "") else f"Работа перешла из workspace/{sp_project} в workspace/{project or '…'}: правила workspace/{sp_project} из системного промпта больше не действуют."
                     sp_project = project
                     pr = smart.project_rules(self.store.workspace / project) if project else ""
-                    late_rules = f"Правила проекта workspace/{project} (из его AGENTS.md / CLAUDE.md — соблюдай их):\n{pr}" if pr else ""
+                    late_rules = "\n".join(x for x in (old, f"Правила проекта workspace/{project} (из его AGENTS.md / CLAUDE.md — соблюдай их):\n{pr}" if pr else "") if x)
                 if sp is None or compressed or project != sp_project:
                     sp = system_prompt(self.store, set(by), mnames, task_title, prof, group, speaker, focus=focus or smart.recent_text(c["messages"]))
                     if MESSAGE in by:
