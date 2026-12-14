@@ -1211,3 +1211,66 @@ def test_critic_judges_resumed_run_by_whole_task(client, monkeypatch):  # noqa: 
     assert len(prompts) == 3
     assert "## Пункты задания (проверь каждый)\n1. собери проект\n2. проверь тесты" in prompts[1]
     assert prompts[1].count("- fs_list(") == 6
+
+
+def test_cut_tool_call_is_not_run_and_raw_wrapper_unwrapped(client, monkeypatch):  # noqa: F811
+    from mevin import smart
+    from mevin.tools import make_tool
+    raw = lambda t: json.dumps({"raw": t})
+    nested = raw(json.dumps({"name": "fs_write", "args": {"path": "a.txt", "content": "x"}}))
+    r = smart.unwrap_raw_calls({"tool_calls": [{"id": "1", "name": "fs_write", "arguments": nested}]})
+    assert json.loads(r["tool_calls"][0]["arguments"]) == {"path": "a.txt", "content": "x"}
+    half = {"tool_calls": [{"id": "1", "name": "fs_write", "arguments": raw('{"name":"fs_write","args":{"path":"a.txt","content":"x')}], "finish": "length"}
+    assert smart.cut_calls(smart.unwrap_raw_calls(half)) == ["fs_write"]
+    assert smart.cut_calls({**half, "finish": "stop"}) == []
+    assert smart.cut_calls({"tool_calls": [{"name": "fs_write", "arguments": '{"path": "a'}], "finish": "length"}) == ["fs_write"]
+    t = make_tool("shell_exec", "x", {"command": {"type": "string"}}, ["command"], None)
+    args, bad = smart.validate(t, raw("cat > a <<EOF"))
+    assert args is None and "не разобраны" in bad
+
+    _setup()
+    state = {"n": 0}
+
+    async def fake(settings, messages, tools, on_delta=None, reasoning_effort=None, temperature=None):
+        state["n"] += 1
+        if state["n"] == 1:
+            return {**half, "content": "", "reasoning": ""}
+        if not any(m["role"] == "tool" for m in messages):
+            return call("fs_write", path="b.txt", content="ok")
+        return text("готово")
+    monkeypatch.setattr(llm, "chat", fake)
+
+    async def go():
+        c = main.store.create_chat()
+        main.runner.send(c["id"], "запиши файл")
+        await main.runner.tasks[c["id"]]
+        return main.store.chat(c["id"])
+    c = asyncio.run(go())
+    assert any(m.get("system") and "оборвался на лимите длины ответа" in m["content"] for m in c["messages"])
+    assert [m["toolArgs"] for m in c["messages"] if m["role"] == "tool"] == [json.dumps({"path": "b.txt", "content": "ok"})]
+    assert not (main.store.workspace / "a.txt").exists()
+
+
+def test_small_window_compresses_before_answer_room_runs_out(client, monkeypatch):  # noqa: F811
+    _setup()
+    seen = []
+
+    async def fake(settings, messages, tools, on_delta=None, reasoning_effort=None, temperature=None):
+        n = sum(m["role"] == "tool" for m in messages)
+        if n < 2:
+            return {**call("fs_list", path=""), "usage": {"in": 30000, "out": 10}}
+        return text("готово")
+
+    async def comp(chat_id, chars=None):
+        seen.append(chars)
+        return False
+    monkeypatch.setattr(llm, "chat", fake)
+    monkeypatch.setattr(llm, "known_ctx", lambda s: 32768)
+    monkeypatch.setattr(main.runner, "compress", comp)
+
+    async def go():
+        c = main.store.create_chat()
+        main.runner.send(c["id"], "посмотри файлы")
+        await main.runner.tasks[c["id"]]
+    asyncio.run(go())
+    assert len(seen) >= 1

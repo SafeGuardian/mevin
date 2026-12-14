@@ -224,6 +224,50 @@ def pc_cwd(cwd: str, folder) -> str | None:
     return None
 
 
+def _raw_only(arguments) -> str | None:
+    """The text of {"raw": "..."}: what a model server returns when it could not parse the model's tool-call arguments."""
+    try:
+        a = json.loads(arguments or "{}")
+    except (ValueError, TypeError):
+        return None
+    return a["raw"] if isinstance(a, dict) and list(a) == ["raw"] and isinstance(a["raw"], str) else None
+
+
+def unwrap_raw_calls(r: dict) -> dict:
+    """{"raw": "{\"name\": \"shell_exec\", \"args\": {...}}"}: the model wrapped the call in another call; take its arguments."""
+    out = []
+    for c in r.get("tool_calls") or []:
+        raw = _raw_only(c.get("arguments"))
+        try:
+            inner = json.loads(raw) if raw is not None else None
+        except ValueError:
+            inner = None
+        if isinstance(inner, dict):
+            args = next((inner[k] for k in ("args", "arguments", "parameters") if isinstance(inner.get(k), dict)), None)
+            if args is not None and inner.get("name") in (None, c.get("name")):
+                inner = args
+            if "name" not in inner:
+                c = {**c, "arguments": json.dumps(inner, ensure_ascii=False)}
+        out.append(c)
+    return {**r, "tool_calls": out} if out else r
+
+
+def cut_calls(r: dict) -> list:
+    """Names of tool calls whose arguments stop mid-way because the answer hit the generation limit."""
+    if r.get("finish") != "length":
+        return []
+    bad = []
+    for c in r.get("tool_calls") or []:
+        try:
+            json.loads(c.get("arguments") or "{}")
+            if _raw_only(c.get("arguments")) is None:
+                continue
+        except (ValueError, TypeError):
+            pass
+        bad.append(c.get("name") or "?")
+    return bad
+
+
 def validate(tool, raw: str) -> tuple[dict | None, str]:
     """Parses and checks tool arguments against the schema; on failure returns a message that tells the model how to fix the call."""
     try:
@@ -233,6 +277,9 @@ def validate(tool, raw: str) -> tuple[dict | None, str]:
     if not isinstance(args, dict):
         return None, f"Аргументы {tool.name} должны быть JSON-объектом."
     props = tool.params or {}
+    if "raw" not in props and _raw_only(raw) is not None:
+        return None, (f"Аргументы {tool.name} не разобраны: JSON вызова сломан или оборван. Повтори вызов {tool.name} с корректным JSON; "
+                      "большой текст пиши частями.")
     args = {k: v for k, v in args.items() if not str(k).startswith("_") or k in props}  # undeclared "_..." flags (approvals) come from Mevin, never from the model
     missing = [k for k in tool.required or [] if args.get(k) in (None, "")]
     extra = [k for k in args if k not in props]
