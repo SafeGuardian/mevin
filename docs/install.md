@@ -74,10 +74,14 @@ cd mevin && git pull && sh install.sh     # keeps your settings and data
 systemctl --user restart mevin            # if it runs as a service
 ```
 
-On a server installed with `deploy/deploy-ssh.sh`, run the same script again. It installs the new version next to
+On a server installed with `deploy/deploy-ssh.sh`, run the same script again. It needs
+[slotswap](https://github.com/SafeGuardian/slotswap) 0.1.1 or newer on your machine (`pipx install git+https://github.com/SafeGuardian/slotswap`);
+the settings are in `deploy.toml`. It installs the new version next to
 the running one, waits until every running task finishes its current model step (up to `MEVIN_DRAIN_TIMEOUT`, 900 s),
 then restarts. The panel stays up while it waits. The ports belong to systemd (`mevin-web.socket`, `mevin-api.socket`),
 so new connections may queue during restart and drained tasks can resume. Existing connections may still disconnect; this is not a guarantee of zero downtime.
+If the new version does not answer on `http://127.0.0.1:8031/` within 90 s, the previous one is started again.
+`deploy/deploy-ssh.sh root@host rollback` goes back by hand, `status` shows both slots.
 
 ## After installation
 

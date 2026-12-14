@@ -1,0 +1,60 @@
+# Mevin on a Linux server with slotswap (https://github.com/SafeGuardian/slotswap):
+#   pipx install git+https://github.com/SafeGuardian/slotswap
+#   slotswap deploy root@host
+# deploy/deploy-ssh.sh wraps this and keeps the MEVIN_* settings.
+name = "mevin"
+include = ["mevin", "deploy", "pyproject.toml", "README.md"]
+exclude = ["__pycache__", "*.egg-info", "build"]
+prefix = "/opt/mevin"
+
+[hooks]
+# a slot installed by the old deploy-ssh.sh counts as a version to roll back to;
+# a new server gets a settings file with a fresh admin password
+before = ['''
+cur=$(readlink -f "$PREFIX/current" 2>/dev/null || true)
+if [ -n "$cur" ] && [ -x "$cur/venv/bin/mevin" ] && [ ! -f "$cur/.slotswap" ]; then
+  echo "version=legacy deployed=unknown" > "$cur/.slotswap"
+fi
+''', '''
+if [ ! -f "$ENV_FILE" ]; then
+  umask 077
+  printf "MEVIN_DATA=/var/lib/mevin\nMEVIN_PUBLIC_URL=http://127.0.0.1:8031\nMEVIN_ADMIN_PASSWORD=%s\nMEVIN_SECRET=%s\n" \
+    "$(openssl rand -base64 15 | tr -d '/+=')" "$(openssl rand -hex 32)" > "$ENV_FILE"
+fi
+''']
+
+[install]
+commands = [
+  "[ -x venv/bin/python ] || python3 -m venv venv",
+  "venv/bin/pip install -q --upgrade -c src/deploy/constraints.txt './src[all]'",
+  '''if [ -x venv/bin/playwright ]; then
+  if [ -d "$PREFIX/browsers" ]; then dep=""; else dep="--with-deps"; fi
+  PLAYWRIGHT_BROWSERS_PATH="$PREFIX/browsers" venv/bin/playwright install $dep chromium >/dev/null 2>&1 \
+    || echo "warning: browser download failed; the browser tools stay off until 'playwright install chromium' succeeds"
+fi''',
+]
+
+[service]
+description = "Mevin (web panel, API, phone and PC sync, background tasks)"
+exec = "{current}/venv/bin/mevin serve --host 127.0.0.1 --port 8031 --api-port 8030"
+user = "mevin"
+data = "/var/lib/mevin"
+data_env = ["MEVIN_DATA", "MIRAGE_DATA"]
+env_file = "/etc/mevin.env"
+environment = { MEVIN_BROWSERS = "{prefix}/browsers" }
+sockets = [
+  { name = "web", listen = "127.0.0.1:8031" },
+  { name = "api", listen = "127.0.0.1:8030" },
+]
+
+[drain]
+timeout = 900       # running tasks finish their current model step, then resume on the new version
+
+[health]
+url = "http://127.0.0.1:8031/"
+timeout = 90
+
+[backup]
+dir = "/var/backups"
+exclude = ["workspace", "vm"]
+keep = 0            # all archives stay, as with the old script; delete old ones by hand
