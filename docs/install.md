@@ -75,7 +75,7 @@ systemctl --user restart mevin            # if it runs as a service
 ```
 
 On a server installed with `deploy/deploy-ssh.sh`, run the same script again. It needs
-[slotswap](https://github.com/SafeGuardian/slotswap) on your machine (`pipx install git+https://github.com/SafeGuardian/slotswap`);
+[slotswap](https://github.com/SafeGuardian/slotswap) 0.1.1 or newer on your machine (`pipx install git+https://github.com/SafeGuardian/slotswap`);
 the settings are in `deploy.toml`. It installs the new version next to
 the running one, waits until every running task finishes its current model step (up to `MEVIN_DRAIN_TIMEOUT`, 900 s),
 then restarts. The panel stays up while it waits. The ports belong to systemd (`mevin-web.socket`, `mevin-api.socket`),
