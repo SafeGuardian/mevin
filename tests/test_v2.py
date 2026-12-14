@@ -1220,6 +1220,10 @@ def test_cut_tool_call_is_not_run_and_raw_wrapper_unwrapped(client, monkeypatch)
     nested = raw(json.dumps({"name": "fs_write", "args": {"path": "a.txt", "content": "x"}}))
     r = smart.unwrap_raw_calls({"tool_calls": [{"id": "1", "name": "fs_write", "arguments": nested}]})
     assert json.loads(r["tool_calls"][0]["arguments"]) == {"path": "a.txt", "content": "x"}
+    r = smart.unwrap_raw_calls({"tool_calls": [{"id": "1", "name": "kb_read", "arguments": raw(json.dumps({"name": "a.md"}))}]})
+    assert json.loads(r["tool_calls"][0]["arguments"]) == {"name": "a.md"}
+    other = raw(json.dumps({"name": "shell_exec", "args": {"command": "ls"}}))
+    assert smart.unwrap_raw_calls({"tool_calls": [{"id": "1", "name": "fs_write", "arguments": other}]})["tool_calls"][0]["arguments"] == other
     half = {"tool_calls": [{"id": "1", "name": "fs_write", "arguments": raw('{"name":"fs_write","args":{"path":"a.txt","content":"x')}], "finish": "length"}
     assert smart.cut_calls(smart.unwrap_raw_calls(half)) == ["fs_write"]
     assert smart.cut_calls({**half, "finish": "stop"}) == []
@@ -1253,6 +1257,7 @@ def test_cut_tool_call_is_not_run_and_raw_wrapper_unwrapped(client, monkeypatch)
 
 def test_small_window_compresses_before_answer_room_runs_out(client, monkeypatch):  # noqa: F811
     _setup()
+    main.store.save_settings({**main.store.settings(), "contextAuto": False, "contextChars": 16000})
     seen = []
 
     async def fake(settings, messages, tools, on_delta=None, reasoning_effort=None, temperature=None):
@@ -1270,7 +1275,7 @@ def test_small_window_compresses_before_answer_room_runs_out(client, monkeypatch
 
     async def go():
         c = main.store.create_chat()
-        main.runner.send(c["id"], "посмотри файлы")
+        main.runner.send(c["id"], "посмотри файлы " + "x" * 7000)
         await main.runner.tasks[c["id"]]
     asyncio.run(go())
     assert len(seen) >= 1

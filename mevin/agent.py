@@ -512,7 +512,7 @@ class Runner:
             a = json.loads(call["arguments"] or "{}")
         except ValueError:
             return call
-        if not isinstance(a, dict) or "command" not in a or a.get("server") in (True, "true") or a.get("vm") or a.get("secrets"):
+        if not isinstance(a, dict) or list(a) == ["raw"] or a.get("server") in (True, "true") or a.get("vm") or a.get("secrets"):
             return call
         from .remote import pcs
         cwd = smart.pc_cwd(str(a.get("cwd") or ""), (pcs(self.store).get(m) or {}).get("folder"))
@@ -1143,7 +1143,7 @@ class Runner:
                 compressed = False
                 win = llm.known_ctx(s)
                 # A small window also needs room for the answer: a file the model writes in a tool call is cut at the window's end.
-                tight = bool(win and last_in and last_in + min(6144, win // 6) > win)
+                tight = bool(win and last_in and last_in + min(6144, win // 6) > win and context_size(c["messages"]) > s["contextChars"] * 0.4)
                 if s.get("autoCompress", True) and (context_size(c["messages"]) > s["contextChars"] * 0.85 or tight):
                     compressed = await self.compress(chat_id, s["contextChars"])
                     last_in = 0

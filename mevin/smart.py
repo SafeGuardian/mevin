@@ -244,10 +244,8 @@ def unwrap_raw_calls(r: dict) -> dict:
             inner = None
         if isinstance(inner, dict):
             args = next((inner[k] for k in ("args", "arguments", "parameters") if isinstance(inner.get(k), dict)), None)
-            if args is not None and inner.get("name") in (None, c.get("name")):
-                inner = args
-            if "name" not in inner:
-                c = {**c, "arguments": json.dumps(inner, ensure_ascii=False)}
+            if args is None or inner.get("name") in (None, c.get("name")):
+                c = {**c, "arguments": json.dumps(inner if args is None else args, ensure_ascii=False)}
         out.append(c)
     return {**r, "tool_calls": out} if out else r
 
