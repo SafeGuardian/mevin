@@ -1124,16 +1124,19 @@ class Runner:
                     pr = smart.project_rules(Path(jroot) if jroot else self.store.workspace / project if project else None)
                     if pr:
                         sp += f"\n\n## Правила проекта {'(твой worktree)' if jroot else 'workspace/' + project} (из его AGENTS.md / CLAUDE.md — соблюдай их)\n{pr}"
+                notes = llm.has_cap(s, "prefix") and not speaker
                 if s.get("toolSelect", True):
+                    # A "prefix" model rereads the whole prompt whenever the tool list changes: there the selection is made once
+                    # and only grows by the tools the model calls or finds.
                     cur = next((x.get("title") for x in c.get("plan") or [] if x.get("status") == "in_progress"), None)
-                    if sel is None or cur != stage:
+                    if sel is None or (cur != stage and not notes):
                         stage = cur
                         fresh, rest = smart.select_tools(tools, c["messages"], c.get("plan"), earlier=c.get("usedTools") or ())
                         sel = [t for t in sel or [] if t in fresh] + [t for t in fresh if t not in (sel or [])]
                     used = smart.used_tools(c["messages"], c.get("usedTools"))
                     sel += [t for t in tools if (t.name in used or t.name in pinned) and t not in sel]  # a tool the model already called or found keeps its schema
                     specs = [t.spec() for t in sel]
-                    rest = [t for t in rest if t not in sel]
+                    rest = rest if notes else [t for t in rest if t not in sel]
                 full = sp + ("\n\n## Другие инструменты\nИх описание и параметры здесь не показаны: узнай через tool_search (names=[…] или query=…), потом вызывай. Имена: " + ", ".join(t.name for t in rest) if rest else "")
                 if not llm.has_vision(s) and (s.get("visionModel") or "").strip():
                     for um in [m for m in c["messages"] if m["role"] == "user" and m.get("images") and "imageText" not in m][-images.KEEP_SHOWN:]:
@@ -1145,7 +1148,6 @@ class Runner:
                             d = self.redact(d) if maximum(self.store) else d
                             self.set_msg(chat_id, um["id"], imageText=d)
                             um["imageText"] = d
-                notes = llm.has_cap(s, "prefix") and not speaker
                 hist = history(group_view(c["messages"], speaker) if speaker else c["messages"], s["contextChars"], llm.has_vision(s), self.store.root, notes)
                 step_s, extra = s, ""
                 pm = (s.get("plannerModel") or "").strip()
