@@ -243,7 +243,8 @@ def unwrap_raw_calls(r: dict) -> dict:
         except ValueError:
             inner = None
         if isinstance(inner, dict):
-            key = next((k for k in ("args", "arguments", "parameters") if k in inner), None)
+            key = next((k for k in ("args", "arguments", "parameters")
+                        if isinstance(inner.get(k), dict) or isinstance(inner.get(k), str) and inner[k].lstrip().startswith("{")), None)
             args = inner if key is None else inner[key]
             if isinstance(args, str):
                 try:
