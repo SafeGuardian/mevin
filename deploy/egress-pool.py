@@ -7,7 +7,7 @@ downloaded from --source lists, kept only if they reach a --check host over TLS,
 every --refresh seconds. Point clients at it with HTTPS_PROXY=http://127.0.0.1:1088.
 Standard library only, Python 3.11+.
 """
-import argparse, asyncio, ipaddress, json, os, re, socket, ssl, struct, time, urllib.request
+import argparse, asyncio, ipaddress, json, os, re, socket, ssl, struct, sys, time, urllib.request
 
 SOURCES = [
     "https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_proxies&protocol=socks5"
@@ -223,4 +223,6 @@ async def main():
 
 
 if __name__ == "__main__":
+    if sys.version_info < (3, 11):
+        sys.exit("egress-pool needs Python 3.11+ (StreamWriter.start_tls)")
     asyncio.run(main())
