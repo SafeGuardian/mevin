@@ -1099,7 +1099,7 @@ class Runner:
             if top and (s.get("plannerModel") or "").strip():
                 await self._plan_first(chat_id, s)
             deadline = time.time() + 60 * float(s.get("maxRunMinutes") or 0) if s.get("maxRunMinutes") else None
-            if inference.enabled(s):
+            if inference.enabled(s) and not llm.has_cap(s, "prefix"):  # with a prompt cache only the new tail is read, whatever the history size
                 s = {**s, "contextChars": inference.context_chars(s, self.store.usage())}
             for _ in range(int(s.get("maxSteps", 30)) if not task_title else max(int(s.get("maxSteps", 30)), 60)):
                 if self.draining and depth == 0 and chat_id not in self.callbacks:
