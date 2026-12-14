@@ -5,6 +5,7 @@ import os
 import shutil
 import re
 import signal
+import threading
 import time
 from pathlib import Path
 
@@ -208,8 +209,10 @@ class Shells:
             return False
         try:  # the sandbox (unshare and its PID 1) ignores SIGTERM
             asyncio.get_running_loop().call_later(KILL_AFTER, _killpg, p)
-        except RuntimeError:
-            pass
+        except RuntimeError:  # a sync API handler runs in a worker thread without a loop
+            t = threading.Timer(KILL_AFTER, _killpg, (p,))
+            t.daemon = True
+            t.start()
         return True
 
     def delete(self, sid: str):
