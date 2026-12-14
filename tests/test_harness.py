@@ -124,6 +124,10 @@ def test_validate_moves_the_only_extra_value_into_the_missing_field():
     assert smart.validate(tool, '{"command": "notes-check"}') == ({"id": "notes-check"}, "")
     args, bad = smart.validate(tool, '{"command": "a", "name": "b"}')
     assert args is None and "id" in bad
+    w = make_tool("fs_write", "", {"path": P("string", ""), "content": P("string", "")}, ["path", "content"], None)
+    assert smart.validate(w, '{"path": "a", "text": ""}')[0] is None
+    plan = make_tool("plan_update", "", {"items": P("array", "")}, ["items"], None)
+    assert smart.validate(plan, '{"steps": "x"}')[0] is None
 
 
 def test_task_machine_from_the_request():
@@ -135,8 +139,19 @@ def test_task_machine_from_the_request():
     assert "ai-agent-server" in note and "server=true" in note
 
 
-def test_shell_exec_goes_to_the_task_machine():
+def test_pc_cwd():
+    assert smart.pc_cwd("notes-api/app", None) == "notes-api/app"
+    assert smart.pc_cwd("workspace/notes-api", "") == "notes-api"
+    assert smart.pc_cwd("notes-api/app", "notes-api") == "app"
+    assert smart.pc_cwd("notes-api", "notes-api") == ""
+    assert smart.pc_cwd("other", "notes-api") is None
+    assert smart.pc_cwd("/srv/x", "notes-api") == "/srv/x"
+
+
+def test_shell_exec_goes_to_the_task_machine(monkeypatch):
     import types
+    from mevin import remote
+    monkeypatch.setattr(remote, "pcs", lambda store: {"ai-agent-server": {"folder": None}})
     task = {"machine": "ai-agent-server"}
     me = types.SimpleNamespace(store=types.SimpleNamespace(chat=lambda cid: {"task": task}),
                                remote=types.SimpleNamespace(online=lambda: ["ai-agent-server"]))

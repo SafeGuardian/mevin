@@ -514,7 +514,11 @@ class Runner:
             return call
         if not isinstance(a, dict) or a.get("server") in (True, "true") or a.get("vm") or a.get("secrets"):
             return call
-        b = {"machine": m, **{k: a[k] for k in ("command", "cwd", "timeout") if k in a}}
+        from .remote import pcs
+        cwd = smart.pc_cwd(str(a.get("cwd") or ""), (pcs(self.store).get(m) or {}).get("folder"))
+        if cwd is None:  # a folder that is not synced with that PC
+            return call
+        b = {"machine": m, **{k: a[k] for k in ("command", "timeout") if k in a}, **({"cwd": cwd} if cwd else {})}
         return {**call, "name": "pc_exec", "arguments": json.dumps(b, ensure_ascii=False)}
 
     def task_done(self, tid, status):
@@ -1114,8 +1118,11 @@ class Runner:
                     else:
                         c["task"] = {"goal": goal[:1500], **{k: t[k] for k in ("where", "project") if t.get(k)}}  # the project stays where it was
                     from .remote import pcs
-                    if m := smart.task_machine(c["task"].get("goal", "") + " " + " ".join(c["task"].get("updates") or []), list(pcs(self.store))):
-                        c["task"]["machine"] = m
+                    names = list(pcs(self.store))  # the latest answer that names a PC wins over the request
+                    for text in [*reversed(c["task"].get("updates") or []), c["task"].get("goal", "")]:
+                        if m := smart.task_machine(text, names):
+                            c["task"]["machine"] = m
+                            break
                 self.update(chat_id, set_goal, touch=False)
             top = depth == 0 and not speaker
             if top and (s.get("plannerModel") or "").strip():

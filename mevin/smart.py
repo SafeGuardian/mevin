@@ -209,6 +209,21 @@ def task_machine(goal: str, names) -> str:
     return max(found, key=len) if found else ""
 
 
+def pc_cwd(cwd: str, folder) -> str | None:
+    """A server workspace folder as the PC sees it, None when that PC does not have it.
+    folder: the workspace subfolder synced with the PC ("" the whole workspace, None no sync)."""
+    cwd = (cwd or "").strip()
+    if cwd.startswith(("/", "~")) or folder is None:
+        return cwd
+    cwd = re.sub(r"^(\./)?(workspace/)?", "", cwd).rstrip("/")
+    f = folder.strip("/")
+    if not f:
+        return cwd
+    if cwd == f or cwd.startswith(f + "/"):
+        return cwd[len(f) + 1:]
+    return None
+
+
 def validate(tool, raw: str) -> tuple[dict | None, str]:
     """Parses and checks tool arguments against the schema; on failure returns a message that tells the model how to fix the call."""
     try:
@@ -221,7 +236,9 @@ def validate(tool, raw: str) -> tuple[dict | None, str]:
     args = {k: v for k, v in args.items() if not str(k).startswith("_") or k in props}  # undeclared "_..." flags (approvals) come from Mevin, never from the model
     missing = [k for k in tool.required or [] if args.get(k) in (None, "")]
     extra = [k for k in args if k not in props]
-    if len(missing) == 1 and len(extra) == 1 and isinstance(args[extra[0]], (str, int, float)) and not isinstance(args[extra[0]], bool):
+    v = args[extra[0]] if len(extra) == 1 else None
+    if len(missing) == 1 and (props.get(missing[0]) or {}).get("type", "string") in ("string", "integer", "number") \
+            and isinstance(v, (str, int, float)) and not isinstance(v, bool) and v != "":
         args[missing[0]] = args.pop(extra[0])  # {"command": "x"} for shell_kill(id): the only value it gave is the one it lacks
         missing = []
     if missing:
