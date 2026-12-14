@@ -333,7 +333,7 @@ def compress_cut(msgs: list, frm: int, keep: int) -> int | None:
     size, cut = 0, len(msgs)
     for i in range(len(msgs) - 1, frm, -1):
         m = msgs[i]
-        size += len(m.get("content", "")) + len(m.get("toolArgs") or "")
+        size += len(m.get("content", "")) + len(m.get("toolArgs") or "") + len(m.get("stateNote") or "")
         if m["role"] in ("user", "assistant") and not m.get("streaming"):
             cut = i
         if size >= keep and cut == i:
@@ -872,6 +872,8 @@ class Runner:
         part = [m for m in msgs[frm:cut] if m["role"] in ("summary", "user", "assistant", "tool")]
         if not any(m["role"] != "summary" for m in part):
             return False
+        if sum(len(m.get("content") or "") + len(m.get("stateNote") or "") for m in part) < s["contextChars"] * 0.2:
+            return False  # a summary would be about as long as what it replaces
         last_user = next((m for m in reversed(msgs) if m["role"] == "user"), None)
         carry = msgs.index(last_user) < cut if last_user else False
         transcript = "\n\n".join(f"[{m['role']}{(' ' + m.get('toolName', '')) if m['role'] == 'tool' else ''}] {m.get('content', '')[:4000]}" for m in part)
@@ -1116,6 +1118,13 @@ class Runner:
                 # The system prompt and tool list stay byte-identical between steps (the model server reuses its prompt cache);
                 # they are rebuilt only after compression or when the plan moves to another step. Volatile state goes to the tail.
                 project = jroot or (c.get("task") or {}).get("project") or ""
+                notes = llm.has_cap(s, "prefix") and not speaker
+                late_rules = ""
+                if notes and sp is not None and not compressed and project != sp_project:
+                    # a "prefix" model would reread the whole prompt for a new system prompt: the new project's rules go into the note once
+                    sp_project = project
+                    pr = smart.project_rules(self.store.workspace / project) if project else ""
+                    late_rules = f"Правила проекта workspace/{project} (из его AGENTS.md / CLAUDE.md — соблюдай их):\n{pr}" if pr else ""
                 if sp is None or compressed or project != sp_project:
                     sp = system_prompt(self.store, set(by), mnames, task_title, prof, group, speaker, focus=focus or smart.recent_text(c["messages"]))
                     if MESSAGE in by:
@@ -1124,7 +1133,6 @@ class Runner:
                     pr = smart.project_rules(Path(jroot) if jroot else self.store.workspace / project if project else None)
                     if pr:
                         sp += f"\n\n## Правила проекта {'(твой worktree)' if jroot else 'workspace/' + project} (из его AGENTS.md / CLAUDE.md — соблюдай их)\n{pr}"
-                notes = llm.has_cap(s, "prefix") and not speaker
                 if s.get("toolSelect", True):
                     # A "prefix" model rereads the whole prompt whenever the tool list changes: there the selection is made once
                     # and only grows by the tools the model calls or finds.
@@ -1164,6 +1172,8 @@ class Runner:
                     extra = (extra + "\n" + hint).strip() if hint else extra
                 if s.get("situationHints", True):
                     extra = "\n".join([extra, *smart.situation(c["messages"], c.get("plan"), MESSAGE in by)]).strip()
+                if late_rules:
+                    extra = (extra + "\n" + late_rules).strip()
                 sa = max((i for i, m in enumerate(c["messages"]) if m["role"] in ("summary", "user")), default=0)
                 brief = notes and any(m.get("stateNote") for m in c["messages"][sa:])  # a full note once per request
                 note = smart.state_note(c.get("plan"), c.get("planTips") or "", context_size(c["messages"]), s["contextChars"], extra, c.get("task"), brief)

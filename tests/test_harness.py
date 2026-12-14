@@ -1,3 +1,6 @@
+import json
+
+from mevin import agent
 from mevin import smart
 from mevin.tools import P, make_tool
 
@@ -76,4 +79,26 @@ def test_brief_state_note_for_prefix_models():
     assert "Шаг 1 из 2" in short and "boom" in short and "hint" in short and "run_checks" in short
     assert len(short) < len(full) // 3
     pending = [{"title": "x", "status": "pending"}, {"title": "y", "status": "pending"}]
-    assert "План:" in smart.state_note(pending, "", 0, 100000, "", {}, brief=True)
+    assert "Следующий шаг 1 из 2: x" in smart.state_note(pending, "", 0, 100000, "", {}, brief=True)
+
+
+def test_brief_note_without_step_shows_only_next_step():
+    plan = [{"title": "a", "status": "done"}, {"title": "b" * 200, "status": "pending"}, {"title": "c", "status": "pending"}]
+    short = smart.state_note(plan, "", 0, 100000, "", {"goal": "g"}, brief=True)
+    assert "План:" not in short and "Следующий шаг 2 из 3" in short and "- [pending] c" not in short
+
+
+def test_stale_failures_expire_and_file_path_is_not_a_folder():
+    t = smart.task_state({}, "shell_exec", '{"command": "cat x"}', "DONE", "exit 1 no such file")
+    assert t["failed"]
+    for i in range(3):
+        t = smart.task_state(t, "pc_exec", json.dumps({"machine": "m", "command": f"ls {i}"}), "DONE", "exit 0")
+    assert t["failed"] == []
+    t = smart.task_state(t, "view_image", json.dumps({"machine": "m", "path": "proj/design/ref.jpg"}), "DONE", "ok")
+    assert t["where"]["path"] == "proj/design"
+
+
+def test_compress_cut_counts_state_notes():
+    msgs = [{"role": "user", "content": "u"}] + [m for i in range(6) for m in (
+        {"role": "assistant", "content": ""}, {"role": "tool", "content": "x" * 100, "stateNote": "n" * 2000})]
+    assert agent.compress_cut(msgs, 0, 4000) >= 9

@@ -342,8 +342,11 @@ def state_note(plan: list | None, tips: str, used: int, budget: int, extra: str 
     if plan:
         if plan_step(plan):
             out.append(plan_step(plan))
-        if not brief or not plan_step(plan):
+        nxt = next((i for i, x in enumerate(plan) if x.get("status") != "done"), None)
+        if not brief:
             out += ["План:", "\n".join(f"- [{x.get('status')}] {x.get('title')}" for x in plan)]
+        elif not plan_step(plan) and nxt is not None:
+            out.append(f"Следующий шаг {nxt + 1} из {len(plan)}: {plan[nxt].get('title', '')} (отметь его in_progress через plan_update)")
         if tips and not brief:
             out.append(f"Советы планировщика: {tips}")
     if task.get("where"):
@@ -507,7 +510,10 @@ def task_state(task: dict | None, name: str, args: str, status: str, text: str) 
     except (TypeError, ValueError):
         d = {}
     if isinstance(d, dict) and d.get("machine") and status == "DONE":
-        t["where"] = {"machine": str(d["machine"])[:60], "path": str(d.get("path") or d.get("cwd") or (t.get("where") or {}).get("path") or "")[:200]}
+        path = str(d.get("cwd") or d.get("path") or "")
+        if path and not d.get("cwd") and re.search(r"\.\w{1,5}$", path):
+            path = path.rsplit("/", 1)[0] if "/" in path else ""  # a file: its folder is where the work goes on
+        t["where"] = {"machine": str(d["machine"])[:60], "path": (path or (t.get("where") or {}).get("path") or "")[:200]}
     if isinstance(d, dict) and status == "DONE":
         _code_state(t, name, d, text or "")
         if project_of(t, name, d):
@@ -521,7 +527,11 @@ def task_state(task: dict | None, name: str, args: str, status: str, text: str) 
         if len(t["facts"]) > 13:
             t["facts"] = t["facts"][:3] + t["facts"][-10:]  # the first results (setup, paths) matter for the whole task
         t["failed"] = [f for f in t.get("failed") or [] if not f.startswith(f"{name}({a})")]
+        t["ok_run"] = t.get("ok_run", 0) + 1
+        if t["ok_run"] >= 3:
+            t["failed"] = []  # three good steps in a row: the model has moved past those errors
     elif status == "ERROR":
+        t["ok_run"] = 0
         t["facts"] = [f for f in t.get("facts") or [] if not f.startswith(f"{name}({a})")]
         t["failed"] = ([f for f in t.get("failed") or [] if not f.startswith(f"{name}({a})")] + [f"{name}({a}) → {head}"])[-4:]
     return t
