@@ -43,8 +43,8 @@ async def via_socks(hp: str, host: str, port: int, t: float):
         rep = await asyncio.wait_for(r.readexactly(4), t)
         if rep[1] != 0:
             raise OSError(f"socks reply {rep[1]}")
-        n = {1: 4, 4: 16}.get(rep[3]) or (await r.readexactly(1))[0]
-        await r.readexactly(n + 2)
+        n = {1: 4, 4: 16}.get(rep[3]) or (await asyncio.wait_for(r.readexactly(1), t))[0]
+        await asyncio.wait_for(r.readexactly(n + 2), t)
         return r, w
     except BaseException:
         w.close()
