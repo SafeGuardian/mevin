@@ -460,6 +460,7 @@ def task_items(text: str) -> list:
     return [re.sub(r"\s+", " ", m.group(1)).strip()[:300] for m in re.finditer(r"(?m)^\s*\d{1,2}[.)]\s+(\S.*)$", text or "")][:15]
 
 
+_WRITE_FAILED = ("Ошибка", "Не найдено", "Фрагмент old", "Укажи ", "Патч не применён")
 _SHELL_WRITE = re.compile(r"(?:>>?|\btee(?:\s+-a)?)\s*['\"]?((?:/|~|\.|\w)[\w./~-]*\.\w{1,8})\b")
 
 
@@ -467,7 +468,7 @@ def changed_files(messages: list) -> list:
     """Files the journal shows as written, with the machine: the critic matches the report's claims against them."""
     out = {}
     for m in messages:
-        if m.get("role") != "tool" or m.get("toolStatus") != "DONE":
+        if m.get("role") != "tool" or m.get("toolStatus") != "DONE" or (m.get("content") or "").startswith(_WRITE_FAILED):
             continue
         try:
             a = json.loads(m.get("toolArgs") or "{}")
@@ -495,7 +496,8 @@ def required_views(text: str) -> list:
     """Window widths the request asks to look at in a screenshot ("390 px", "1440×900")."""
     if not re.search(r"скриншот|screenshot|окн|viewport|ширин", text or "", re.I):
         return []
-    ws = {int(m.group(1)) for m in re.finditer(r"(?<!\d)(\d{3,4})\s*(?:[×xх]\s*\d{3,4}|px\b|пикс)", text, re.I)}
+    ws = {int(m.group(1)) for m in re.finditer(r"(?<!\d)(\d{3,4})\s*(?:[×xх]\s*\d{3,4}|px\b|пикс)", text, re.I)
+          if not re.search(r"(?:высот|height)\D{0,12}$", text[max(0, m.start() - 20):m.start()], re.I)}
     return sorted(w for w in ws if 240 <= w <= 3840)
 
 

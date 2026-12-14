@@ -1179,6 +1179,9 @@ def test_task_items_files_and_views():
     assert smart.changed_files(ms) == ["app/static/app.js (сервер)", "notes/a.md (pc1)", "README.md (сервер)"]
     miss = smart.views_missing(req, ms)
     assert len(miss) == 1 and "1440" in miss[0]
+    assert smart.required_views("Скриншот: ширина 390 px, высота 844 px") == [390]
+    assert smart.changed_files([tool("fs_edit", {"path": "a.py"}, "Фрагмент old не найден в файле"),
+                                tool("apply_patch", {"patch": "+++ b/b.py\n"}, "Патч не применён, ни один файл не изменён. x")]) == []
 
 
 def test_critic_judges_resumed_run_by_whole_task(client, monkeypatch):  # noqa: F811
@@ -1200,7 +1203,11 @@ def test_critic_judges_resumed_run_by_whole_task(client, monkeypatch):  # noqa: 
         await main.runner.tasks[c["id"]]
         main.runner.start(c["id"])  # as after a restart: no new message
         await main.runner.tasks[c["id"]]
+        n["k"] = 2  # an answer to the agent's question, then one more call: still judged with the earlier work
+        main.runner.update(c["id"], lambda x: x.update(waiting={"question": "Проверить линтер?"}))
+        main.runner.send(c["id"], "да, и ещё проверь линтер")
+        await main.runner.tasks[c["id"]]
     asyncio.run(go())
-    assert len(prompts) == 2
+    assert len(prompts) == 3
     assert "## Пункты задания (проверь каждый)\n1. собери проект\n2. проверь тесты" in prompts[1]
     assert prompts[1].count("- fs_list(") == 6
