@@ -295,9 +295,10 @@ def fold(out: list, keep: int = 6, chunk: int = 6, limit: int = 600) -> list:
     n = max(0, (len(idx) - keep) // chunk * chunk)
     for i in idx[:n]:
         c = out[i].get("content") or ""
+        c, sep, note = c.partition("\n\n[Состояние — служебная заметка")  # a saved state note (project rules too) stays whole
         if len(c) > limit:
             head = c[:limit // 2].rstrip()
-            out[i] = {**out[i], "content": f"{head}\n[…свёрнуто, было {len(c)} символов; если нужно — вызови инструмент снова]"}
+            out[i] = {**out[i], "content": f"{head}\n[…свёрнуто, было {len(c)} символов; если нужно — вызови инструмент снова]" + sep + note}
     return out
 
 
