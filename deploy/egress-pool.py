@@ -69,16 +69,18 @@ class Pool:
         except (OSError, ValueError):
             pass
 
-    def routes(self, host):
+    def routes(self, host, port):
         now = time.time()
-        rs = ["direct"] + self.a.upstream + sorted(self.good, key=self.good.get)
+        rs = ["direct"] + self.a.upstream
+        if port == 443:  # public proxies only carry TLS: their operators must not read plaintext requests
+            rs += sorted(self.good, key=self.good.get)
         return [x for x in rs if self.bad.get((x, host), 0) < now][: 2 + len(self.a.upstream) + 4]
 
     async def open(self, host: str, port: int):
         if local(host):
             return await asyncio.wait_for(asyncio.open_connection(host, port), 10)
         err = None
-        for x in self.routes(host):
+        for x in self.routes(host, port):
             try:
                 if x == "direct":
                     c = await asyncio.wait_for(asyncio.open_connection(host, port), 4)
