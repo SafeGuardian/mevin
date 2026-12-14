@@ -213,8 +213,8 @@ def pc_cwd(cwd: str, folder) -> str | None:
     """A server workspace folder as the PC sees it, None when that PC does not have it.
     folder: the workspace subfolder synced with the PC ("" the whole workspace, None no sync)."""
     cwd = (cwd or "").strip()
-    if cwd.startswith(("/", "~")) or folder is None:
-        return cwd
+    if not cwd or cwd.startswith(("/", "~", "\\")) or re.match(r"[A-Za-z]:[\\/]", cwd) or folder is None:
+        return cwd  # the PC's own default folder, or a path on the PC
     cwd = re.sub(r"^(\./)?(workspace/)?", "", cwd).rstrip("/")
     f = folder.strip("/")
     if not f:

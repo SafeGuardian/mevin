@@ -146,6 +146,8 @@ def test_pc_cwd():
     assert smart.pc_cwd("notes-api", "notes-api") == ""
     assert smart.pc_cwd("other", "notes-api") is None
     assert smart.pc_cwd("/srv/x", "notes-api") == "/srv/x"
+    assert smart.pc_cwd("", "notes-api") == ""
+    assert smart.pc_cwd("C:\\work\\x", "notes-api") == "C:\\work\\x"
 
 
 def test_shell_exec_goes_to_the_task_machine(monkeypatch):
