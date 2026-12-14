@@ -149,3 +149,20 @@ def test_onboarding_and_endpoint_check(client):
     assert "classic" in client.get("/api/me").json()
     with pytest.raises(llm.LlmError, match="не настроена"):
         asyncio.run(llm.chat(client.get("/api/settings").json(), [{"role": "user", "content": "q"}], []))
+
+
+def test_shells_close_kills_a_shell_that_ignores_sigterm(tmp_path, monkeypatch):
+    import asyncio
+    import types
+
+    from mevin import shells
+    monkeypatch.setattr(shells, "KILL_AFTER", 0.5)
+    sh = shells.Shells(types.SimpleNamespace(root=tmp_path, workspace=tmp_path, files_dir=tmp_path))
+
+    async def go():
+        m = await sh.start("stubborn", "trap '' TERM; sleep 30", tmp_path, None)
+        await asyncio.sleep(0.3)
+        sh.close()
+        return types.SimpleNamespace(pid=m["pid"])
+    p = asyncio.run(go())
+    assert not shells._alive(p)
