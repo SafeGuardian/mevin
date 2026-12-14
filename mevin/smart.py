@@ -203,6 +203,12 @@ def project_rules(root: Path | None, limit: int = 8000) -> str:
     return ""
 
 
+def task_machine(goal: str, names) -> str:
+    """The user's computer the request names ("на машине ai-agent-server"), or "": its commands go there by default."""
+    found = [n for n in names or [] if len(n) >= 3 and re.search(rf"(?<![\w.-]){re.escape(n)}(?![\w-])", goal or "", re.I)]
+    return max(found, key=len) if found else ""
+
+
 def validate(tool, raw: str) -> tuple[dict | None, str]:
     """Parses and checks tool arguments against the schema; on failure returns a message that tells the model how to fix the call."""
     try:
@@ -214,6 +220,10 @@ def validate(tool, raw: str) -> tuple[dict | None, str]:
     props = tool.params or {}
     args = {k: v for k, v in args.items() if not str(k).startswith("_") or k in props}  # undeclared "_..." flags (approvals) come from Mevin, never from the model
     missing = [k for k in tool.required or [] if args.get(k) in (None, "")]
+    extra = [k for k in args if k not in props]
+    if len(missing) == 1 and len(extra) == 1 and isinstance(args[extra[0]], (str, int, float)) and not isinstance(args[extra[0]], bool):
+        args[missing[0]] = args.pop(extra[0])  # {"command": "x"} for shell_kill(id): the only value it gave is the one it lacks
+        missing = []
     if missing:
         sch = ", ".join(f"{k} ({v.get('type', '?')}{', обязательно' if k in (tool.required or []) else ''})" for k, v in props.items())
         return None, f"Не хватает обязательных полей: {', '.join(missing)}. Поля {tool.name}: {sch}. Повтори вызов со всеми полями."
@@ -335,7 +345,7 @@ def state_note(plan: list | None, tips: str, used: int, budget: int, extra: str 
     brief: a "prefix" model keeps every note in its history, so after the first one the goal, the whole plan,
     the tips and the facts (all already in the history) are left out and the history does not fill up with them."""
     task = task or {}
-    if not plan and not extra and not any(task.get(k) for k in ("facts", "failed", "where", "checks", "dirty", "tests_touched")) and used < budget * 0.5:
+    if not plan and not extra and not any(task.get(k) for k in ("facts", "failed", "where", "machine", "checks", "dirty", "tests_touched")) and used < budget * 0.5:
         return ""
     out = ["[Состояние — служебная заметка, не от пользователя]", f"Сейчас {datetime.now().strftime('%H:%M')}. Контекст занят на {min(99, used * 100 // max(1, budget))}%"
            + (" — скоро будет сжатие: держи важное в плане (plan_update)." if used > budget * 0.7 else ".")]
@@ -353,6 +363,9 @@ def state_note(plan: list | None, tips: str, used: int, budget: int, extra: str 
             out.append(f"Следующий шаг {nxt + 1} из {len(plan)}: {plan[nxt].get('title', '')} (отметь его in_progress через plan_update)")
         if tips and not brief:
             out.append(f"Советы планировщика: {tips}")
+    if task.get("machine"):
+        out.append(f"Машина задачи: «{task['machine']}». shell_exec выполняется на ней (через pc_exec), пока она в сети; "
+                   "на сервере — shell_exec с server=true.")
     if task.get("where"):
         w = task["where"]
         out.append(f"Работа идёт на компьютере пользователя «{w['machine']}»" + (f", папка {w['path']}" if w.get("path") else "")

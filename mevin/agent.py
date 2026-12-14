@@ -503,6 +503,20 @@ class Runner:
             if w.get("shell") == sid:
                 self._wake_due(cid, w)
 
+    def _on_task_machine(self, chat_id, call, by):
+        """shell_exec goes to the computer the request named (pc_exec there) while it is online, unless server=true."""
+        m = ((self.store.chat(chat_id) or {}).get("task") or {}).get("machine")
+        if not m or call["name"] != "shell_exec" or "pc_exec" not in by or m not in self.remote.online():
+            return call
+        try:
+            a = json.loads(call["arguments"] or "{}")
+        except ValueError:
+            return call
+        if not isinstance(a, dict) or a.get("server") in (True, "true") or a.get("vm") or a.get("secrets"):
+            return call
+        b = {"machine": m, **{k: a[k] for k in ("command", "cwd", "timeout") if k in a}}
+        return {**call, "name": "pc_exec", "arguments": json.dumps(b, ensure_ascii=False)}
+
     def task_done(self, tid, status):
         self.task_finished[tid] = (now_ms(), status)
         for cid, w in self._waits().items():
@@ -1099,6 +1113,9 @@ class Runner:
                         c["task"] = {**t, "updates": ((t.get("updates") or []) + [goal[:500]])[-3:]}
                     else:
                         c["task"] = {"goal": goal[:1500], **{k: t[k] for k in ("where", "project") if t.get(k)}}  # the project stays where it was
+                    from .remote import pcs
+                    if m := smart.task_machine(c["task"].get("goal", "") + " " + " ".join(c["task"].get("updates") or []), list(pcs(self.store))):
+                        c["task"]["machine"] = m
                 self.update(chat_id, set_goal, touch=False)
             top = depth == 0 and not speaker
             if top and (s.get("plannerModel") or "").strip():
@@ -1304,6 +1321,7 @@ class Runner:
                             continue
                     return last
                 async def run_call(call):
+                    call = self._on_task_machine(chat_id, call, by)
                     started = time.monotonic()
                     tm = msg("tool", by[call["name"]].description[:60] if call["name"] in by else call["name"], toolCallId=call["id"], toolName=call["name"], toolArgs=call["arguments"], toolStatus="RUNNING")
                     self.update(chat_id, lambda c: c["messages"].append(tm))

@@ -116,3 +116,34 @@ def test_fold_waits_for_long_history_with_prompt_cache():
     assert all("свёрнуто" not in m["content"] for m in smart.fold([dict(m) for m in out], after=50_000))
     assert "свёрнуто" in smart.fold([dict(m) for m in out], after=10_000)[0]["content"]
     assert "свёрнуто" in smart.fold([dict(m) for m in out])[0]["content"]
+
+
+def test_validate_moves_the_only_extra_value_into_the_missing_field():
+    from mevin.tools import P, make_tool
+    tool = make_tool("shell_kill", "", {"id": P("string", "")}, ["id"], None)
+    assert smart.validate(tool, '{"command": "notes-check"}') == ({"id": "notes-check"}, "")
+    args, bad = smart.validate(tool, '{"command": "a", "name": "b"}')
+    assert args is None and "id" in bad
+
+
+def test_task_machine_from_the_request():
+    names = ["ai-agent-server", "ai", "laptop"]
+    assert smart.task_machine("Запуск на машине ai-agent-server, порт 8077", names) == "ai-agent-server"
+    assert smart.task_machine("Сделай на LAPTOP", names) == "laptop"
+    assert smart.task_machine("ai-agent-server-2 и laptops", names) == ""
+    note = smart.state_note(None, "", 0, 1000, task={"machine": "ai-agent-server"})
+    assert "ai-agent-server" in note and "server=true" in note
+
+
+def test_shell_exec_goes_to_the_task_machine():
+    import types
+    task = {"machine": "ai-agent-server"}
+    me = types.SimpleNamespace(store=types.SimpleNamespace(chat=lambda cid: {"task": task}),
+                               remote=types.SimpleNamespace(online=lambda: ["ai-agent-server"]))
+    by = {"shell_exec": 1, "pc_exec": 1}
+    go = lambda a: agent.Runner._on_task_machine(me, "c", {"id": "1", "name": "shell_exec", "arguments": json.dumps(a)}, by)
+    c = go({"command": "pytest", "cwd": "notes-api"})
+    assert c["name"] == "pc_exec" and json.loads(c["arguments"]) == {"machine": "ai-agent-server", "command": "pytest", "cwd": "notes-api"}
+    assert go({"command": "ls", "server": True})["name"] == "shell_exec"
+    me.remote.online = lambda: []
+    assert go({"command": "ls"})["name"] == "shell_exec"
