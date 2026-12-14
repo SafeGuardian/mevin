@@ -430,7 +430,10 @@ def add_lessons(cur: str, new: list, limit: int = 12000) -> str:
 
 CRITIC_SYSTEM = ("Ты строгий проверяющий. Тебе дают задачу пользователя, план, журнал действий агента и его итоговый ответ. "
                  "Реши, выполнена ли задача полностью по каждому требованию: файлы реально созданы, команды реально запускались и прошли, "
-                 "ничего не придумано. Ответь только JSON: {\"done\": true|false, \"missing\": [\"что конкретно не сделано или не проверено\", ...]}.")
+                 "ничего не придумано. Если в задаче есть нумерованные пункты, проверь каждый по журналу: невыполненный или не подтверждённый "
+                 "журналом пункт добавь в missing с номером («п. 6: …»). Сверь итоговый ответ с журналом и списком изменённых файлов: "
+                 "если ответ утверждает то, чего в журнале нет (файл, эндпоинт, проверку, скриншот, запуск), добавь в missing «отчёт: …». "
+                 "Ответь только JSON: {\"done\": true|false, \"missing\": [\"что конкретно не сделано или не проверено\", ...]}.")
 PLANNER_SYSTEM = ("Ты планировщик для агента-исполнителя (маленькой модели). Разбей задачу пользователя на 3–10 конкретных проверяемых шагов "
                   "в порядке выполнения; в каждом шаге — что сделать и как проверить. Учитывай инструменты: fs_write/fs_edit/fs_read, shell_exec, git, plan_update. "
                   "Ответь только JSON: {\"steps\": [\"шаг\", ...], \"tips\": \"1–3 коротких совета исполнителю\"}.")
@@ -450,6 +453,61 @@ def journal(messages: list, limit: int = 40) -> str:
             c = c if len(c) <= 500 else c[:150] + " … " + c[-350:]
             out.append(f"- {m.get('toolName')}({(m.get('toolArgs') or '')[:160]}) → {m.get('toolStatus')}: {c}")
     return "\n".join(out[-limit:]) or "(инструменты не вызывались)"
+
+
+def task_items(text: str) -> list:
+    """The numbered items of a request ("1. …", "2) …"): the critic checks each of them, not only the plan."""
+    return [re.sub(r"\s+", " ", m.group(1)).strip()[:300] for m in re.finditer(r"(?m)^\s*\d{1,2}[.)]\s+(\S.*)$", text or "")][:15]
+
+
+_SHELL_WRITE = re.compile(r"(?:>>?|\btee(?:\s+-a)?)\s*['\"]?((?:/|~|\.|\w)[\w./~-]*\.\w{1,8})\b")
+
+
+def changed_files(messages: list) -> list:
+    """Files the journal shows as written, with the machine: the critic matches the report's claims against them."""
+    out = {}
+    for m in messages:
+        if m.get("role") != "tool" or m.get("toolStatus") != "DONE":
+            continue
+        try:
+            a = json.loads(m.get("toolArgs") or "{}")
+        except ValueError:
+            continue
+        if not isinstance(a, dict):
+            continue
+        n = m.get("toolName") or ""
+        if n in ("fs_write", "fs_edit"):
+            paths = [a.get("path")]
+        elif n == "apply_patch":
+            paths = re.findall(r"(?m)^\+\+\+ (?:b/)?(\S+)", a.get("patch") or "")
+        elif n in ("shell_exec", "pc_exec"):
+            paths = _SHELL_WRITE.findall(a.get("command") or "")
+        else:
+            continue
+        for f in paths:
+            if f and not str(f).startswith(("/dev/", "/tmp/", "/proc/")):
+                out.pop(f, None)
+                out[f] = a.get("machine") or "сервер"
+    return [f"{f} ({w})" for f, w in list(out.items())[-40:]]
+
+
+def required_views(text: str) -> list:
+    """Window widths the request asks to look at in a screenshot ("390 px", "1440×900")."""
+    if not re.search(r"скриншот|screenshot|окн|viewport|ширин", text or "", re.I):
+        return []
+    ws = {int(m.group(1)) for m in re.finditer(r"(?<!\d)(\d{3,4})\s*(?:[×xх]\s*\d{3,4}|px\b|пикс)", text, re.I)}
+    return sorted(w for w in ws if 240 <= w <= 3840)
+
+
+def views_missing(text: str, messages: list) -> list:
+    """Widths the request names but no screenshot of this task was taken at: checked without the critic."""
+    seen = set()
+    for m in messages:
+        if m.get("role") == "tool" and m.get("toolName") == "browser_screenshot" and m.get("toolStatus") == "DONE":
+            w = re.search(r"\((\d+)×\d+\)", m.get("content") or "")
+            seen.add(int(w.group(1)) if w else 1280)
+    return [f"Нет скриншота при ширине окна {w} px, а задача его просит: сделай browser_screenshot(width={w}), посмотри на него и исправь вёрстку."
+            for w in required_views(text) if w not in seen]
 
 
 def parse_json(text: str) -> dict | None:
@@ -484,7 +542,12 @@ async def verify(s: dict, messages: list, plan: list | None, final: str, task: s
     messages should be the current run only: in a scheduled chat earlier runs made the same calls, and judging them as
     part of this run made the critic demand "exactly one ssh_exec" after dozens of past runs."""
     plan_s = "\n".join(f"- [{x.get('status')}] {x.get('title')}" for x in plan or []) or "(нет)"
-    q = f"## Задача\n{task or task_of(messages)}\n\n## План\n{plan_s}\n\n## Журнал действий\n{journal(messages)}\n\n## Итоговый ответ агента\n{final[:3000]}"
+    task = task or task_of(messages)
+    items = "\n".join(f"{i}. {x}" for i, x in enumerate(task_items(task), 1))
+    files = "\n".join(changed_files(messages))
+    q = (f"## Задача\n{task}" + (f"\n\n## Пункты задания (проверь каждый)\n{items}" if items else "")
+         + f"\n\n## План\n{plan_s}\n\n## Журнал действий\n{journal(messages, 60)}"
+         + (f"\n\n## Файлы, изменённые по журналу\n{files}" if files else "") + f"\n\n## Итоговый ответ агента\n{final[:3000]}")
     try:
         content = await judge(s, CRITIC_SYSTEM, q, 0.1)
     except Exception as e:

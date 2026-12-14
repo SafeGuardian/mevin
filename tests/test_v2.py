@@ -1165,3 +1165,42 @@ def test_history_keeps_state_note_for_prefix_models():
     assert agent.history(ms, 100000)[-1]["content"] == "ok"
     assert llm.has_cap({"model": "p|m", "modelCaps": {"p|m": ["tools", "prefix"]}}, "prefix")
     assert not llm.has_cap({"model": "p|m"}, "prefix")
+
+
+def test_task_items_files_and_views():
+    from mevin import smart
+    req = "Сделай страницу.\n1. Посмотри макет\n2) Сверстай index.html\n6. Сравни скриншот на 1440×900 и узкое окно 390 px."
+    assert smart.task_items(req) == ["Посмотри макет", "Сверстай index.html", "Сравни скриншот на 1440×900 и узкое окно 390 px."]
+    assert smart.required_views(req) == [390, 1440] and smart.required_views("порт 8077, 390 px") == []
+    tool = lambda n, a, c="ok": {"role": "tool", "toolName": n, "toolArgs": json.dumps(a), "toolStatus": "DONE", "content": c}  # noqa: E731
+    ms = [tool("shell_exec", {"command": "cat > app/static/app.js << 'EOF'\nx\nEOF; echo hi > /tmp/log.txt"}),
+          tool("pc_exec", {"machine": "pc1", "command": "tee -a notes/a.md"}), tool("fs_write", {"path": "README.md"}),
+          tool("browser_screenshot", {}, "Скриншот http://x (1280×900)"), tool("browser_screenshot", {"width": 390}, "Скриншот http://x (390×900)")]
+    assert smart.changed_files(ms) == ["app/static/app.js (сервер)", "notes/a.md (pc1)", "README.md (сервер)"]
+    miss = smart.views_missing(req, ms)
+    assert len(miss) == 1 and "1440" in miss[0]
+
+
+def test_critic_judges_resumed_run_by_whole_task(client, monkeypatch):  # noqa: F811
+    _setup()
+    main.store.save_settings({**main.store.settings(), "critic": True})
+    prompts, n = [], {"k": 0}
+
+    async def fake(settings, messages, tools, on_delta=None, reasoning_effort=None, temperature=None):
+        if messages[0]["content"].startswith("Ты строгий проверяющий"):
+            prompts.append(messages[-1]["content"])
+            return text('{"done": true}')
+        n["k"] += 1
+        return text("готово") if n["k"] % 4 == 0 else call("fs_list", path="")
+    monkeypatch.setattr(llm, "chat", fake)
+
+    async def go():
+        c = main.store.create_chat()
+        main.runner.send(c["id"], "Задача:\n1. собери проект\n2. проверь тесты")
+        await main.runner.tasks[c["id"]]
+        main.runner.start(c["id"])  # as after a restart: no new message
+        await main.runner.tasks[c["id"]]
+    asyncio.run(go())
+    assert len(prompts) == 2
+    assert "## Пункты задания (проверь каждый)\n1. собери проект\n2. проверь тесты" in prompts[1]
+    assert prompts[1].count("- fs_list(") == 6

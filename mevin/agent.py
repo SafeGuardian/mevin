@@ -1116,7 +1116,8 @@ class Runner:
                     if ms0[-1].get("answer") and t.get("goal"):
                         c["task"] = {**t, "updates": ((t.get("updates") or []) + [goal[:500]])[-3:]}
                     else:
-                        c["task"] = {"goal": goal[:1500], **{k: t[k] for k in ("where", "project") if t.get(k)}}  # the project stays where it was
+                        c["task"] = {"goal": goal[:1500], "request": goal[:6000], "since": ms0[-1]["id"],
+                                     **{k: t[k] for k in ("where", "project") if t.get(k)}}  # the project stays where it was
                     from .remote import pcs
                     names = list(pcs(self.store))  # the latest answer that names a PC wins over the request
                     for text in [*reversed(c["task"].get("updates") or []), c["task"].get("goal", "")]:
@@ -1310,15 +1311,18 @@ class Runner:
                     if top and s.get("critic", True) and critic_rounds < 2 and sum(m["role"] == "tool" for m in self.store.chat(chat_id)["messages"][run_start:]) >= 3:
                         self.set_msg(chat_id, a["id"], notice="Проверяю результат…")
                         ms = self.store.chat(chat_id)["messages"]
+                        t0 = self.store.chat(chat_id).get("task") or {}
                         start = run_start - 1 if run_start and ms[run_start - 1]["role"] == "user" else run_start
-                        cv = smart.checks_verdict(self.store.chat(chat_id).get("task"))
-                        v = cv or await smart.verify(
-                            s, ms[start:], self.store.chat(chat_id).get("plan"), r["content"],
-                            task=smart.task_with_checks((ms[start].get("content") or "")[:6000] if start < run_start else "", self.store.chat(chat_id).get("task")))
+                        # A run resumed after a restart or an answer to the agent's question is judged with the whole task since its request.
+                        start = min(start, next((i for i, m in enumerate(ms) if t0.get("since") and m.get("id") == t0["since"]), start))
+                        req = (t0.get("request") or ms[start].get("content") or "") if start < run_start else ""
+                        req = req[:6000] + ("\n\nУточнения: " + "; ".join(t0["updates"]) if req and t0.get("updates") else "")
+                        vm = smart.views_missing(req, ms[start:]) if "browser_screenshot" in by else []
+                        cv = smart.checks_verdict(t0) or ({"status": smart.FAILED, "missing": vm} if vm else None)
+                        v = cv or await smart.verify(s, ms[start:], self.store.chat(chat_id).get("plan"), r["content"], task=smart.task_with_checks(req, t0))
                         if v["status"] == smart.UNVERIFIED and not unverified and not cv:
                             unverified = True  # one more try: a flaky judge call should not leave the result unchecked
-                            v = await smart.verify(s, ms[start:], self.store.chat(chat_id).get("plan"), r["content"],
-                                                   task=smart.task_with_checks((ms[start].get("content") or "")[:6000] if start < run_start else "", self.store.chat(chat_id).get("task")))
+                            v = await smart.verify(s, ms[start:], self.store.chat(chat_id).get("plan"), r["content"], task=smart.task_with_checks(req, t0))
                         missing = v["missing"] if v["status"] == smart.FAILED else []
                         self.set_msg(chat_id, a["id"], notice="", verification=v["status"], **({"verifyNote": v["reason"]} if v.get("reason") else {}))
                         if missing:
