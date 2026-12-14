@@ -166,6 +166,9 @@ def poll_text(m: dict) -> str:
     return "\n".join(lines)
 
 
+FOLD_AFTER = 0.6  # models with a prompt cache: below this share of the budget, old results stay whole and the prefix stays cached
+
+
 def history(messages: list, budget: int, vision: bool = False, store_root=None, notes: bool = False) -> list:
     """notes: replay each message's saved state note (models marked "prefix" in modelCaps)."""
     sa = max((i for i, m in enumerate(messages) if m["role"] == "summary" and not m.get("streaming")), default=-1)
@@ -224,7 +227,7 @@ def history(messages: list, budget: int, vision: bool = False, store_root=None, 
                 parts += [{"type": "image_url", "image_url": {"url": u}} for u in (images.data_url(store_root, n) for n in m["images"]) if u]
                 if len(parts) > 1:
                     out.append({"role": "user", "content": parts, "_img": True})
-    return alternate(smart.fold(out))
+    return alternate(smart.fold(out, after=int(budget * FOLD_AFTER) if notes else 0))
 
 
 TOOL_TEXT_KEYS = (("name", "arguments"), ("name", "parameters"), ("tool", "arguments"), ("tool", "parameters"), ("tool_name", "arguments"))

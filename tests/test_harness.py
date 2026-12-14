@@ -109,3 +109,10 @@ def test_fold_keeps_state_note():
     out = [{"role": "tool", "content": "x" * 2000 + note} for _ in range(12)]
     folded = smart.fold(out)
     assert folded[0]["content"].endswith(note) and "свёрнуто" in folded[0]["content"]
+
+
+def test_fold_waits_for_long_history_with_prompt_cache():
+    out = [{"role": "tool", "content": "x" * 1000} for _ in range(20)]
+    assert all("свёрнуто" not in m["content"] for m in smart.fold([dict(m) for m in out], after=50_000))
+    assert "свёрнуто" in smart.fold([dict(m) for m in out], after=10_000)[0]["content"]
+    assert "свёрнуто" in smart.fold([dict(m) for m in out])[0]["content"]

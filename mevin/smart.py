@@ -288,9 +288,12 @@ class LoopGuard:
         return False
 
 
-def fold(out: list, keep: int = 6, chunk: int = 6, limit: int = 600) -> list:
+def fold(out: list, keep: int = 6, chunk: int = 6, limit: int = 600, after: int = 0) -> list:
     """Observation masking: results of older tool calls shrink to a one-line stub (the newest `keep` stay whole).
-    Folding happens in chunks so the prompt prefix stays the same for several steps and the model server can reuse its cache."""
+    Folding happens in chunks so the prompt prefix stays the same for several steps and the model server can reuse its cache.
+    after: fold only once the history is longer than this many characters (each fold re-reads everything after it)."""
+    if after and sum(len(m.get("content") or "") if isinstance(m.get("content"), str) else 0 for m in out) <= after:
+        return out
     idx = [i for i, m in enumerate(out) if m["role"] == "tool"]
     n = max(0, (len(idx) - keep) // chunk * chunk)
     for i in idx[:n]:
