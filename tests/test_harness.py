@@ -102,3 +102,10 @@ def test_compress_cut_counts_state_notes():
     msgs = [{"role": "user", "content": "u"}] + [m for i in range(6) for m in (
         {"role": "assistant", "content": ""}, {"role": "tool", "content": "x" * 100, "stateNote": "n" * 2000})]
     assert agent.compress_cut(msgs, 0, 4000) >= 9
+
+
+def test_fold_keeps_state_note():
+    note = "\n\n[Состояние — служебная заметка, не от пользователя]\nПравила проекта"
+    out = [{"role": "tool", "content": "x" * 2000 + note} for _ in range(12)]
+    folded = smart.fold(out)
+    assert folded[0]["content"].endswith(note) and "свёрнуто" in folded[0]["content"]
