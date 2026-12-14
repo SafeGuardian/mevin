@@ -1224,6 +1224,10 @@ def test_cut_tool_call_is_not_run_and_raw_wrapper_unwrapped(client, monkeypatch)
     assert json.loads(r["tool_calls"][0]["arguments"]) == {"name": "a.md"}
     other = raw(json.dumps({"name": "shell_exec", "args": {"command": "ls"}}))
     assert smart.unwrap_raw_calls({"tool_calls": [{"id": "1", "name": "fs_write", "arguments": other}]})["tool_calls"][0]["arguments"] == other
+    ask = raw(json.dumps({"name": "ask_user", "args": '{"question": "Как наз'}))
+    assert smart.cut_calls(smart.unwrap_raw_calls({"tool_calls": [{"id": "1", "name": "ask_user", "arguments": ask}], "finish": "length"})) == ["ask_user"]
+    ask = raw(json.dumps({"name": "ask_user", "args": '{"question": "Как назвать?"}'}))
+    assert json.loads(smart.unwrap_raw_calls({"tool_calls": [{"id": "1", "name": "ask_user", "arguments": ask}]})["tool_calls"][0]["arguments"]) == {"question": "Как назвать?"}
     half = {"tool_calls": [{"id": "1", "name": "fs_write", "arguments": raw('{"name":"fs_write","args":{"path":"a.txt","content":"x')}], "finish": "length"}
     assert smart.cut_calls(smart.unwrap_raw_calls(half)) == ["fs_write"]
     assert smart.cut_calls({**half, "finish": "stop"}) == []

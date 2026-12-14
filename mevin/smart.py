@@ -243,9 +243,15 @@ def unwrap_raw_calls(r: dict) -> dict:
         except ValueError:
             inner = None
         if isinstance(inner, dict):
-            args = next((inner[k] for k in ("args", "arguments", "parameters") if isinstance(inner.get(k), dict)), None)
-            if args is None or inner.get("name") in (None, c.get("name")):
-                c = {**c, "arguments": json.dumps(inner if args is None else args, ensure_ascii=False)}
+            key = next((k for k in ("args", "arguments", "parameters") if k in inner), None)
+            args = inner if key is None else inner[key]
+            if isinstance(args, str):
+                try:
+                    args = json.loads(args)
+                except ValueError:
+                    args = None  # the envelope's arguments are cut off: stays raw, so cut_calls sees it
+            if isinstance(args, dict) and (key is None or inner.get("name") in (None, c.get("name"))):
+                c = {**c, "arguments": json.dumps(args, ensure_ascii=False)}
         out.append(c)
     return {**r, "tool_calls": out} if out else r
 
