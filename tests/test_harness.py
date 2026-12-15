@@ -208,3 +208,4 @@ def test_claims_unbacked_by_journal():
     assert len(smart.claims_unbacked(rep, [shot, click, tests])) == 1
     assert smart.claims_unbacked(rep, [click, shot, tests]) == []
     assert len(smart.claims_unbacked("Итог: 16 passed, ruff без ошибок", [tests])) == 2
+    assert len(smart.claims_unbacked(rep, [shot, tests])) == 1

@@ -585,7 +585,7 @@ def claims_unbacked(final: str, messages: list) -> list:
     if _AFTER_CLICK.search(final):
         clicks = [i for i, m in enumerate(done) if m.get("toolName") in ("browser_click", "browser_press")
                   or (m.get("toolName") == "browser_eval" and ".click(" in (m.get("toolArgs") or ""))]
-        if not any(m.get("toolName") == "browser_screenshot" for m in done[clicks[0] + 1:] if clicks):
+        if not (clicks and any(m.get("toolName") == "browser_screenshot" for m in done[clicks[0] + 1:])):
             out.append("В итоге сказано, что скриншот снят после клика, но в журнале нет browser_screenshot после browser_click: "
                        "нажми нужный элемент, сними скриншот и посмотри на него, или исправь итог.")
     for n in dict.fromkeys(re.findall(r"\b(\d+) passed\b", final)):
