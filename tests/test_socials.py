@@ -92,7 +92,10 @@ def test_telegram_dm_group_mention_and_access(tmp_path, monkeypatch):
         await asyncio.sleep(0.01)
         assert r.sent[-1][0] == hub.map["telegram:botX:-5:"] and len(r.sent) == 3
         await c.handle({"message": {"text": "/new", "chat": {"id": 7, "type": "private"}, "from": {"id": 42}}})
-        assert "telegram:botX:7:" not in hub.map
+        assert hub.map["telegram:botX:7:"] is None
+        await c.handle({"message": {"text": "снова", "chat": {"id": 7, "type": "private"}, "from": {"id": 42}}})
+        await asyncio.sleep(0.01)
+        assert hub.map["telegram:botX:7:"] not in (None, cid)
         stop_tasks()
     asyncio.run(go())
 
@@ -122,6 +125,11 @@ def test_slack_mention_thread_dm_and_dedupe(tmp_path):
         await c.handle({"type": "message", "channel": "D1", "channel_type": "im", "user": "U1", "ts": "6.0", "text": "лично"})
         await asyncio.sleep(0.01)
         assert r.sent[-1] == (hub.map["slack:botX:D1:"], "[Slack · <@U1>] лично") and "thread_ts" not in web.out[-1]
+        old = hub.map["slack:botX:C1:2.0"]
+        await c.handle({"type": "message", "channel": "C1", "user": "U1", "ts": "7.0", "thread_ts": "2.0", "text": "/new"})
+        await c.handle({"type": "message", "channel": "C1", "user": "U1", "ts": "8.0", "thread_ts": "2.0", "text": "заново"})
+        await asyncio.sleep(0.01)
+        assert r.sent[-1][1].endswith("заново") and r.sent[-1][0] == hub.map["slack:botX:C1:2.0"] != old
         stop_tasks()
     asyncio.run(go())
 

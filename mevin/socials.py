@@ -305,7 +305,9 @@ class Hub:
         return key in self.map
 
     def forget(self, key):
-        if self.map.pop(key, None):
+        """The next message of this conversation starts a new chat; the conversation itself stays known (a Slack thread keeps its replies)."""
+        if self.map.get(key):
+            self.map[key] = None
             self._save()
 
     def chat_for(self, key: str, bot: dict, title: str) -> str:
