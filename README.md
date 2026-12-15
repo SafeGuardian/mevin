@@ -22,7 +22,7 @@
 
 Mevin brings local and cloud language models, development tools, computers, memory and automation into a single runtime. It can investigate a codebase, make changes, run checks, delegate work to sub-agents and operate connected machines — all from a web panel or a paired Android client.
 
-Unlike a chat-only interface, Mevin maintains task state, orchestrates tools and can adapt its inference budget to the work at hand.
+Unlike a chat-only interface, Mevin maintains task state, orchestrates tools and can adapt its inference budget to the work at hand. Its model-independent execution harness is designed to make smaller local models useful for multi-step work, with on-demand tool discovery, recovery and explicit verification rather than relying on model size alone.
 
 ## Capabilities
 
@@ -32,7 +32,12 @@ Unlike a chat-only interface, Mevin maintains task state, orchestrates tools and
 | **Code Engine** | Symbol indexing, definitions, references, dependency analysis and multi-file patches. |
 | **Test & Diagnostic Engine** | Build, lint and test detection, live local progress, shared time budget, resumable checks and regression baselines. |
 | **Workspace Engine** | Parallel sub-agents with separate Git worktrees and integration checks before accepting merges. |
+| **Context Engine** | Model-aware history budgets, automatic compression, persistent task state, project rules and prefix-cache-aware state notes. |
+| **Small-model harness** | On-demand tool discovery, argument validation and repair, situational guidance, loop detection and escalation. |
 | **Inference Controller** | Adaptive reasoning budgets, model escalation, fast models for service jobs, and prefill/decode telemetry. |
+| **Vision** | Image attachments and `view_image` across authorized files and URLs; native multimodal input or a separate vision model for text-only agents. |
+| **Task Registry & Workflows** | Opt-in personal Kanban, checklists, timers, reminders, event-driven workflows and visual execution graphs. |
+| **Storage & Operations** | Optional SQLite shard rotation, shard-aware backups, metrics and provider controls. |
 | **Connected Computers** | Execute commands on registered PCs and servers, synchronize workspaces and run project checks. |
 | **Memory & Knowledge** | Persistent memory, knowledge base, on-demand skills and playbooks; ZIP, Git and marketplace skill imports. |
 | **Security & Vault** | Encrypted secrets, independent vault key, three security levels, tool policy decisions and approval/audit workflows. |
@@ -48,13 +53,17 @@ flowchart TD
     MCP["MCP clients"] --> CORE
 
     CORE["MEVIN · Agent Core<br/>Planning · Autonomy · Context · Verification"]
+    CORE --> CTX["Context · Small-model harness"]
     CORE --> INF["Inference Controller"]
+    CORE --> OPS["Optional tasks · Workflows · Storage"]
+    CTX --> INF
     CORE --> POLICY["Tool policy · Maximum mode"]
     POLICY --> ENG["Engineering Engine"]
     POLICY --> INT["Integrations & Automation"]
     POLICY --> VAULT["Scoped secrets · Approvals · Audit"]
 
     INF --> LLM["Local / cloud models"]
+    INF --> VIS["Native vision / vision fallback"]
     ENG --> CODE["Code · LSP · Patch · Tests"]
     ENG --> WT["Workspace Engine<br/>Parallel Git worktrees"]
     CODE --> VM["Debian execution environment"]
@@ -83,7 +92,7 @@ flowchart LR
     E -->|Unverified| G["Needs verification"]
 ```
 
-Project checks use a shared command-execution budget (600 seconds by default), report individual stages and can reuse completed checks when the project fingerprint is unchanged. See [engineering tools](docs/tools.md).
+Project checks use a shared command-execution budget (600 seconds by default), report individual stages and can resume completed stages of an unfinished run when the project fingerprint is unchanged. `run_checks` no longer requires a symbol-index rebuild, and related-test selection avoids unnecessary work. A check that cannot run is reported as `UNVERIFIED`, not a pass. See [engineering tools](docs/tools.md).
 
 Worktree-based development separates sub-agent changes. Integration failures trigger rollback in the default checked merge workflow. Worktree separation and runtime restrictions are not a substitute for a hardened security sandbox.
 
@@ -100,6 +109,17 @@ The optional **Inference Controller** adjusts reasoning effort and token budgets
 | Telemetry | TTFT, prefill, decode, cached tokens and reasoning usage |
 
 These are configurable defaults, not performance guarantees. Actual enforcement and metrics depend on provider support and streaming behavior.
+
+### Context and small-model harness
+
+Mevin automatically derives a history budget from the model's reported context window when available (`contextAuto`, enabled by default); the manual character budget is the fallback. The automatic calculation uses 85% of the runtime's conservative window estimate, not a measured token count for the entire request. Lite mode reduces the automatic history budget further.
+
+- **Discover tools on demand:** `tool_search` exposes descriptions and parameter schemas when needed, instead of requiring every tool schema in every initial request.
+- **Retain task state:** goals, confirmed results, project location, recent failures and check status survive history compression; project instructions can be loaded from `AGENTS.md` or `CLAUDE.md`.
+- **Reuse prompt prefixes:** models marked `prefix` in `modelCaps` preserve state notes and stable tool selection to improve cache reuse where supported.
+- **Recover from mistakes:** validate and repair common argument errors, detect repetitive actions and add situational hints or escalate to a configured stronger model.
+
+The harness is intended to improve reliability and context efficiency, but does not guarantee a particular token saving or model success rate.
 
 ## Quick start
 
@@ -120,6 +140,7 @@ Open **http://127.0.0.1:8031**. On the first installation, the setup command ini
 | All optional integrations | `sh install.sh --extras=all` |
 | Systemd service | `sh install.sh --service` |
 | Docker Compose / pipx | [Installation guide](docs/install.md) |
+| Managed SSH deployment | `deploy/deploy-ssh.sh root@host` (requires SlotSwap 0.1.1+) |
 | HTTPS / nginx | [Reverse proxy configuration](deploy/nginx-example.conf) |
 
 To connect a model, open the panel settings and configure your provider, endpoint and model. See [model configuration](docs/models.md) for provider-specific options.
@@ -136,6 +157,10 @@ Use the model that fits your hardware, budget and task. Mevin is designed to wor
 
 Provider capabilities differ, particularly for reasoning budgets, tool calling, vision and telemetry. See [models](docs/models.md) and [GigaCode integration](docs/gigacode.md).
 
+### Images and mixed-model execution
+
+Attach images to a chat or use `view_image` to inspect PNG, JPEG, GIF or WebP files (up to 10 MiB each) from an authorized workspace, VM, connected computer or URL. Vision-capable models receive image input directly. For a text-only primary model, set `visionModel` to a separate multimodal model that provides a textual description. Choose an authorized endpoint for confidential images; access to files and machines remains subject to runtime policy.
+
 ## Everyday work
 
 Mevin is not limited to coding. It can classify messages from an approved mail integration, maintain working notes, prepare reports, and run scheduled tasks. Use a dedicated bot with the minimum required secrets and MCP connections. Keep confidential data on an authorized model endpoint.
@@ -144,7 +169,17 @@ Install task-specific skills from a local ZIP, an HTTPS Git repository (includin
 
 ## Optional engines (experimental)
 
-See [Optional engines](docs/engines.md) for the opt-in [Task Registry](docs/task-registry.md), event/workflow system, artifact store, memory, inspector, metrics, permission and model endpoint controls, benchmark and backup commands. These modules are disabled by default; enable individual modules from the V2 **Движки** page.
+Enable individual modules from the redesigned V2 **Движки** (Engines) page. These experimental engines are disabled by default.
+
+| Engine | Capabilities |
+| :--- | :--- |
+| [Task Registry](docs/task-registry.md) | Personal Kanban, planner, task proposals, subtasks, checklists, timers and reminders. |
+| Events & Workflow | External event sources, visual workflow graphs, execution state and approvals. |
+| Memory, artifacts & observability | Ranked memory, artifact metadata, tool inspection, metrics and benchmarks. |
+| Provider & permission controls | Profile tool permissions, model endpoint policy and provider limits. |
+| [SQLite rotation](docs/sqlite-sharding.md) | Opt-in rotation for new independent operations records and shard-aware offline backups. |
+
+SQLite rotation does not migrate existing records or shard the entire core database. Do not downgrade to a version without shard-aware reads after enabling rotation. See [optional engines](docs/engines.md) and [storage limitations](docs/sqlite-sharding.md).
 
 ## Documentation
 
@@ -156,6 +191,8 @@ See [Optional engines](docs/engines.md) for the opt-in [Task Registry](docs/task
 | [Models & providers](docs/models.md) | [Bots & scheduling](docs/bots.md) |
 | [Connect phones & computers](docs/connect.md) | [GigaCode CLI & MCP](docs/gigacode.md) |
 | [Optional extras](docs/extras.md) | [Troubleshooting](docs/troubleshooting.md) |
+| [Optional engines](docs/engines.md) | [SQLite rotation & backups](docs/sqlite-sharding.md) |
+| [Task Registry](docs/task-registry.md) | [SlotSwap deployment](https://github.com/SafeGuardian/slotswap) |
 
 ## Command line
 
@@ -180,7 +217,24 @@ mevin pc --server URL --token T --name N
 
 Select the level in **Settings → Security level**. `MEVIN_SECURITY` can raise the effective level. Use Maximum for sensitive workflows, but do not treat it as a complete OS security boundary. The vault and runtime still share a process identity; connected PCs, MCP servers, browser scripts and build/test scripts need their own controls. Use trusted machines, least-privilege accounts and appropriate OS isolation.
 
-For network access, configure HTTPS and authentication. For managed Linux deployments, the SSH deployment script supports staged installation, graceful task draining and systemd socket activation.
+For network access, configure HTTPS and authentication.
+
+### Managed deployment with SlotSwap
+
+The SSH deployment wrapper now uses [SlotSwap](https://github.com/SafeGuardian/slotswap) (0.1.1 or newer on the deployment machine) and [`deploy.toml`](deploy.toml). SlotSwap is not required for normal Mevin runtime or local pip installation.
+
+```bash
+pipx install 'slotswap>=0.1.1'
+deploy/deploy-ssh.sh root@host
+deploy/deploy-ssh.sh root@host status
+deploy/deploy-ssh.sh root@host rollback
+```
+
+Two installation slots, task draining, systemd socket activation, data backups and a health check with automatic rollback reduce deployment disruption. They do not guarantee zero downtime. See [installation and upgrade instructions](docs/install.md).
+
+### Optional network failover
+
+[`deploy/egress-pool.py`](deploy/egress-pool.py) is a standalone HTTP/SOCKS5 proxy for hosts with restricted outbound connectivity. It tries direct connections, configured upstreams, then checked public SOCKS5 proxies for port 443. It is not required by Mevin and is not installed automatically by the normal deployment. Prefer trusted upstreams; public proxies are unsuitable for sensitive workloads. See [network troubleshooting](docs/troubleshooting.md#the-server-cannot-reach-the-model-or-pypi).
 
 Read the [security guide](docs/security.md) before connecting production infrastructure.
 
