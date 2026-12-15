@@ -372,6 +372,21 @@ class Hub:
         asyncio.get_running_loop().create_task(go())
 
 
+PRIVATE_TOOLS = {"chat_read", "chat_search"}
+
+
+def is_social(store, chat_id) -> bool:
+    """A Telegram/Slack conversation or a sub-agent started from one: other people talk to it, so it cannot read the owner's chats."""
+    for _ in range(8):
+        c = store.chat(chat_id) or {}
+        if c.get("social"):
+            return True
+        chat_id = c.get("parentId")
+        if not chat_id:
+            return False
+    return False
+
+
 def social_tools(hub, prof: dict | None) -> list:
     chans = (((prof or {}).get("socials") or {}).get("channels") or []) if (prof or {}).get("bot") else []
     if not hub or not chans:

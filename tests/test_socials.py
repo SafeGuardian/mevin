@@ -179,3 +179,16 @@ def test_sync_starts_restarts_and_reports_missing_slack(tmp_path, monkeypatch):
         hub.sync()
         assert hub.conns == {}
     asyncio.run(go())
+
+
+def test_social_chats_and_their_subagents_cannot_read_other_chats(tmp_path):
+    st = Store(tmp_path)
+    own = st.create_chat("owner")["id"]
+    social = st.create_chat("tg")
+    social["social"] = "telegram"
+    st.save_chat(social)
+    sub = st.create_chat("sub")
+    sub["parentId"] = social["id"]
+    st.save_chat(sub)
+    assert not socials.is_social(st, own)
+    assert socials.is_social(st, social["id"]) and socials.is_social(st, sub["id"])
