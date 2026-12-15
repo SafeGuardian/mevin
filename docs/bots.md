@@ -10,6 +10,8 @@ Create bots under **Bots** in the panel.
   Templates: PR reviewer, QA engineer, migration lead, data analyst, on-call for servers.
 - **Needs you:** a bot asks for decisions, reviews and permissions, and posts reports there.
 
+- **Telegram and Slack:** a bot can have its own Telegram bot and Slack app. See [Telegram and Slack](socials.md).
+
 Bots run on schedules only. They do not follow PR events.
 
 Before it finishes, a run is checked against the instructions. The check looks at the current run only, not at

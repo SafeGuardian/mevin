@@ -12,7 +12,7 @@ from pathlib import Path
 
 import httpx
 
-from . import bots, images, llm, mcp_tools
+from . import bots, images, llm, mcp_tools, socials
 from .store import Jail, Store, new_id, now_ms
 from .browser import Browser, browser_tools
 from .scheduler import task_tools
@@ -407,6 +407,7 @@ class Runner:
         self.browser = Browser(store.root)
         self.vault = Vault(store.root)
         self.sched = None
+        self.socials = None
         self.browser.redact = lambda t: redact(t, self.vault)
         self.browser.maximum = lambda: maximum(store)
         self.redact = lambda t: redact(t, self.vault)
@@ -838,7 +839,7 @@ class Runner:
         """After a finished turn: lets the model add/remove long-term facts in memory.md."""
         s = self.store.settings()
         c = self.store.chat(chat_id)
-        if not s.get("autoMemory", True) or not c or c.get("parentId"):
+        if not s.get("autoMemory", True) or not c or c.get("parentId") or c.get("social"):
             return False
         msgs, n = c["messages"], len(c["messages"])
         new = [m for m in msgs[int(c.get("memoryAt") or 0):] if m["role"] in ("user", "assistant") and (m.get("content") or "").strip()]
@@ -1106,6 +1107,7 @@ class Runner:
             if depth == 0:
                 tools.append(AskUser())
                 tools += bots.bot_tools(self.store, self.sched, prof, chat_id)
+                tools += socials.social_tools(self.socials, prof)
             if s.get("sessionTools", True):
                 tools += session_tools(self, chat_id, depth, shell=s.get("shellTool", True) and not jroot, vault=vault, confirm=ask_exec)
             if self.sched and s.get("scheduleTool", True) and depth == 0:
@@ -1116,7 +1118,7 @@ class Runner:
                 tools += self.engines.memory_tools(profile_id)
             tools += self.engines.artifact_tools(profile_id,chat_id,st.workspace)
             self.engines.catalog(chat_id, profile_id, tools)
-            tools = [t for t in tools if self.engines.permission(profile_id, t.name)]
+            tools = socials.guard_tools(self.store, chat_id, [t for t in tools if self.engines.permission(profile_id, t.name)])
             pinned: set = set()  # tools found with tool_search: their schemas are sent from the next step on
             if s.get("toolSelect", True) and len(tools) > 14 + len(smart.CORE):
                 async def tool_search(a, pool=list(tools)):

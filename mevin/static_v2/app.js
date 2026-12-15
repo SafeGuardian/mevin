@@ -951,23 +951,37 @@ async function botsPage() {
   };
 }
 async function botEdit(id) {
-  const [{bots}, vs, mcp, mem, groups] = await Promise.all([api("/api/bots"), api("/api/vault"), api("/api/mcp").catch(() => []), api(`/api/bots/${id}/memory`).catch(() => ({content: ""})), loadModels()]);
+  const [{bots}, vs, mcp, mem, groups, soc] = await Promise.all([api("/api/bots"), api("/api/vault"), api("/api/mcp").catch(() => []), api(`/api/bots/${id}/memory`).catch(() => ({content: ""})), loadModels(), api("/api/socials").catch(() => ({slack: false, status: {}}))]);
   const b = bots.find(x => x.id === id); if (!b) return go("bots");
   const chk = (cls, list, on) => list.map(n => `<label class="row small" style="gap:6px"><input type="checkbox" class="${cls}" value="${esc(n)}" ${on.includes(n) ? "checked" : ""}>${esc(n)}</label>`).join("") || '<span class="dim small">нет</span>';
   const models = groups.flatMap(g => g.models);
+  const so = b.socials || {}, tg = so.telegram || {}, sl = so.slack || {}, st = soc.status[id] || {};
+  const vsel = (sid, cur) => `<select id="${sid}"><option value="">не выбран</option>${vs.map(v => `<option value="${esc(v.name)}" ${v.name === cur ? "selected" : ""}>${esc(v.name)}</option>`).join("")}</select>`;
+  const socialsHtml = `<div class="field"><span>Telegram и Slack: с ботом можно говорить в личке и по упоминанию в группах, он пишет в выданные каналы</span>
+    <div class="grid2"><label class="field"><span>Telegram: токен бота из сейфа</span>${vsel("bTgT", tg.token)}</label>
+      <label class="field"><span>Telegram: id людей, которым можно писать боту</span><input id="bTgA" value="${esc(tg.allowed || "")}"></label>
+      <label class="field"><span>Slack: токен бота xoxb- из сейфа</span>${vsel("bSlB", sl.botToken)}</label>
+      <label class="field"><span>Slack: токен приложения xapp- из сейфа</span>${vsel("bSlA", sl.appToken)}</label>
+      <label class="field"><span>Slack: id людей (U…), которым можно писать боту</span><input id="bSlU" value="${esc(sl.allowed || "")}"></label>
+      <label class="field"><span>Канал для итогов автоматизаций (имя из списка ниже)</span><input id="bRep" value="${esc(so.report || "")}"></label></div>
+    <label class="field"><span>Каналы для публикаций: по строке «имя telegram|slack id»</span><textarea id="bCh" style="min-height:70px" placeholder="новости telegram -1001234567890&#10;релизы slack C0123456">${esc((so.channels || []).map(c => `${c.name} ${c.platform} ${c.id}`).join("\n"))}</textarea></label>
+    <div class="small dim">${["telegram", "slack"].map(p => st[p] ? `${p === "slack" ? "Slack" : "Telegram"}: ${esc(st[p])}` : "").filter(Boolean).join(" · ") || "Не подключён"}${soc.slack ? "" : ' · для Slack нужен модуль: pip install "mevin[socials]"'}</div></div>`;
   page(b.name, "", `<div class="grid2"><label class="field"><span>Имя</span><input id="bN" value="${esc(b.name)}"></label>
       <label class="field"><span>Модель</span><select id="bM"><option value="">по умолчанию</option>${models.map(m => `<option value="${esc(m)}" ${m === b.model ? "selected" : ""}>${esc(m.split("|").pop())}</option>`).join("")}</select></label></div>
     <label class="field"><span>Описание</span><input id="bD" value="${esc(b.description || "")}"></label>
     <label class="field"><span>Инструкции (бот читает их в начале каждой сессии)</span><textarea id="bI" style="min-height:220px">${esc(b.role || "")}</textarea></label>
     <div class="grid2"><div class="field"><span>Секреты из сейфа, доступные боту</span>${chk("bS", vs.map(v => v.name), b.secrets || [])}</div>
       <div class="field"><span>MCP-серверы бота</span>${chk("bC", (mcp || []).map(m => m.name), b.mcp || [])}</div></div>
+    ${socialsHtml}
     <label class="field"><span>Память бота (пишет сам бот, общая для всех его сессий)</span><textarea id="bMem" style="min-height:140px">${esc(mem.content || "")}</textarea></label>
     <div class="field"><span>Автоматизации</span>${b.tasks.map(t => `<div class="row small"><span class="dot ${t.enabled ? "done" : ""}"></span><span class="grow">${esc(t.title)} <span class="mono dim">${esc(t.schedule)}</span></span><button class="btn sm" data-tog="${esc(t.id)}" data-on="${t.enabled ? 1 : 0}">${t.enabled ? "Выключить" : "Включить"}</button><button class="ib" data-go="s/${esc(t.chat_id)}">${icon("forum")}</button></div>`).join("") || '<span class="dim small">Нет. Попросите бота в его чате: «каждый день в 9 проверяй…» — он создаст автоматизацию и попросит подтверждение.</span>'}</div>
     <div class="row"><button class="btn primary" id="bSave">Сохранить</button><button class="btn" data-go="s/${esc(b.chatId)}">${icon("forum")}Чат бота</button><button class="btn" id="bShare">${icon("share")}Шаблон</button><span class="grow"></span><button class="btn danger" id="bDel">Удалить</button></div>`);
   $("#bSave").onclick = async () => {
     try {
       await api(`/api/bots/${id}`, {method: "PUT", body: {name: $("#bN").value, model: $("#bM").value, description: $("#bD").value, role: $("#bI").value,
-        secrets: $$(".bS:checked").map(e => e.value), mcp: $$(".bC:checked").map(e => e.value)}});
+        secrets: $$(".bS:checked").map(e => e.value), mcp: $$(".bC:checked").map(e => e.value),
+        socials: {telegram: {token: $("#bTgT").value, allowed: $("#bTgA").value}, slack: {botToken: $("#bSlB").value, appToken: $("#bSlA").value, allowed: $("#bSlU").value},
+          report: $("#bRep").value.trim(), channels: $("#bCh").value.split("\n").map(l => l.trim().split(/\s+/)).filter(x => x.length >= 3).map(([name, platform, cid]) => ({name, platform: platform.toLowerCase(), id: cid}))}}});
       if ($("#bMem").value !== (mem.content || "")) await api(`/api/bots/${id}/memory`, {method: "PUT", body: {content: $("#bMem").value}});
       toast("Сохранено"); botEdit(id);
     } catch (e) { toast(e.message); }

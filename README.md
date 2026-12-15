@@ -193,6 +193,7 @@ SQLite rotation does not migrate existing records or shard the entire core datab
 | [Optional extras](docs/extras.md) | [Troubleshooting](docs/troubleshooting.md) |
 | [Optional engines](docs/engines.md) | [SQLite rotation & backups](docs/sqlite-sharding.md) |
 | [Task Registry](docs/task-registry.md) | [SlotSwap deployment](https://github.com/SafeGuardian/slotswap) |
+| [Telegram & Slack bots](docs/socials.md) | |
 
 ## Command line
 
