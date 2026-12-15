@@ -545,7 +545,9 @@ def report_asks(text: str) -> list:
     if text.lstrip().startswith("[Задача от главного агента"):
         text = text.split("]", 1)[-1]  # the subagent's service prefix is not the user's request
     parts = re.split(r"(?<=[.!?])\s+|\n+", text)
-    return [re.sub(r"\s+", " ", x).strip()[:400] for x in parts if _REPORT.search(x) and len(x.strip()) > 15 and not re.fullmatch(r"\[[^\]]*\]", x.strip())][:3]
+    asks = [re.sub(r"\s+", " ", x).strip()[:400] for x in parts if _REPORT.search(x) and len(x.strip()) > 15]
+    keep = sorted(range(len(asks)), key=lambda i: bool(re.fullmatch(r"\[[^\]]*\]", asks[i])))[:3]  # a bracketed line ("[Еженедельный отчёт]") only fills a free slot
+    return [asks[i] for i in sorted(keep)]
 
 
 def task_items(text: str) -> list:
