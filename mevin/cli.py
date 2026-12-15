@@ -14,7 +14,7 @@ from . import __version__
 
 CONFIG_DIR = Path(os.environ.get("MEVIN_CONFIG_DIR") or Path.home() / ".config" / "mevin")
 ENV_FILE = Path(os.environ.get("MEVIN_ENV_FILE") or CONFIG_DIR / "mevin.env")
-EXTRAS = {"mcp": "mcp", "cron": "croniter", "vault": "cryptography", "ssh": "asyncssh", "browser": "playwright", "qr": "segno", "socks": "socksio"}
+EXTRAS = {"mcp": "mcp", "cron": "croniter", "vault": "cryptography", "ssh": "asyncssh", "browser": "playwright", "qr": "segno", "socks": "socksio", "socials": "slack_sdk"}
 
 
 def load_env(path: Path = ENV_FILE) -> dict:

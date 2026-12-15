@@ -12,7 +12,7 @@ from pathlib import Path
 
 import httpx
 
-from . import bots, images, llm, mcp_tools
+from . import bots, images, llm, mcp_tools, socials
 from .store import Jail, Store, new_id, now_ms
 from .browser import Browser, browser_tools
 from .scheduler import task_tools
@@ -407,6 +407,7 @@ class Runner:
         self.browser = Browser(store.root)
         self.vault = Vault(store.root)
         self.sched = None
+        self.socials = None
         self.browser.redact = lambda t: redact(t, self.vault)
         self.browser.maximum = lambda: maximum(store)
         self.redact = lambda t: redact(t, self.vault)
@@ -1106,6 +1107,7 @@ class Runner:
             if depth == 0:
                 tools.append(AskUser())
                 tools += bots.bot_tools(self.store, self.sched, prof, chat_id)
+                tools += socials.social_tools(self.socials, prof)
             if s.get("sessionTools", True):
                 tools += session_tools(self, chat_id, depth, shell=s.get("shellTool", True) and not jroot, vault=vault, confirm=ask_exec)
             if self.sched and s.get("scheduleTool", True) and depth == 0:

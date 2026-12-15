@@ -22,7 +22,7 @@ from . import smart
 from .agent import Runner, context_budget
 from .public_mcp import router as public_mcp
 from .scheduler import Scheduler
-from . import bots
+from . import bots, socials
 from . import remote as remote_mod
 from . import images as images_mod
 from .store import Store, new_id, now_ms, safe_rel
@@ -53,6 +53,9 @@ async def lifespan(app):
     w = asyncio.create_task(runner.waker())
     from .telegram import Telegram
     tg = asyncio.create_task(Telegram(store, runner).loop())
+    from .socials import Hub
+    runner.socials = Hub(store, runner)
+    so = asyncio.create_task(runner.socials.loop())
     import os
     import signal
     (store.root / "drained").unlink(missing_ok=True)
@@ -76,6 +79,8 @@ async def lifespan(app):
     t.cancel()
     w.cancel()
     tg.cancel()
+    so.cancel()
+    runner.socials.stop()
     runner.shells.close()
     runner.engines.close()
 
@@ -839,7 +844,7 @@ async def playbook_run(pid: str, body: dict = Body(default={}), _: str = Depends
 
 
 # ---- bots ----
-BOT_FIELDS = ("name", "role", "model", "avatar", "secrets", "mcp", "description")
+BOT_FIELDS = ("name", "role", "model", "avatar", "secrets", "mcp", "description", "socials")
 
 
 def _bot(bid: str) -> dict:
@@ -863,7 +868,7 @@ def bot_list(who: str = Depends(auth)):
     open_by = {}
     for i in bots.inbox(store):
         open_by[i.get("bot")] = open_by.get(i.get("bot"), 0) + 1
-    hide = ("secrets", "mcp") if who != "admin" and maximum(store) else ()
+    hide = ("secrets", "mcp", "socials") if who != "admin" and maximum(store) else ()
     return {"bots": [{**{k: v for k, v in b.items() if k not in hide}, "tasks": tasks_by.get(b["id"], []), "inbox": open_by.get(b["id"], 0)} for b in bots.bots(store.settings())],
             "templates": bots.TEMPLATES}
 
@@ -890,11 +895,18 @@ def bot_create(body: dict = Body(...), who: str = Depends(auth)):
     return b
 
 
+@app.get("/api/socials")
+def socials_status(_: str = Depends(auth)):
+    return {"slack": socials.slack_available(), "status": runner.socials.status() if getattr(runner, "socials", None) else {}}
+
+
 @app.put("/api/bots/{bid}")
 def bot_update(bid: str, body: dict = Body(...), who: str = Depends(auth)):
     b = _bot(bid)
-    if any(k in body and body[k] != b.get(k) for k in ("secrets", "mcp")):
-        panel_only(who, "доступ ботов к секретам и MCP")
+    if "socials" in body:
+        body, b = {**body, "socials": socials.clean(body["socials"])}, {**b, "socials": socials.clean(b.get("socials"))}
+    if any(k in body and body[k] != b.get(k) for k in ("secrets", "mcp", "socials")):
+        panel_only(who, "доступ ботов к секретам, MCP, Telegram и Slack")
     if any(k in body and body[k] != b.get(k) for k in BOT_FIELDS):
         panel_only(who, "изменение ботов (это профили агентов)")
     patch = {k: body[k] for k in BOT_FIELDS if k in body}

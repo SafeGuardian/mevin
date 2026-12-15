@@ -1,0 +1,358 @@
+"""Bots in Telegram and Slack. Each Mevin bot can have its own Telegram bot and Slack app: people talk to it in direct
+messages and, in groups and channels, by mentioning it; every conversation is a chat of that bot. The bot posts to the
+channels it was given (social_post) and sends the results of its scheduled runs to its report channel.
+Telegram needs only the core packages; Slack (Socket Mode) needs the extra: pip install "mevin[socials]"."""
+import asyncio
+import collections
+import hashlib
+import importlib.util
+import json
+import logging
+import re
+
+import httpx
+
+from .tools import P, make_tool
+from .vault import Vault
+
+log = logging.getLogger(__name__)
+TITLE = {"telegram": "Telegram", "slack": "Slack"}
+TOKENS = {"telegram": ("token",), "slack": ("botToken", "appToken")}
+CHUNK = {"telegram": 4000, "slack": 3900}
+
+
+def slack_available() -> bool:
+    return all(importlib.util.find_spec(m) is not None for m in ("slack_sdk", "aiohttp"))
+
+
+def _ids(v) -> list:
+    return [x for x in re.split(r"[\s,]+", str(v or "")) if x]
+
+
+def clean(cfg) -> dict:
+    """The socials part of a bot profile as it is stored: token fields name vault entries, never hold the tokens."""
+    cfg = cfg if isinstance(cfg, dict) else {}
+    out = {}
+    for p, keys in TOKENS.items():
+        c = cfg.get(p) if isinstance(cfg.get(p), dict) else {}
+        if all(str(c.get(k) or "").strip() for k in keys):
+            out[p] = {**{k: str(c[k]).strip()[:80] for k in keys}, "allowed": " ".join(_ids(c.get("allowed")))[:2000]}
+    chans = []
+    for c in cfg.get("channels") or []:
+        if not isinstance(c, dict) or c.get("platform") not in TITLE:
+            continue
+        name, cid = re.sub(r"\s+", "-", str(c.get("name") or "").strip())[:40], str(c.get("id") or "").strip()[:64]
+        if name and cid and all(x["name"] != name for x in chans):
+            chans.append({"name": name, "platform": c["platform"], "id": cid})
+    out["channels"] = chans[:30]
+    rep = str(cfg.get("report") or "")
+    out["report"] = rep if any(c["name"] == rep for c in chans) else ""
+    return out
+
+
+async def tg_call(token: str, method: str, **kw) -> dict:
+    async with httpx.AsyncClient(timeout=70) as cl:
+        r = await cl.post(f"https://api.telegram.org/bot{token}/{method}", json=kw)
+    return r.json()
+
+
+class Conn:
+    """One bot on one platform."""
+    platform = ""
+
+    def __init__(self, hub, bot: dict):
+        self.hub, self.bot = hub, bot
+        self.cfg = (bot.get("socials") or {}).get(self.platform) or {}
+        self.status, self.ready, self.task = "запускается", False, None
+
+    def secret(self, key):
+        return self.hub.secret(self.cfg.get(key))
+
+    def start(self):
+        self.task = asyncio.get_running_loop().create_task(self._keep())
+
+    def stop(self):
+        if self.task:
+            self.task.cancel()
+
+    async def _keep(self):
+        while True:
+            try:
+                return await self.run()
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                self.ready, self.status = False, f"ошибка: {e}"[:300]
+                log.warning("%s %s: %s", self.platform, self.bot.get("name"), e)
+                await asyncio.sleep(30)
+
+    async def run(self):
+        raise NotImplementedError
+
+    async def say(self, conv, text: str, reply=None):
+        raise NotImplementedError
+
+    def key(self, conv, thread=None) -> str:
+        return f"{self.platform}:{self.bot['id']}:{conv}:{thread or ''}"
+
+    async def deliver(self, conv, uid, who: str, text: str, group: bool, thread=None, reply=None):
+        reply = reply or thread
+        if str(uid) not in set(_ids(self.cfg.get("allowed"))):
+            return await self.say(conv, f"Нет доступа. Ваш id: {uid}. Добавьте его в Mevin → Боты → {self.bot.get('name')} → {TITLE[self.platform]}.", reply)
+        key = self.key(conv, thread)
+        if text in ("/new", "/start"):
+            self.hub.forget(key)
+            return await self.say(conv, "Новый разговор. Пишите задачу.", reply)
+        cid = self.hub.chat_for(key, self.bot, f"{self.bot.get('name')} · {TITLE[self.platform]}")
+        msg = f"[{TITLE[self.platform]} · {who}{' · в группе' if group else ''}] {text}"
+        runner = self.hub.runner
+        if cid in runner.running():
+            runner.send(cid, msg)
+            return await self.say(conv, "Добавил к текущей задаче, ответ придёт, когда агент закончит.", reply)
+        loop = asyncio.get_running_loop()
+        if not runner.send(cid, msg, on_done=lambda status, final: loop.create_task(self.say(conv, final or status, reply))):
+            return await self.say(conv, "Не получилось запустить агента.", reply)
+        loop.create_task(self.hub.watch_question(self, conv, reply, cid))
+
+
+class TelegramConn(Conn):
+    platform = "telegram"
+
+    def __init__(self, hub, bot):
+        super().__init__(hub, bot)
+        self.offset, self.username, self.me = 0, "", None
+
+    async def call(self, method, **kw):
+        r = await tg_call(self.secret("token"), method, **kw)
+        if not r.get("ok"):
+            raise RuntimeError("Telegram: " + str(r.get("description") or "запрос не принят"))
+        return r.get("result")
+
+    async def run(self):
+        if not self.secret("token"):
+            self.status = "нет токена в сейфе"
+            return
+        me = await self.call("getMe")
+        self.username, self.me = me.get("username") or "", me.get("id")
+        self.ready, self.status = True, "работает: @" + self.username
+        while True:
+            for u in await self.call("getUpdates", offset=self.offset, timeout=50, allowed_updates=["message"]):
+                self.offset = u["update_id"] + 1
+                try:
+                    await self.handle(u)
+                except Exception as e:
+                    log.warning("telegram %s: %s", self.bot.get("name"), e)
+
+    async def say(self, conv, text, reply=None):
+        text = (text or "").strip() or "Готово."
+        for i in range(0, len(text), CHUNK["telegram"]):
+            kw = {"reply_parameters": {"message_id": int(reply), "allow_sending_without_reply": True}} if reply else {}
+            await self.call("sendMessage", chat_id=conv, text=text[i:i + CHUNK["telegram"]], **kw)
+
+    async def handle(self, u):
+        m = u.get("message") or {}
+        text, chat, fr = (m.get("text") or m.get("caption") or "").strip(), m.get("chat") or {}, m.get("from") or {}
+        if not chat.get("id") or not text or fr.get("is_bot"):
+            return
+        group = chat.get("type") != "private"
+        cmd = re.match(r"^(/\w+)@(\w+)", text)
+        if cmd:  # /new@this_bot; a command for another bot is not ours
+            if cmd.group(2).casefold() != self.username.casefold():
+                return
+            text = cmd.group(1) + text[cmd.end():]
+        elif group:
+            mention = "@" + self.username
+            if self.username and mention.casefold() in text.casefold():
+                text = re.sub(re.escape(mention), "", text, flags=re.I).strip()
+            elif ((m.get("reply_to_message") or {}).get("from") or {}).get("id") != self.me:
+                return
+        who = "@" + fr["username"] if fr.get("username") else (fr.get("first_name") or str(fr.get("id")))
+        await self.deliver(chat["id"], fr.get("id"), who, text.strip(), group, reply=m.get("message_id") if group else None)
+
+
+class SlackConn(Conn):
+    platform = "slack"
+
+    def __init__(self, hub, bot, web=None):
+        super().__init__(hub, bot)
+        self.web, self.me, self.seen = web, None, collections.deque(maxlen=500)
+
+    async def run(self):
+        from slack_sdk.socket_mode.aiohttp import SocketModeClient
+        from slack_sdk.socket_mode.response import SocketModeResponse
+        from slack_sdk.web.async_client import AsyncWebClient
+        bot, app = self.secret("botToken"), self.secret("appToken")
+        if not bot or not app:
+            self.status = "нет токенов в сейфе"
+            return
+        self.web = AsyncWebClient(token=bot)
+        auth = await self.web.auth_test()
+        self.me = auth["user_id"]
+        client = SocketModeClient(app_token=app, web_client=self.web)
+
+        async def listener(cl, req):
+            await cl.send_socket_mode_response(SocketModeResponse(envelope_id=req.envelope_id))
+            if req.type == "events_api":
+                asyncio.get_running_loop().create_task(self.handle_safe((req.payload or {}).get("event") or {}))
+        client.socket_mode_request_listeners.append(listener)
+        await client.connect()
+        self.ready, self.status = True, "работает: @" + str(auth.get("user") or "")
+        try:
+            await asyncio.Event().wait()
+        finally:
+            self.ready = False
+            await client.close()
+
+    async def handle_safe(self, ev):
+        try:
+            await self.handle(ev)
+        except Exception as e:
+            log.warning("slack %s: %s", self.bot.get("name"), e)
+
+    async def say(self, conv, text, reply=None):
+        text = (text or "").strip() or "Готово."
+        for i in range(0, len(text), CHUNK["slack"]):
+            await self.web.chat_postMessage(channel=conv, text=text[i:i + CHUNK["slack"]], **({"thread_ts": reply} if reply else {}))
+
+    async def handle(self, ev):
+        uid, ch, ts, thread = ev.get("user"), ev.get("channel"), ev.get("ts"), ev.get("thread_ts")
+        if ev.get("bot_id") or ev.get("subtype") or not uid or uid == self.me or not ch or ts in self.seen:
+            return
+        im = ev.get("channel_type") == "im"
+        if ev.get("type") == "app_mention":
+            thread = thread or ts
+        elif ev.get("type") != "message" or not (im or thread and self.hub.known(self.key(ch, thread))):
+            return  # in a channel the bot answers a mention, and then everything in that thread
+        self.seen.append(ts)  # a mention in a thread comes twice: as app_mention and as message
+        text = re.sub(rf"<@{re.escape(self.me or '')}>", "", ev.get("text") or "").strip()
+        if text:
+            await self.deliver(ch, uid, f"<@{uid}>", text, not im, thread=thread)
+
+
+class Hub:
+    """Starts and stops the bots' connections as their profiles change; maps conversations to chats."""
+    KINDS = {"telegram": TelegramConn, "slack": SlackConn}
+
+    def __init__(self, store, runner):
+        self.store, self.runner, self.conns = store, runner, {}
+        self.file = store.root / "socials.json"
+        self.map = json.loads(self.file.read_text("utf-8")) if self.file.is_file() else {}
+
+    def secret(self, name):
+        e = Vault(self.store.root).get(name) if name else None
+        return e.get("secret") if e else None
+
+    def bots(self) -> list:
+        from .bots import bots
+        return [b for b in bots(self.store.settings()) if b.get("socials")]
+
+    def _sig(self, bot, p) -> str:
+        cfg = bot["socials"][p]
+        return hashlib.sha256(json.dumps([cfg, [self.secret(cfg.get(k)) for k in TOKENS[p]]]).encode()).hexdigest()
+
+    def sync(self):
+        want = {(b["id"], p): b for b in self.bots() for p in TITLE if b["socials"].get(p)}
+        for k in list(self.conns):
+            if k not in want or self.conns[k][0] != self._sig(want[k], k[1]):
+                self.conns.pop(k)[1].stop()
+        for k, b in want.items():
+            if k in self.conns:
+                self.conns[k][1].bot = b
+                continue
+            c = self.KINDS[k[1]](self, b)
+            if k[1] == "slack" and not slack_available():
+                c.status = 'нужен модуль: pip install "mevin[socials]"'
+            else:
+                c.start()
+            self.conns[k] = (self._sig(b, k[1]), c)
+
+    async def loop(self):
+        while True:
+            try:
+                self.sync()
+            except Exception as e:
+                log.warning("socials: %s", e)
+            await asyncio.sleep(15)
+
+    def stop(self):
+        for _, c in self.conns.values():
+            c.stop()
+
+    def status(self) -> dict:
+        out = {}
+        for (bid, p), (_, c) in self.conns.items():
+            out.setdefault(bid, {})[p] = c.status
+        return out
+
+    def _save(self):
+        self.file.write_text(json.dumps(self.map), "utf-8")
+
+    def known(self, key) -> bool:
+        return key in self.map
+
+    def forget(self, key):
+        if self.map.pop(key, None):
+            self._save()
+
+    def chat_for(self, key: str, bot: dict, title: str) -> str:
+        cid = self.map.get(key)
+        if not cid or self.store.chat(cid) is None:
+            cid = self.store.create_chat(title)["id"]
+            self.runner.update(cid, lambda c: c.update(agentId=bot["id"], **({"parentId": bot["chatId"]} if bot.get("chatId") else {})))
+            self.map[key] = cid
+            self._save()
+        return cid
+
+    async def watch_question(self, conn, conv, reply, cid):
+        asked = None
+        while True:
+            await asyncio.sleep(3)
+            w = (self.store.chat(cid) or {}).get("waiting")
+            if w and w != asked:
+                asked = w
+                q = (w.get("question") or w.get("text") or json.dumps(w, ensure_ascii=False)) if isinstance(w, dict) else str(w)
+                opts = w.get("options") if isinstance(w, dict) else None
+                await conn.say(conv, "Вопрос агента: " + q + ("\n" + "\n".join(f"• {o}" for o in opts) if opts else "") + "\nОтветьте сообщением.", reply)
+            if cid not in self.runner.running() and not w:
+                return
+
+    async def post(self, bot_id: str, name: str, text: str):
+        b = next((x for x in self.bots() if x["id"] == bot_id), None)
+        chans = (b or {}).get("socials", {}).get("channels") or []
+        ch = next((c for c in chans if c["name"] == name), None)
+        if not ch:
+            raise ValueError(f"Нет канала «{name}». Есть: {', '.join(c['name'] for c in chans) or 'нет'}")
+        c = (self.conns.get((bot_id, ch["platform"])) or (None, None))[1]
+        if not c or not c.ready:
+            raise RuntimeError(f"{TITLE[ch['platform']]} у бота не подключён" + (f": {c.status}" if c else ""))
+        await c.say(ch["id"], text)
+
+    def report(self, bot_id: str, title: str, status: str, final: str):
+        """The result of a bot's scheduled run goes to its report channel, when it has one."""
+        b = next((x for x in self.bots() if x["id"] == bot_id), None)
+        name = ((b or {}).get("socials") or {}).get("report")
+        if not name:
+            return
+
+        async def go():
+            try:
+                word = {"ok": "готово", "error": "ошибка", "stopped": "остановлено"}.get(status, status)
+                await self.post(bot_id, name, f"{title}: {word}\n\n{final or ''}".strip())
+            except Exception as e:
+                log.warning("socials report %s: %s", bot_id, e)
+        asyncio.get_running_loop().create_task(go())
+
+
+def social_tools(hub, prof: dict | None) -> list:
+    chans = (((prof or {}).get("socials") or {}).get("channels") or []) if (prof or {}).get("bot") else []
+    if not hub or not chans:
+        return []
+
+    async def post(a):
+        await hub.post(prof["id"], a.get("channel") or "", a.get("text") or "")
+        return f"Отправлено в {a.get('channel')}."
+    return [make_tool("social_post", "Написать сообщение в канал Telegram или Slack, который тебе выдали: "
+                      + ", ".join(f"{c['name']} ({TITLE[c['platform']]})" for c in chans)
+                      + ". Отвечать собеседнику так не нужно: твой итоговый ответ уйдёт в его разговор сам.",
+                      {"channel": {"type": "string", "enum": [c["name"] for c in chans]}, "text": P("string", "Текст сообщения")},
+                      ["channel", "text"], post)]

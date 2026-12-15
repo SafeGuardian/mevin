@@ -94,6 +94,8 @@ class Scheduler:
             self.store.db.execute("UPDATE tasks SET last_status=? WHERE id=?", (status, tid))
             if hasattr(self.runner, "task_done"):
                 self.runner.task_done(tid, status)
+            if t.get("agent") and getattr(self.runner, "socials", None):
+                self.runner.socials.report(t["agent"], t["title"], status, final)
         return self.runner.send(t["chat_id"], t["prompt"], task_title=t["title"], on_done=done)
 
     def dispatch_workflow(self, task: dict, workflow_run=None, workflow_node=None):

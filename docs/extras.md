@@ -14,8 +14,9 @@ the extra to install.
 | `browser` | Headless Chromium: pages, clicks, screenshots | `playwright` |
 | `code` | Tree-sitter symbol index for about 30 languages (about 180 MB) | `tree-sitter-language-pack` |
 | `lsp` | Python language server: references by type, type errors (about 80 MB) | `basedpyright` |
+| `socials` | Bots in Slack (Socket Mode); Telegram bots need no extra | `slack-sdk`, `aiohttp` |
 | `recommended` | `mcp`, `cron`, `vault`, `qr`, `socks` | |
-| `all` | `recommended` + `ssh` + `browser` + `code` + `lsp` + faster Uvicorn | |
+| `all` | `recommended` + `ssh` + `browser` + `code` + `lsp` + `socials` + faster Uvicorn | |
 
 ```sh
 ~/.local/share/mevin/venv/bin/pip install 'mevin[browser]' && ~/.local/share/mevin/venv/bin/python -m playwright install chromium
