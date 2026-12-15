@@ -202,3 +202,27 @@ def test_social_chats_read_only_their_own_conversation(tmp_path):
         assert asyncio.run(g["chat_read"].run({"chat_id": social["id"]})) == "ok " + social["id"]
         assert asyncio.run(g["chat_read"].run({"chat_id": sub["id"]})) == "ok " + sub["id"]
         assert asyncio.run(g["chat_read"].run({"chat_id": own})).startswith("Ошибка")
+
+
+def test_tg_call_repeats_requests_that_did_not_get_through(monkeypatch):
+    import httpx
+    calls = []
+
+    def handler(req):
+        calls.append(req.url.path)
+        if len(calls) < 3:
+            raise httpx.ProxyError("502 Bad Gateway")
+        return httpx.Response(200, json={"ok": True, "result": 1})
+    real = httpx.AsyncClient
+    monkeypatch.setattr(socials.httpx, "AsyncClient", lambda **kw: real(transport=httpx.MockTransport(handler), **kw))
+    sleep = asyncio.sleep
+    monkeypatch.setattr(socials.asyncio, "sleep", lambda s: sleep(0))
+    assert asyncio.run(socials.tg_call("T", "sendMessage", chat_id=1, text="x")) == {"ok": True, "result": 1}
+    assert calls == ["/botT/sendMessage"] * 3
+    calls.clear()
+    monkeypatch.setattr(socials.httpx, "AsyncClient", lambda **kw: real(transport=httpx.MockTransport(lambda r: (_ for _ in ()).throw(httpx.ProxyError("502"))), **kw))
+    try:
+        asyncio.run(socials.tg_call("T", "getMe", tries=2))
+        raise AssertionError("no error")
+    except httpx.ProxyError:
+        pass
