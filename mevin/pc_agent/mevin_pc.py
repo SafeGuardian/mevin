@@ -19,7 +19,6 @@ import socket
 import subprocess
 import sys
 import tarfile
-import tempfile
 import threading
 import time
 import urllib.error
@@ -66,19 +65,34 @@ def run(job, workspace=None):
     cmd = ["powershell", "-NoProfile", "-Command", job["command"]] if win else ["bash", "-lc", job["command"]]
     base = Path(workspace) if workspace else Path.home()
     cwd = base / os.path.expanduser(job.get("cwd") or "")
-    # Output goes to files, not pipes: a server the command leaves in the background keeps a pipe open, and the result would wait for the timeout.
+    # The result comes when the shell exits: a server left in the background keeps the pipes open, so they are drained by threads
+    # that keep reading (and discarding) after the result, instead of waiting for EOF or leaving the server a closed pipe.
     try:
-        with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
-            p = subprocess.Popen(cmd, cwd=str(cwd if cwd.is_dir() else base), stdin=subprocess.DEVNULL, stdout=out, stderr=err)
-            try:
-                code, tail = p.wait(timeout=job.get("timeout") or 120), ""
-            except subprocess.TimeoutExpired:
-                p.kill()
-                p.wait()
-                code, tail = -1, "\n[время вышло]"
-            out.seek(0)
-            err.seek(0)
-            return (out.read() + err.read()).decode(errors="replace") + tail, code
+        p = subprocess.Popen(cmd, cwd=str(cwd if cwd.is_dir() else base), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        bufs, lock, keep = (bytearray(), bytearray()), threading.Lock(), [True]
+
+        def drain(f, buf):
+            with f:
+                while chunk := f.read1(65536):
+                    with lock:
+                        if keep[0] and len(buf) < 8 << 20:
+                            buf.extend(chunk)
+        readers = [threading.Thread(target=drain, args=(f, b), daemon=True) for f, b in zip((p.stdout, p.stderr), bufs)]
+        for t in readers:
+            t.start()
+        try:
+            code, tail = p.wait(timeout=job.get("timeout") or 120), ""
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.wait()
+            code, tail = -1, "\n[время вышло]"
+        deadline = time.monotonic() + 1
+        for t in readers:
+            t.join(max(0, deadline - time.monotonic()))
+        with lock:
+            keep[0] = False
+            out = bytes(bufs[0]) + bytes(bufs[1])
+        return out.decode(errors="replace") + tail, code
     except Exception as e:
         return f"Ошибка запуска: {e}", -1
 

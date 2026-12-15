@@ -78,5 +78,7 @@ def test_pc_run_returns_when_the_shell_exits_with_a_background_child():
     out, code = pc.run({"command": "true && sleep 30 & echo started; echo oops >&2", "timeout": 20})
     assert time.monotonic() - t0 < 10
     assert code == 0 and "started" in out and "oops" in out and "время вышло" not in out
+    out, code = pc.run({"command": "(for i in $(seq 300); do echo log; sleep 0.01; done) & echo started", "timeout": 20})
+    assert code == 0 and out.startswith("started")
     out, code = pc.run({"command": "echo before; sleep 30", "timeout": 1})
     assert code == -1 and "before" in out and "[время вышло]" in out
