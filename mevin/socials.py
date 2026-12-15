@@ -97,6 +97,8 @@ class Conn:
 
     async def deliver(self, conv, uid, who: str, text: str, group: bool, thread=None, reply=None):
         reply = reply or thread
+        if all(b["id"] != self.bot["id"] for b in self.hub.bots()):
+            return  # the bot was deleted; the next sync stops this connection
         if str(uid) not in set(_ids(self.cfg.get("allowed"))):
             return await self.say(conv, f"Нет доступа. Ваш id: {uid}. Добавьте его в Mevin → Боты → {self.bot.get('name')} → {TITLE[self.platform]}.", reply)
         key = self.key(conv, thread)
