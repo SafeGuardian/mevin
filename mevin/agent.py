@@ -512,7 +512,7 @@ class Runner:
             a = json.loads(call["arguments"] or "{}")
         except ValueError:
             return call
-        if not isinstance(a, dict) or a.get("server") in (True, "true") or a.get("vm") or a.get("secrets"):
+        if not isinstance(a, dict) or list(a) == ["raw"] or a.get("server") in (True, "true") or a.get("vm") or a.get("secrets"):
             return call
         from .remote import pcs
         cwd = smart.pc_cwd(str(a.get("cwd") or ""), (pcs(self.store).get(m) or {}).get("folder"))
@@ -1103,6 +1103,7 @@ class Runner:
             # nudges/empty/cut-off retries count failures in a row and reset after a successful tool call;
             # recoveries is the budget for the whole run, so a model that keeps stalling still stops.
             recoveries, cut_retries, unverified, plan_nudges = 0, 0, False, 0
+            last_in = 0  # prompt tokens of the last step, as the model server counted them
             focus = smart.task_of((self.store.chat(chat_id) or {}).get("messages", []))
             sp, sel, rest, stage, sp_project = None, None, [], None, None
             run_start = len((self.store.chat(chat_id) or {}).get("messages", []))
@@ -1140,8 +1141,12 @@ class Runner:
                     guard = smart.LoopGuard()  # a new user instruction may legitimately ask to undo an edit
                 c = self.store.chat(chat_id)
                 compressed = False
-                if s.get("autoCompress", True) and context_size(c["messages"]) > s["contextChars"] * 0.85:
+                win = llm.known_ctx(s)
+                # A small window also needs room for the answer: a file the model writes in a tool call is cut at the window's end.
+                tight = bool(win and last_in and last_in + min(6144, win // 6) > win and context_size(c["messages"]) > s["contextChars"] * 0.4)
+                if s.get("autoCompress", True) and (context_size(c["messages"]) > s["contextChars"] * 0.85 or tight):
                     compressed = await self.compress(chat_id, s["contextChars"])
+                    last_in = 0
                     c = self.store.chat(chat_id)
                 # The system prompt and tool list stay byte-identical between steps (the model server reuses its prompt cache);
                 # they are rebuilt only after compression or when the plan moves to another step. Volatile state goes to the tail.
@@ -1259,8 +1264,21 @@ class Runner:
                     sp = None
                     continue
                 ctx_retry = False
-                r = recover_tool_calls(r, set(by))
+                r = smart.unwrap_raw_calls(recover_tool_calls(r, set(by)))
                 self.update(chat_id, lambda c, u=r.get("usage") or {}: add_chat_usage(c, u), touch=False)
+                last_in = 0 if (r.get("usage") or {}).get("est") else int((r.get("usage") or {}).get("in") or 0)
+                cut = smart.cut_calls(r)
+                if cut and cut_retries < 2 and recoveries < 8:
+                    # The call's arguments end mid-way at the generation limit: running it would write half a file.
+                    cut_retries += 1; recoveries += 1
+                    self.update(chat_id, lambda c: c["messages"].remove(next(m for m in c["messages"] if m["id"] == a["id"])))
+                    self.update(chat_id, lambda c: c["messages"].append(msg("user", f"[Подсказка системы] Вызов {', '.join(cut)} оборвался на лимите длины ответа: "
+                                                                             "в окне модели не осталось места, аргументы не дошли целиком, ничего не выполнено. "
+                                                                             "Пиши большой файл частями (fs_write с первыми ~100 строками, потом дописывай следующими кусками) "
+                                                                             "или правь точечно (fs_edit, apply_patch).", system=True)))
+                    await self.compress(chat_id, s["contextChars"])
+                    last_in, sp = 0, None
+                    continue
                 self.set_msg(chat_id, a["id"], touch=True, content=r["content"], reasoning=r["reasoning"], toolCalls=r["tool_calls"], streaming=False, notice="",
                              **({"perf": r["perf"]} if r.get("perf") else {}))
                 if r["content"]:
@@ -1384,7 +1402,7 @@ class Runner:
                                 text += "\n[Модель чата не видит изображения, а модель для изображений в Настройках не задана — содержимое картинки тебе недоступно]"
                     if maximum(self.store):
                         text = self.redact(text or "")  # data policy: no secret value leaves a tool, whatever the tool
-                    text = smart.spill(text, int(s.get("toolOutputChars") or 12000), None if jroot else self.store.workspace / SPILL, tm["id"], f"workspace/{SPILL}")
+                    text = smart.spill(text, min(int(s.get("toolOutputChars") or 12000), max(4000, s["contextChars"] // 8)), None if jroot else self.store.workspace / SPILL, tm["id"], f"workspace/{SPILL}")
                     if tool is not None and sel is not None and tool not in sel:
                         sel.append(tool)  # called by name from "other tools": send its schema from now on (appended, prefix unchanged)
                     text += guard.note(call["name"], call["arguments"], status, text)
