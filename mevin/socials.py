@@ -62,10 +62,17 @@ def clean(cfg) -> dict:
     return out
 
 
-async def tg_call(token: str, method: str, **kw) -> dict:
-    async with httpx.AsyncClient(timeout=70) as cl:
-        r = await cl.post(f"https://api.telegram.org/bot{token}/{method}", json=kw)
-    return r.json()
+async def tg_call(token: str, method: str, tries: int = 4, **kw) -> dict:
+    """A request that never got through (proxy or connection error) is safe to repeat: the proxy then tries other routes."""
+    for i in range(tries):
+        try:
+            async with httpx.AsyncClient(timeout=70) as cl:
+                r = await cl.post(f"https://api.telegram.org/bot{token}/{method}", json=kw)
+            return r.json()
+        except (httpx.ProxyError, httpx.ConnectError, httpx.ConnectTimeout):
+            if i == tries - 1:
+                raise
+            await asyncio.sleep(2 * (i + 1))
 
 
 class Conn:
@@ -158,7 +165,7 @@ class TelegramConn(Conn):
                 try:
                     await self.handle(u)
                 except Exception as e:
-                    log.warning("telegram %s: %s", self.bot.get("name"), e)
+                    log.warning("telegram %s: message from %s not handled: %s", self.bot.get("name"), ((u.get("message") or {}).get("from") or {}).get("id"), e)
 
     async def say(self, conv, text, reply=None):
         text = (text or "").strip() or "Готово."
