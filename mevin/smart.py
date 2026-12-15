@@ -477,7 +477,7 @@ def state_note(plan: list | None, tips: str, used: int, budget: int, extra: str 
     left = [x for x in plan or [] if x.get("status") != "done"]
     if asks and (not brief or plan and len(left) <= 1):
         out.append("Итоговый ответ должен содержать то, что просит задача: " + " ".join(asks)
-                   + " Приводи только то, что видно в выводе инструментов этой задачи.")
+                   + (" Приводи только то, что видно в выводе инструментов этой задачи." if plan else ""))
     if extra:
         out.append(extra)
     return "\n".join(out)
@@ -541,7 +541,9 @@ _REPORT = re.compile(r"отчита|отч[её]т|итогов\w*\s+ответ|
 
 def report_asks(text: str) -> list:
     """The sentences of a request that say what the final answer must contain ("В конце коротко отчитайся: …")."""
-    text = re.sub(r"^\s*\[[^\]]*\]\s*", "", text or "")  # a service prefix ([Задача от главного агента …]) is not the user's request
+    text = text or ""
+    if text.lstrip().startswith("[Задача от главного агента"):
+        text = text.split("]", 1)[-1]  # the subagent's service prefix is not the user's request
     parts = re.split(r"(?<=[.!?])\s+|\n+", text)
     return [re.sub(r"\s+", " ", x).strip()[:400] for x in parts if _REPORT.search(x) and len(x.strip()) > 15][:3]
 
