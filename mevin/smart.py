@@ -68,6 +68,18 @@ def select_tools(tools: list, messages: list, plan: list | None, limit: int = 14
     return keep + extra, rest
 
 
+# "prefix" models: tools whose schemas every chat gets besides CORE (settings.prefixTools replaces this list)
+PREFIX_TOOLS = ("apply_patch", "run_checks", "project_info", "code_symbols", "code_def", "code_refs", "shell_start", "shell_output",
+                "shell_input", "shell_kill", "git", "web_fetch", "web_search", "chat_read", "chat_search", "fs_search", "fs_mkdir",
+                "fs_delete", "fs_rename", "view_image")
+
+
+def stable_tools(tools: list, names=None) -> tuple[list, list]:
+    """(tools sent with schemas, other tools) for a model that reuses a cached prompt start: the same set in every chat, whatever the task."""
+    want = CORE | set(names if isinstance(names, list) else PREFIX_TOOLS)
+    return [t for t in tools if t.name in want], [t for t in tools if t.name not in want]
+
+
 def find_tools(tools: list, query: str = "", names=()) -> tuple[list, str]:
     """tool_search: the description and parameters of tools the model sees only by name (up to 8)."""
     if isinstance(names, str):
@@ -458,6 +470,11 @@ def state_note(plan: list | None, tips: str, used: int, budget: int, extra: str 
         out += ["Уже сделано и подтверждено инструментами (не повторяй без причины):", "\n".join(f"- {f}" for f in task["facts"])]
     if task.get("failed"):
         out += ["Ещё не исправленные ошибки:", "\n".join(f"- {f}" for f in task["failed"])]
+    asks = report_asks(task.get("request") or task.get("goal") or "")
+    left = [x for x in plan or [] if x.get("status") != "done"]
+    if asks and (not brief or plan and len(left) <= 1):
+        out.append("Итоговый ответ должен содержать то, что просит задача: " + " ".join(asks)
+                   + " Приводи только то, что видно в выводе инструментов этой задачи.")
     if extra:
         out.append(extra)
     return "\n".join(out)
@@ -514,6 +531,15 @@ def journal(messages: list, limit: int = 40) -> str:
             c = c if len(c) <= 500 else c[:150] + " … " + c[-350:]
             out.append(f"- {m.get('toolName')}({(m.get('toolArgs') or '')[:160]}) → {m.get('toolStatus')}: {c}")
     return "\n".join(out[-limit:]) or "(инструменты не вызывались)"
+
+
+_REPORT = re.compile(r"отчита|отч[её]т|итогов\w*\s+ответ|в\s+ответе|в\s+итоге|в\s+конце", re.I)
+
+
+def report_asks(text: str) -> list:
+    """The sentences of a request that say what the final answer must contain ("В конце коротко отчитайся: …")."""
+    parts = re.split(r"(?<=[.!?])\s+|\n+", text or "")
+    return [re.sub(r"\s+", " ", x).strip()[:400] for x in parts if _REPORT.search(x) and len(x.strip()) > 15][:3]
 
 
 def task_items(text: str) -> list:
