@@ -239,4 +239,5 @@ def test_state_note_reminds_what_the_report_must_contain():
     assert "изменённые файлы" in smart.state_note(None, "", 0, 100000, "", {"request": short})
     tr = smart.state_note(None, "", 0, 100000, "", {"request": "Переведи на английский: «Добрый день». В ответе только перевод."})
     assert "только перевод" in tr and "инструментов" not in tr
+    assert len(smart.report_asks("[Еженедельный отчёт]\nВ конце дай итог по A.\nВ ответе укажи B.\nВ итоге приведи C.")) == 3
     assert smart.report_asks("[Важно] В конце перечисли изменённые файлы и вывод тестов.") == ["[Важно] В конце перечисли изменённые файлы и вывод тестов."]
