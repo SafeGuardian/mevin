@@ -391,6 +391,34 @@ def test_critic_sends_agent_back(client, monkeypatch):  # noqa: F811
     assert any(m.get("system") and "README не создан" in m["content"] for m in c["messages"])
 
 
+def test_critic_pass_ticks_plan_without_a_nudge(client, monkeypatch):  # noqa: F811
+    _setup()
+    main.store.save_settings({**main.store.settings(), "critic": True})
+    state = {"crit": 0}
+
+    async def fake(settings, messages, tools, on_delta=None, reasoning_effort=None, temperature=None):
+        if messages[0]["content"].startswith("Ты строгий проверяющий"):
+            state["crit"] += 1
+            return text('{"done": true}')
+        n = sum(m["role"] == "tool" for m in messages)
+        if n == 0:
+            return call("plan_update", items=[{"title": "A", "status": "in_progress"}, {"title": "B", "status": "pending"}])
+        if n < 4:
+            return call("fs_list", path="")
+        return text("готово")
+    monkeypatch.setattr(llm, "chat", fake)
+
+    async def go():
+        c = main.store.create_chat()
+        main.runner.send(c["id"], "сделай проект")
+        await main.runner.tasks[c["id"]]
+        return main.store.chat(c["id"])
+    c = asyncio.run(go())
+    assert state["crit"] == 1
+    assert not any(m.get("system") and "остались невыполненные шаги" in m["content"] for m in c["messages"])
+    assert [x["status"] for x in c["plan"]] == ["done", "done"]
+
+
 def test_relevant_memory_trim():
     from mevin import smart
     mem = "# Память\n" + "\n".join(f"- факт номер {i} про разное" for i in range(500)) + "\n- Пользователь любит Python и pytest"

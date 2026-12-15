@@ -1372,7 +1372,10 @@ class Runner:
                                                                               f"системный промпт сейчас {len(sp)} символов. Сожмите контекст или уменьшите базу знаний и навыки.")))
                     return last
                 left = smart.plan_left(self.store.chat(chat_id).get("plan")) if not r["tool_calls"] and top else []
-                if left and plan_nudges < 1 and recoveries < 8 and sum(m["role"] == "tool" for m in self.store.chat(chat_id)["messages"][run_start:]) >= 1:
+                run_tools = sum(m["role"] == "tool" for m in self.store.chat(chat_id)["messages"][run_start:])
+                # The critic judges the work by the journal: a plan left unticked costs no extra round, a passed check ticks it.
+                judged = top and s.get("critic", True) and critic_rounds < 2 and run_tools >= 3
+                if left and not judged and plan_nudges < 1 and recoveries < 8 and run_tools >= 1:
                     plan_nudges += 1; recoveries += 1
                     hint = ("[Подсказка системы] Ты заканчиваешь ход, а в плане остались невыполненные шаги: " + "; ".join(left[:5])
                             + ". Доделай их или, если они больше не нужны или ждут пользователя, обнови план (plan_update) и тогда дай итог.")
@@ -1395,6 +1398,8 @@ class Runner:
                             unverified = True  # one more try: a flaky judge call should not leave the result unchecked
                             v = await smart.verify(s, ms[start:], self.store.chat(chat_id).get("plan"), r["content"], task=smart.task_with_checks(req, t0))
                         missing = v["missing"] if v["status"] == smart.FAILED else []
+                        if v["status"] == smart.PASSED and left:
+                            self.update(chat_id, lambda c: c.update(plan=[{**x, "status": "done"} for x in c.get("plan") or []]))
                         self.set_msg(chat_id, a["id"], notice="", verification=v["status"], **({"verifyNote": v["reason"]} if v.get("reason") else {}))
                         if missing:
                             critic_rounds += 1
