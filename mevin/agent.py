@@ -2,11 +2,12 @@ import asyncio
 import shutil
 import re
 import secrets
+import hashlib
 import json
 import logging
 import time
 from contextlib import AsyncExitStack
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 
 import httpx
@@ -371,11 +372,31 @@ def context_size(messages: list) -> int:
     return sum(len(m.get("content", "")) + len(m.get("toolArgs") or "") + len(m.get("stateNote") or "") for m in messages[sa:])
 
 
-def add_chat_usage(c: dict, u: dict):
+def add_chat_usage(c: dict, u: dict, perf: dict | None = None, change: dict | None = None):
     t = c.setdefault("usage", {"in": 0, "out": 0, "calls": 0})
     t["in"] = t.get("in", 0) + u.get("in", 0)
     t["out"] = t.get("out", 0) + u.get("out", 0)
     t["calls"] = t.get("calls", 0) + 1
+    for k in ("cached", "prefill_n", "prefill_ms", "decode_n", "decode_ms"):
+        if (perf or {}).get(k):
+            t[k] = round(t.get(k, 0) + perf[k], 1)
+    if change:
+        t.setdefault("prompt", {})[change["why"]] = t.get("prompt", {}).get(change["why"], 0) + 1
+
+
+def prompt_change(prev: tuple | None, specs: list, messages: list, compressed: bool = False) -> tuple[tuple, dict]:
+    """Where this request's prompt first differs from the previous one in the chat, i.e. what the model server has to
+    read again: "append" (only new messages), "tools", "system" or "history" (at message `at`)."""
+    h = lambda x: hashlib.md5(json.dumps(x, ensure_ascii=False, sort_keys=True, default=str).encode()).hexdigest()
+    cur = (h(specs), [h(m) for m in messages])
+    if prev is None:
+        return cur, {"why": "first"}
+    if prev[0] != cur[0]:
+        return cur, {"why": "tools"}
+    i = next((k for k, (a, b) in enumerate(zip(prev[1], cur[1])) if a != b), min(len(prev[1]), len(cur[1])))
+    if i >= len(prev[1]):
+        return cur, {"why": "append"}
+    return cur, {"why": "system" if i == 0 else "compressed" if compressed else "history", "at": i, "of": len(cur[1])}
 
 
 class Runner:
@@ -394,6 +415,8 @@ class Runner:
         self.shells = Shells(store)
         self.shells.redact = lambda t: redact(t, self.vault)
         self.shells.on_exit = self._shell_exit
+        self.prefix_keep: dict = {}  # chat id -> the system prompt and tool selection a "prefix" model last saw
+        self.prompt_seen: dict = {}  # chat id -> hashes of the last prompt, for telemetry of what the server re-reads
         self.halt: set[str] = set()
         self.pending: dict = {}
         self.task_finished: dict = {}
@@ -880,7 +903,7 @@ class Runner:
                 notice_cb and notice_cb(f"Связь прервалась — переподключаюсь… ({attempt + 1}/{len(retry)})")
                 await asyncio.sleep(retry[attempt])
 
-    async def compress(self, chat_id: str, chars: int | None = None) -> bool:
+    async def compress(self, chat_id: str, chars: int | None = None, reason: str = "manual") -> bool:
         s = self.store.settings()
         if chars:
             s = {**s, "contextChars": chars}
@@ -909,7 +932,12 @@ class Runner:
                 + f"\n\n_Полная история до сжатия сохранена: chat_read(chat_id=\"{chat_id}\")._")
         sm = msg("summary", text, notice=f"Сжато сообщений: {len(part)}")
         gone = smart.used_tools(part)
-        self.update(chat_id, lambda c: (c["messages"].insert(cut, sm), c.update(usedTools=sorted(gone | set(c.get("usedTools") or [])))))
+        def done(c):
+            c["messages"].insert(cut, sm)
+            c.update(usedTools=sorted(gone | set(c.get("usedTools") or [])), compressions=(c.get("compressions") or [])[-99:] + [{"at": int(time.time()), "reason": reason, "msgs": len(part)}])
+            u = c.setdefault("usage", {"in": 0, "out": 0, "calls": 0})
+            u.setdefault("compress", {})[reason] = u.get("compress", {}).get(reason, 0) + 1
+        self.update(chat_id, done)
         return True
 
     async def subagent(self, task: str, title: str, parent: str | None = None, call_id: str | None = None, agent_name: str | None = None,
@@ -1106,6 +1134,12 @@ class Runner:
             last_in = 0  # prompt tokens of the last step, as the model server counted them
             focus = smart.task_of((self.store.chat(chat_id) or {}).get("messages", []))
             sp, sel, rest, stage, sp_project = None, None, [], None, None
+            kept = self.prefix_keep.get(chat_id) if llm.has_cap(s, "prefix") and not speaker else None
+            if kept and kept["key"] == (s.get("model"), sorted(by), date.today().isoformat()):
+                # A new run in the same chat (an answer, a system hint) keeps the prompt start the model server has cached.
+                sp, stage, sp_project = kept["sp"], kept["stage"], kept["project"]
+                sel = None if kept["sel"] is None else [by[n] for n in kept["sel"]]
+                rest = [by[n] for n in kept["rest"] if n in by]
             run_start = len((self.store.chat(chat_id) or {}).get("messages", []))
             ms0 = (self.store.chat(chat_id) or {}).get("messages", [])
             goal = next((m.get("content") or "" for m in reversed(ms0) if m["role"] == "user" and not m.get("system")), "")
@@ -1145,7 +1179,7 @@ class Runner:
                 # A small window also needs room for the answer: a file the model writes in a tool call is cut at the window's end.
                 tight = bool(win and last_in and last_in + min(6144, win // 6) > win and context_size(c["messages"]) > s["contextChars"] * 0.4)
                 if s.get("autoCompress", True) and (context_size(c["messages"]) > s["contextChars"] * 0.85 or tight):
-                    compressed = await self.compress(chat_id, s["contextChars"])
+                    compressed = await self.compress(chat_id, s["contextChars"], "budget" if context_size(c["messages"]) > s["contextChars"] * 0.85 else "answer_room")
                     last_in = 0
                     c = self.store.chat(chat_id)
                 # The system prompt and tool list stay byte-identical between steps (the model server reuses its prompt cache);
@@ -1159,7 +1193,7 @@ class Runner:
                     sp_project = project
                     pr = smart.project_rules(self.store.workspace / project) if project else ""
                     late_rules = "\n".join(x for x in (old, f"Правила проекта workspace/{project} (из его AGENTS.md / CLAUDE.md — соблюдай их):\n{pr}" if pr else "") if x)
-                if sp is None or compressed or project != sp_project:
+                if sp is None or (compressed and not notes) or project != sp_project:
                     sp = system_prompt(self.store, set(by), mnames, task_title, prof, group, speaker, focus=focus or smart.recent_text(c["messages"]))
                     if MESSAGE in by:
                         sp += V2_PROMPT
@@ -1179,6 +1213,9 @@ class Runner:
                     sel += [t for t in tools if (t.name in used or t.name in pinned) and t not in sel]  # a tool the model already called or found keeps its schema
                     specs = [t.spec() for t in sel]
                     rest = rest if notes else [t for t in rest if t not in sel]
+                if notes:
+                    self.prefix_keep[chat_id] = {"key": (s.get("model"), sorted(by), date.today().isoformat()), "sp": sp, "stage": stage, "project": sp_project,
+                                                 "sel": None if sel is None else [t.name for t in sel], "rest": [t.name for t in rest]}
                 full = sp + ("\n\n## Другие инструменты\nИх описание и параметры здесь не показаны: узнай через tool_search (names=[…] или query=…), потом вызывай. Имена: " + ", ".join(t.name for t in rest) if rest else "")
                 if not llm.has_vision(s) and (s.get("visionModel") or "").strip():
                     for um in [m for m in c["messages"] if m["role"] == "user" and m.get("images") and "imageText" not in m][-images.KEEP_SHOWN:]:
@@ -1226,6 +1263,7 @@ class Runner:
                 else:
                     hist.append({"role": "user", "content": note})
                 messages = [{"role": "system", "content": full}] + hist
+                self.prompt_seen[chat_id], change = prompt_change(self.prompt_seen.get(chat_id), specs, messages, compressed)
                 a = msg("assistant", streaming=True, reasoning="", toolCalls=[], **tag, **({"escalated": step_s["model"]} if step_s is not s else {}))
                 self.update(chat_id, lambda c: c["messages"].append(a))
                 buf, rbuf, last_push, last_touch = [], [], [0.0], [0.0]
@@ -1260,12 +1298,12 @@ class Runner:
                     ctx_retry = True
                     s = {**s, "contextChars": max(12000, s["contextChars"] * 2 // 3)}
                     self.update(chat_id, lambda c: c["messages"].remove(next(m for m in c["messages"] if m["id"] == a["id"])))
-                    await self.compress(chat_id, s["contextChars"])
+                    await self.compress(chat_id, s["contextChars"], "overflow")
                     sp = None
                     continue
                 ctx_retry = False
                 r = smart.unwrap_raw_calls(recover_tool_calls(r, set(by)))
-                self.update(chat_id, lambda c, u=r.get("usage") or {}: add_chat_usage(c, u), touch=False)
+                self.update(chat_id, lambda c, u=r.get("usage") or {}: add_chat_usage(c, u, r.get("perf"), change), touch=False)
                 last_in = 0 if (r.get("usage") or {}).get("est") else int((r.get("usage") or {}).get("in") or 0)
                 cut = smart.cut_calls(r)
                 if cut and cut_retries < 2 and recoveries < 8:
@@ -1276,10 +1314,10 @@ class Runner:
                                                                              "в окне модели не осталось места, аргументы не дошли целиком, ничего не выполнено. "
                                                                              "Пиши большой файл частями (fs_write с первыми ~100 строками, потом дописывай следующими кусками) "
                                                                              "или правь точечно (fs_edit, apply_patch).", system=True)))
-                    await self.compress(chat_id, s["contextChars"])
+                    await self.compress(chat_id, s["contextChars"], "cut_call")
                     last_in, sp = 0, None
                     continue
-                self.set_msg(chat_id, a["id"], touch=True, content=r["content"], reasoning=r["reasoning"], toolCalls=r["tool_calls"], streaming=False, notice="",
+                self.set_msg(chat_id, a["id"], touch=True, content=r["content"], reasoning=r["reasoning"], toolCalls=r["tool_calls"], streaming=False, notice="", promptChange=change,
                              **({"perf": r["perf"]} if r.get("perf") else {}))
                 if r["content"]:
                     last = r["content"]
@@ -1311,7 +1349,7 @@ class Runner:
                     else:
                         self.update(chat_id, lambda c: c["messages"].remove(next(m for m in c["messages"] if m["id"] == a["id"])))
                         s = {**s, "contextChars": max(12000, s["contextChars"] * 2 // 3)}
-                        await self.compress(chat_id, s["contextChars"])
+                        await self.compress(chat_id, s["contextChars"], "empty_answer")
                         sp = None
                     continue
                 if not r["tool_calls"] and not (r["content"] or "").strip():
@@ -1335,7 +1373,7 @@ class Runner:
                         self.set_msg(chat_id, a["id"], notice="Проверяю результат…")
                         req = (t0.get("request") or ms[start].get("content") or "") if start < run_start else ""
                         req = req[:6000] + ("\n\nУточнения: " + "; ".join(t0["updates"]) if req and t0.get("updates") else "")
-                        vm = smart.views_missing(req, ms[start:]) if "browser_screenshot" in by else []
+                        vm = (smart.views_missing(req, ms[start:]) if "browser_screenshot" in by else []) + smart.claims_unbacked(r["content"], ms[start:])
                         cv = smart.checks_verdict(t0) or ({"status": smart.FAILED, "missing": vm} if vm else None)
                         v = cv or await smart.verify(s, ms[start:], self.store.chat(chat_id).get("plan"), r["content"], task=smart.task_with_checks(req, t0))
                         if v["status"] == smart.UNVERIFIED and not unverified and not cv:
@@ -1406,8 +1444,14 @@ class Runner:
                     if tool is not None and sel is not None and tool not in sel:
                         sel.append(tool)  # called by name from "other tools": send its schema from now on (appended, prefix unchanged)
                     text += guard.note(call["name"], call["arguments"], status, text)
-                    self.set_msg(chat_id, tm["id"], touch=True, toolStatus=status, content=text)
-                    self.update(chat_id, lambda c: c.update(task=smart.task_state(c.get("task"), call["name"], call["arguments"], status, text)), touch=False)
+                    ms = int((time.monotonic() - started) * 1000)
+                    self.set_msg(chat_id, tm["id"], touch=True, toolStatus=status, content=text, ms=ms)
+
+                    def account(c):
+                        c.update(task=smart.task_state(c.get("task"), call["name"], call["arguments"], status, text))
+                        u = c.setdefault("usage", {"in": 0, "out": 0, "calls": 0})
+                        u["tool_n"], u["tool_ms"] = u.get("tool_n", 0) + 1, u.get("tool_ms", 0) + ms
+                    self.update(chat_id, account, touch=False)
                     self.engines.metric(call["name"] if call["name"] in by else "(unknown)", status, time.monotonic() - started)
                     oks.append(status == "DONE")
                 oks: list = []

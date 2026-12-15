@@ -2,6 +2,7 @@
 loop detection, a critic before "done", an optional bigger planner model and a prompt trimmed to what is relevant."""
 import json
 import logging
+import posixpath
 import re
 from pathlib import Path
 from datetime import datetime
@@ -416,7 +417,7 @@ def state_note(plan: list | None, tips: str, used: int, budget: int, extra: str 
     brief: a "prefix" model keeps every note in its history, so after the first one the goal, the whole plan,
     the tips and the facts (all already in the history) are left out and the history does not fill up with them."""
     task = task or {}
-    if not plan and not extra and not any(task.get(k) for k in ("facts", "failed", "where", "machine", "checks", "dirty", "tests_touched")) and used < budget * 0.5:
+    if not plan and not extra and not any(task.get(k) for k in ("facts", "failed", "where", "machine", "env", "checks", "dirty", "tests_touched")) and used < budget * 0.5:
         return ""
     out = ["[Состояние — служебная заметка, не от пользователя]", f"Сейчас {datetime.now().strftime('%H:%M')}. Контекст занят на {min(99, used * 100 // max(1, budget))}%"
            + (" — скоро будет сжатие: держи важное в плане (plan_update)." if used > budget * 0.7 else ".")]
@@ -441,6 +442,12 @@ def state_note(plan: list | None, tips: str, used: int, budget: int, extra: str 
         w = task["where"]
         out.append(f"Работа идёт на компьютере пользователя «{w['machine']}»" + (f", папка {w['path']}" if w.get("path") else "")
                    + f": продолжай там (machine={w['machine']} в pc_exec, code_*, apply_patch), не начинай заново на сервере.")
+    if (task.get("env") or {}).get("cwd") or (task.get("env") or {}).get("python") or (task.get("env") or {}).get("ports"):
+        e = task["env"]
+        out.append("Окружение (из успешных команд): " + "; ".join(x for x in (
+            f"машина {e['host']}", f"папка {e['cwd']}" + ("" if brief else " (каждая команда стартует заново: передавай cwd, а не делай cd)") if e.get("cwd") else "",
+            f"Python проекта {e['python']}" + ("" if brief else " (не системный python3/pytest)") if e.get("python") else "",
+            f"сервис на порту {', '.join(e['ports'])}" if e.get("ports") else "") if x) + ".")
     if task.get("checks"):
         out.append(f"Последняя проверка: {task['checks']['summary']}")
     if task.get("dirty"):
@@ -566,6 +573,30 @@ def views_missing(text: str, messages: list) -> list:
             for w in required_views(text) if w not in seen]
 
 
+_AFTER_CLICK = re.compile(r"(?:скриншот|снимок|screenshot)[^.\n]{0,80}(?:после|after)[^.\n]{0,40}(?:клик|нажат|click|переход)"
+                          r"|(?:после|after)[^.\n]{0,40}(?:клик|нажат|click|переход)[^.\n]{0,80}(?:скриншот|снимок|screenshot)", re.I)
+
+
+def claims_unbacked(final: str, messages: list) -> list:
+    """Claims of the final report the journal does not back, checked without the critic: a screenshot "after the click"
+    needs a click before a screenshot, "N passed" a tool output with it, ruff's "All checks passed" a ruff run that said so."""
+    done = [m for m in messages if m.get("role") == "tool" and m.get("toolStatus") == "DONE"]
+    out, final = [], final or ""
+    if _AFTER_CLICK.search(final):
+        clicks = [i for i, m in enumerate(done) if m.get("toolName") in ("browser_click", "browser_press")
+                  or (m.get("toolName") == "browser_eval" and ".click(" in (m.get("toolArgs") or ""))]
+        if not any(m.get("toolName") == "browser_screenshot" for m in done[clicks[0] + 1:] if clicks):
+            out.append("В итоге сказано, что скриншот снят после клика, но в журнале нет browser_screenshot после browser_click: "
+                       "нажми нужный элемент, сними скриншот и посмотри на него, или исправь итог.")
+    for n in dict.fromkeys(re.findall(r"\b(\d+) passed\b", final)):
+        if not any(re.search(rf"\b{n} passed\b", m.get("content") or "") for m in done):
+            out.append(f"В итоге «{n} passed», а ни один запуск тестов в журнале этого не вывел: запусти тесты и приведи их настоящий итог.")
+    if re.search(r"ruff[^.\n]{0,60}(?:all checks passed|без ошибок|чист)", final, re.I) and not any(
+            "ruff" in (m.get("toolArgs") or "") and "All checks passed" in (m.get("content") or "") for m in done):
+        out.append("В итоге сказано, что ruff проходит, но в журнале нет запуска ruff с «All checks passed»: запусти его и исправь замечания.")
+    return out
+
+
 def parse_json(text: str) -> dict | None:
     m = re.search(r"\{.*\}", text or "", re.S)
     try:
@@ -675,6 +706,8 @@ def task_state(task: dict | None, name: str, args: str, status: str, text: str) 
         status = "ERROR"
     if status == "DONE" and re.match(r"exit (?!0\b)-?\d+", text or ""):
         status = "ERROR"  # shell_exec reports a failed command as a normal result starting with its exit code
+    if status == "DONE" and isinstance(d, dict):
+        _env_state(t, name, d)
     if status == "DONE" and name not in ("plan_update", "message_user", "wait", "ask_user"):
         t["facts"] = ([f for f in t.get("facts") or [] if not f.startswith(f"{name}({a})")] + [f"{name}({a}) → {head}"])
         if len(t["facts"]) > 13:
@@ -688,6 +721,37 @@ def task_state(task: dict | None, name: str, args: str, status: str, text: str) 
         t["facts"] = [f for f in t.get("facts") or [] if not f.startswith(f"{name}({a})")]
         t["failed"] = ([f for f in t.get("failed") or [] if not f.startswith(f"{name}({a})")] + [f"{name}({a}) → {head}"])[-4:]
     return t
+
+
+_VENV_PY = re.compile(r"(?:^|[\s;&|(\"'])((?:[\w.~/-]*/)?\.?venv/bin/python[\d.]*)\b")
+_VENV_ACT = re.compile(r"(?:source|\.)\s+((?:[\w.~/-]*/)?\.?venv)/bin/activate\b")
+_VENV_NEW = re.compile(r"\bpython[\d.]*\s+-m\s+venv\s+([\w.~/-]+)")
+_SERVE = re.compile(r"\b(uvicorn|gunicorn|hypercorn|daphne|flask\s+run|http\.server|runserver|vite|next\s+(?:dev|start)|npm\s+(?:run\s+)?(?:dev|start|preview))\b")
+_PORT = re.compile(r"(?:--port[= ]|\s-p\s+|--bind[= ]\S*:|\s-b\s+\S*:|http\.server\s+|runserver\s+\S*:)(\d{2,5})\b")
+
+
+def _env_state(t: dict, name: str, d: dict):
+    """Execution environment taken from commands that succeeded: the machine, the folder, the project's Python and the
+    service ports. Commands run in a fresh shell each time, so a `cd` lasts one command; the note says where to go back."""
+    if name not in ("shell_exec", "shell_start", "pc_exec"):
+        return
+    cmd = str(d.get("command") or d.get("cmd") or "")
+    host = str(d.get("machine") or "")[:60] or ("VM Mevin" if d.get("vm") else "сервер Mevin")
+    e = dict(t.get("env") or {}) if (t.get("env") or {}).get("host") == host else {"host": host}
+    base = str(d.get("cwd") or "").strip()
+    m = re.match(r"\s*cd\s+([^\s;&|]+)\s*(?:&&|;)", cmd)
+    if m:
+        base = m[1] if m[1].startswith(("/", "~")) or not base else posixpath.join(base, m[1])
+    base = posixpath.normpath(base) if base else ""
+    if base and base != ".":
+        e["cwd"] = base[:200]
+    py = (_VENV_PY.search(cmd) or [None, None])[1] or ((_VENV_ACT.search(cmd) or _VENV_NEW.search(cmd) or [None, None])[1] or "")
+    if py:
+        py = py if py.endswith(("python",)) or re.search(r"python[\d.]*$", py) else py.rstrip("/") + "/bin/python"
+        e["python"] = (py if py.startswith(("/", "~")) or not base or base == "." else posixpath.normpath(posixpath.join(base, py)))[:200]
+    if _SERVE.search(cmd):
+        e["ports"] = list(dict.fromkeys([*(e.get("ports") or []), *_PORT.findall(cmd)]))[-3:]
+    t["env"] = e
 
 
 def _code_state(t: dict, name: str, d: dict, text: str):
