@@ -235,6 +235,8 @@ def _raw_only(arguments) -> str | None:
 
 def unwrap_raw_calls(r: dict) -> dict:
     """{"raw": "{\"name\": \"shell_exec\", \"args\": {...}}"}: the model wrapped the call in another call; take its arguments."""
+    if r.get("finish") == "length":
+        return r  # the answer was cut: a wrapped call stays raw, so cut_calls sees it
     out = []
     for c in r.get("tool_calls") or []:
         raw = _raw_only(c.get("arguments"))
