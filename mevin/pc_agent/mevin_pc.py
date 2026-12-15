@@ -19,6 +19,7 @@ import socket
 import subprocess
 import sys
 import tarfile
+import tempfile
 import threading
 import time
 import urllib.error
@@ -65,11 +66,19 @@ def run(job, workspace=None):
     cmd = ["powershell", "-NoProfile", "-Command", job["command"]] if win else ["bash", "-lc", job["command"]]
     base = Path(workspace) if workspace else Path.home()
     cwd = base / os.path.expanduser(job.get("cwd") or "")
+    # Output goes to files, not pipes: a server the command leaves in the background keeps a pipe open, and the result would wait for the timeout.
     try:
-        p = subprocess.run(cmd, cwd=str(cwd if cwd.is_dir() else base), capture_output=True, timeout=job.get("timeout") or 120)
-        return (p.stdout + p.stderr).decode(errors="replace"), p.returncode
-    except subprocess.TimeoutExpired as e:
-        return ((e.stdout or b"") + (e.stderr or b"")).decode(errors="replace") + "\n[время вышло]", -1
+        with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+            p = subprocess.Popen(cmd, cwd=str(cwd if cwd.is_dir() else base), stdin=subprocess.DEVNULL, stdout=out, stderr=err)
+            try:
+                code, tail = p.wait(timeout=job.get("timeout") or 120), ""
+            except subprocess.TimeoutExpired:
+                p.kill()
+                p.wait()
+                code, tail = -1, "\n[время вышло]"
+            out.seek(0)
+            err.seek(0)
+            return (out.read() + err.read()).decode(errors="replace") + tail, code
     except Exception as e:
         return f"Ошибка запуска: {e}", -1
 

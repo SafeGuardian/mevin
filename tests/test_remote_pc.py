@@ -1,3 +1,4 @@
+import time
 import asyncio
 import importlib.util
 from pathlib import Path
@@ -67,3 +68,15 @@ def test_shared_token_cannot_poll_as_registered_pc(tmp_path):
     main.store.db.execute("INSERT INTO pcs(id, name, token_hash) VALUES('1', 'ai-agent-server', ?)", (main._hash("pc_own"),))
     h = {"X-PC-Token": "pc_shared"}
     assert c.get("/api/pc/poll?name=ai-agent-server", headers=h).status_code == 403
+
+
+def test_pc_run_returns_when_the_shell_exits_with_a_background_child():
+    spec = importlib.util.spec_from_file_location("mevin_pc", Path(main.__file__).parent / "pc_agent" / "mevin_pc.py")
+    pc = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(pc)
+    t0 = time.monotonic()
+    out, code = pc.run({"command": "true && sleep 30 & echo started; echo oops >&2", "timeout": 20})
+    assert time.monotonic() - t0 < 10
+    assert code == 0 and "started" in out and "oops" in out and "время вышло" not in out
+    out, code = pc.run({"command": "echo before; sleep 30", "timeout": 1})
+    assert code == -1 and "before" in out and "[время вышло]" in out
