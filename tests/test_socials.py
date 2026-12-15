@@ -181,7 +181,8 @@ def test_sync_starts_restarts_and_reports_missing_slack(tmp_path, monkeypatch):
     asyncio.run(go())
 
 
-def test_social_chats_and_their_subagents_cannot_read_other_chats(tmp_path):
+def test_social_chats_read_only_their_own_conversation(tmp_path):
+    from mevin.tools import make_tool
     st = Store(tmp_path)
     own = st.create_chat("owner")["id"]
     social = st.create_chat("tg")
@@ -190,5 +191,14 @@ def test_social_chats_and_their_subagents_cannot_read_other_chats(tmp_path):
     sub = st.create_chat("sub")
     sub["parentId"] = social["id"]
     st.save_chat(sub)
-    assert not socials.is_social(st, own)
-    assert socials.is_social(st, social["id"]) and socials.is_social(st, sub["id"])
+
+    async def run(a):
+        return "ok " + a["chat_id"]
+    tools = [make_tool("chat_read", "", {}, [], run), make_tool("chat_search", "", {}, [], run), make_tool("x", "", {}, [], run)]
+    assert socials.guard_tools(st, own, tools) is tools
+    for cid in (social["id"], sub["id"]):
+        g = {t.name: t for t in socials.guard_tools(st, cid, tools)}
+        assert set(g) == {"chat_read", "x"}
+        assert asyncio.run(g["chat_read"].run({"chat_id": social["id"]})) == "ok " + social["id"]
+        assert asyncio.run(g["chat_read"].run({"chat_id": sub["id"]})) == "ok " + sub["id"]
+        assert asyncio.run(g["chat_read"].run({"chat_id": own})).startswith("Ошибка")

@@ -1118,8 +1118,7 @@ class Runner:
                 tools += self.engines.memory_tools(profile_id)
             tools += self.engines.artifact_tools(profile_id,chat_id,st.workspace)
             self.engines.catalog(chat_id, profile_id, tools)
-            private = socials.PRIVATE_TOOLS if socials.is_social(self.store, chat_id) else set()
-            tools = [t for t in tools if self.engines.permission(profile_id, t.name) and t.name not in private]
+            tools = socials.guard_tools(self.store, chat_id, [t for t in tools if self.engines.permission(profile_id, t.name)])
             pinned: set = set()  # tools found with tool_search: their schemas are sent from the next step on
             if s.get("toolSelect", True) and len(tools) > 14 + len(smart.CORE):
                 async def tool_search(a, pool=list(tools)):

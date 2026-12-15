@@ -372,19 +372,33 @@ class Hub:
         asyncio.get_running_loop().create_task(go())
 
 
-PRIVATE_TOOLS = {"chat_read", "chat_search"}
-
-
-def is_social(store, chat_id) -> bool:
-    """A Telegram/Slack conversation or a sub-agent started from one: other people talk to it, so it cannot read the owner's chats."""
+def conversation(store, chat_id) -> tuple[str, bool]:
+    """The top chat of chat_id (a sub-agent leads to its parent) and whether it is a Telegram/Slack conversation."""
     for _ in range(8):
         c = store.chat(chat_id) or {}
-        if c.get("social"):
-            return True
-        chat_id = c.get("parentId")
-        if not chat_id:
-            return False
-    return False
+        if not c.get("parentId"):
+            return chat_id, bool(c.get("social"))
+        chat_id = c["parentId"]
+    return chat_id, False
+
+
+def guard_tools(store, chat_id, tools: list) -> list:
+    """Other people talk to a social bot, so it reads only its own conversation, not the owner's chats."""
+    top, social = conversation(store, chat_id)
+    if not social:
+        return tools
+    out = []
+    for t in tools:
+        if t.name == "chat_search":
+            continue
+        if t.name == "chat_read":
+            async def read(a, run=t.run):
+                if conversation(store, a.get("chat_id") or "")[0] != top:
+                    return "Ошибка: из Telegram и Slack можно читать только этот разговор и его подзадачи."
+                return await run(a)
+            t = make_tool(t.name, t.description, t.params, t.required, read)
+        out.append(t)
+    return out
 
 
 def social_tools(hub, prof: dict | None) -> list:
