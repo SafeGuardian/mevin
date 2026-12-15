@@ -1134,10 +1134,15 @@ class Runner:
             last_in = 0  # prompt tokens of the last step, as the model server counted them
             focus = smart.task_of((self.store.chat(chat_id) or {}).get("messages", []))
             sp, sel, rest, stage, sp_project = None, None, [], None, None
+            # the prompt's inputs: a saved setting, persona or rule rebuilds the system prompt on the next run
+            pkey = (s.get("model"), sorted(by), date.today().isoformat(), hashlib.md5(json.dumps(
+                [self.store.settings(), self.store.read_kb("persona.md"), self.store.read_kb("rules.md")],
+                ensure_ascii=False, sort_keys=True, default=str).encode()).hexdigest())
             kept = self.prefix_keep.get(chat_id) if llm.has_cap(s, "prefix") and not speaker else None
-            if kept and kept["key"] == (s.get("model"), sorted(by), date.today().isoformat()):
+            sp_base = None  # the project the system prompt was built for
+            if kept and kept["key"] == pkey:
                 # A new run in the same chat (an answer, a system hint) keeps the prompt start the model server has cached.
-                sp, stage, sp_project = kept["sp"], kept["stage"], kept["project"]
+                sp, stage, sp_project, sp_base = kept["sp"], kept["stage"], kept["project"], kept.get("base", kept["project"])
                 sel = None if kept["sel"] is None else [by[n] for n in kept["sel"]]
                 rest = [by[n] for n in kept["rest"] if n in by]
             run_start = len((self.store.chat(chat_id) or {}).get("messages", []))
@@ -1187,9 +1192,11 @@ class Runner:
                 project = jroot or (c.get("task") or {}).get("project") or ""
                 notes = llm.has_cap(s, "prefix") and not speaker
                 late_rules = ""
-                if notes and sp is not None and not compressed and project != sp_project:
+                if notes and sp is not None and (project != sp_project and not compressed
+                                                 or compressed and project == sp_project and project != sp_base):
                     # a "prefix" model would reread the whole prompt for a new system prompt: the new project's rules go into the note once
-                    old = "" if sp_project in (None, "") else f"Работа перешла из workspace/{sp_project} в workspace/{project or '…'}: правила workspace/{sp_project} из системного промпта больше не действуют."
+                    prev = sp_project if sp_project != project else sp_base
+                    old = "" if prev in (None, "") or prev == project else f"Работа перешла из workspace/{prev} в workspace/{project or '…'}: правила workspace/{prev} из системного промпта больше не действуют."
                     sp_project = project
                     pr = smart.project_rules(self.store.workspace / project) if project else ""
                     late_rules = "\n".join(x for x in (old, f"Правила проекта workspace/{project} (из его AGENTS.md / CLAUDE.md — соблюдай их):\n{pr}" if pr else "") if x)
@@ -1197,7 +1204,7 @@ class Runner:
                     sp = system_prompt(self.store, set(by), mnames, task_title, prof, group, speaker, focus=focus or smart.recent_text(c["messages"]))
                     if MESSAGE in by:
                         sp += V2_PROMPT
-                    sp_project = project
+                    sp_project = sp_base = project
                     pr = smart.project_rules(Path(jroot) if jroot else self.store.workspace / project if project else None)
                     if pr:
                         sp += f"\n\n## Правила проекта {'(твой worktree)' if jroot else 'workspace/' + project} (из его AGENTS.md / CLAUDE.md — соблюдай их)\n{pr}"
@@ -1214,7 +1221,7 @@ class Runner:
                     specs = [t.spec() for t in sel]
                     rest = rest if notes else [t for t in rest if t not in sel]
                 if notes:
-                    self.prefix_keep[chat_id] = {"key": (s.get("model"), sorted(by), date.today().isoformat()), "sp": sp, "stage": stage, "project": sp_project,
+                    self.prefix_keep[chat_id] = {"key": pkey, "sp": sp, "stage": stage, "project": sp_project, "base": sp_base,
                                                  "sel": None if sel is None else [t.name for t in sel], "rest": [t.name for t in rest]}
                 full = sp + ("\n\n## Другие инструменты\nИх описание и параметры здесь не показаны: узнай через tool_search (names=[…] или query=…), потом вызывай. Имена: " + ", ".join(t.name for t in rest) if rest else "")
                 if not llm.has_vision(s) and (s.get("visionModel") or "").strip():
