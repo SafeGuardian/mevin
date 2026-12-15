@@ -16,6 +16,18 @@ from .tools import P, make_tool
 from .vault import Vault
 
 log = logging.getLogger(__name__)
+
+
+class _HideBotToken(logging.Filter):
+    """httpx logs request URLs, and a Telegram URL carries the bot's token."""
+
+    def filter(self, record):
+        if "api.telegram.org/bot" in str(record.msg) or any("api.telegram.org/bot" in str(a) for a in record.args or ()):
+            record.msg, record.args = re.sub(r"/bot[^/\s]+/", "/bot***/", record.getMessage()), ()
+        return True
+
+
+logging.getLogger("httpx").addFilter(_HideBotToken())
 TITLE = {"telegram": "Telegram", "slack": "Slack"}
 TOKENS = {"telegram": ("token",), "slack": ("botToken", "appToken")}
 CHUNK = {"telegram": 4000, "slack": 3900}
