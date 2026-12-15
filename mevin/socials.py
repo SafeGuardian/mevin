@@ -250,7 +250,11 @@ class Hub:
     def __init__(self, store, runner):
         self.store, self.runner, self.conns = store, runner, {}
         self.file = store.root / "socials.json"
-        self.map = json.loads(self.file.read_text("utf-8")) if self.file.is_file() else {}
+        try:
+            self.map = json.loads(self.file.read_text("utf-8")) if self.file.is_file() else {}
+        except ValueError:
+            log.warning("socials: %s is damaged, conversations start new chats", self.file)
+            self.map = {}
 
     def secret(self, name):
         e = Vault(self.store.root).get(name) if name else None
@@ -299,7 +303,9 @@ class Hub:
         return out
 
     def _save(self):
-        self.file.write_text(json.dumps(self.map), "utf-8")
+        tmp = self.file.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self.map), "utf-8")
+        tmp.replace(self.file)
 
     def known(self, key) -> bool:
         return key in self.map
