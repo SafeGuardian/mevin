@@ -76,6 +76,8 @@ PREFIX_TOOLS = ("apply_patch", "run_checks", "project_info", "code_symbols", "co
 
 def stable_tools(tools: list, names=None) -> tuple[list, list]:
     """(tools sent with schemas, other tools) for a model that reuses a cached prompt start: the same set in every chat, whatever the task."""
+    if len(tools) <= 14 + len(CORE):
+        return tools, []  # a catalog this small has no tool_search: every tool keeps its schema, as in select_tools
     want = CORE | set(names if isinstance(names, list) else PREFIX_TOOLS)
     return [t for t in tools if t.name in want], [t for t in tools if t.name not in want]
 
@@ -429,7 +431,9 @@ def state_note(plan: list | None, tips: str, used: int, budget: int, extra: str 
     brief: a "prefix" model keeps every note in its history, so after the first one the goal, the whole plan,
     the tips and the facts (all already in the history) are left out and the history does not fill up with them."""
     task = task or {}
-    if not plan and not extra and not any(task.get(k) for k in ("facts", "failed", "where", "machine", "env", "checks", "dirty", "tests_touched")) and used < budget * 0.5:
+    asks = report_asks(task.get("request") or task.get("goal") or "")
+    if (not plan and not extra and not any(task.get(k) for k in ("facts", "failed", "where", "machine", "env", "checks", "dirty", "tests_touched"))
+            and used < budget * 0.5 and not (asks and not brief)):
         return ""
     out = ["[Состояние — служебная заметка, не от пользователя]", f"Сейчас {datetime.now().strftime('%H:%M')}. Контекст занят на {min(99, used * 100 // max(1, budget))}%"
            + (" — скоро будет сжатие: держи важное в плане (plan_update)." if used > budget * 0.7 else ".")]
@@ -470,7 +474,6 @@ def state_note(plan: list | None, tips: str, used: int, budget: int, extra: str 
         out += ["Уже сделано и подтверждено инструментами (не повторяй без причины):", "\n".join(f"- {f}" for f in task["facts"])]
     if task.get("failed"):
         out += ["Ещё не исправленные ошибки:", "\n".join(f"- {f}" for f in task["failed"])]
-    asks = report_asks(task.get("request") or task.get("goal") or "")
     left = [x for x in plan or [] if x.get("status") != "done"]
     if asks and (not brief or plan and len(left) <= 1):
         out.append("Итоговый ответ должен содержать то, что просит задача: " + " ".join(asks)
@@ -538,7 +541,8 @@ _REPORT = re.compile(r"отчита|отч[её]т|итогов\w*\s+ответ|
 
 def report_asks(text: str) -> list:
     """The sentences of a request that say what the final answer must contain ("В конце коротко отчитайся: …")."""
-    parts = re.split(r"(?<=[.!?])\s+|\n+", text or "")
+    text = re.sub(r"^\s*\[[^\]]*\]\s*", "", text or "")  # a service prefix ([Задача от главного агента …]) is not the user's request
+    parts = re.split(r"(?<=[.!?])\s+|\n+", text)
     return [re.sub(r"\s+", " ", x).strip()[:400] for x in parts if _REPORT.search(x) and len(x.strip()) > 15][:3]
 
 

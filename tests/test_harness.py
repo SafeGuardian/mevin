@@ -215,10 +215,12 @@ def test_stable_tools_are_the_same_for_every_task():
     class T:
         def __init__(self, n):
             self.name = n
-    tools = [T(n) for n in ("shell_exec", "apply_patch", "weather_now", "browser_open", "fs_read")]
+    small = [T("shell_exec"), T("browser_open")]
+    assert smart.stable_tools(small) == (small, [])          # no tool_search in a catalog this small: every schema stays
+    tools = [T(n) for n in ("shell_exec", "apply_patch", "weather_now", "browser_open", "fs_read")] + [T(f"x{i}") for i in range(40)]
     sel, rest = smart.stable_tools(tools)
     assert [t.name for t in sel] == ["shell_exec", "apply_patch", "fs_read"]
-    assert [t.name for t in rest] == ["weather_now", "browser_open"]
+    assert [t.name for t in rest][:2] == ["weather_now", "browser_open"]
     sel, _ = smart.stable_tools(tools, ["weather_now"])
     assert [t.name for t in sel] == ["shell_exec", "weather_now", "fs_read"]
 
@@ -233,3 +235,5 @@ def test_state_note_reminds_what_the_report_must_contain():
     assert "rt_p95" not in smart.state_note(early, "", 0, 100000, "", t, brief=True)
     assert "rt_p95" in smart.state_note(early, "", 0, 100000, "", t)
     assert smart.report_asks("Привет, как дела?") == []
+    short = "Поправь опечатку в README. В ответе перечисли изменённые файлы."
+    assert "изменённые файлы" in smart.state_note(None, "", 0, 100000, "", {"request": short})

@@ -938,6 +938,8 @@ class Runner:
             u = c.setdefault("usage", {"in": 0, "out": 0, "calls": 0})
             u.setdefault("compress", {})[reason] = u.get("compress", {}).get(reason, 0) + 1
         self.update(chat_id, done)
+        if chat_id in self.prefix_keep:
+            self.prefix_keep[chat_id]["rules_for"] = None  # the note that carried the project's rules and lessons was compressed away
         return True
 
     async def subagent(self, task: str, title: str, parent: str | None = None, call_id: str | None = None, agent_name: str | None = None,
