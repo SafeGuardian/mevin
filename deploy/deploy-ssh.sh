@@ -16,10 +16,10 @@ set -euo pipefail
 HOST=${1:?usage: deploy/deploy-ssh.sh root@host [deploy|status|rollback]}
 ACTION=${2:-deploy}
 cd "$(dirname "$0")/.."
-# 0.1.1: a rollback to a slot installed by the old script also restores its unit files; 0.1.2: service.kill_mode
+# 0.1.1: a rollback to a slot installed by the old script also restores its unit files
 v=$(slotswap --version 2>/dev/null | awk '{print $2}')
-printf '0.1.2\n%s\n' "$v" | sort -VC 2>/dev/null && [ -n "$v" ] || {
-  echo "slotswap 0.1.2 or newer is needed: pipx install --force git+https://github.com/SafeGuardian/slotswap" >&2; exit 1; }
+printf '0.1.1\n%s\n' "$v" | sort -VC 2>/dev/null && [ -n "$v" ] || {
+  echo "slotswap 0.1.1 or newer is needed: pipx install --force git+https://github.com/SafeGuardian/slotswap" >&2; exit 1; }
 q() { python3 -c 'import json, sys; print(json.dumps(sys.argv[1]))' "$1"; }  # a TOML string
 args=(-c deploy.toml)
 [ -n "${MEVIN_PREFIX:-}" ] && args+=(--set "prefix=$(q "$MEVIN_PREFIX")")
@@ -37,5 +37,7 @@ print(json.dumps([x.replace("'./src[all]'", f"'./src[{sys.argv[1]}]'") for x in 
 PY
 )")
 fi
+# 0.1.2: children left after Mevin exits (a stuck shell, the browser) are killed at once, not after TimeoutStopSec
+printf '0.1.2\n%s\n' "$v" | sort -VC 2>/dev/null && args+=(--set 'service.kill_mode="mixed"')
 [ -n "${SSH_KEY:-}" ] && args+=(-i "$SSH_KEY")
 exec slotswap "$ACTION" "$HOST" "${args[@]}"

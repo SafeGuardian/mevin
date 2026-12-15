@@ -140,7 +140,7 @@ Open **http://127.0.0.1:8031**. On the first installation, the setup command ini
 | All optional integrations | `sh install.sh --extras=all` |
 | Systemd service | `sh install.sh --service` |
 | Docker Compose / pipx | [Installation guide](docs/install.md) |
-| Managed SSH deployment | `deploy/deploy-ssh.sh root@host` (requires SlotSwap 0.1.2+) |
+| Managed SSH deployment | `deploy/deploy-ssh.sh root@host` (requires SlotSwap 0.1.1+) |
 | HTTPS / nginx | [Reverse proxy configuration](deploy/nginx-example.conf) |
 
 To connect a model, open the panel settings and configure your provider, endpoint and model. See [model configuration](docs/models.md) for provider-specific options.
@@ -221,10 +221,10 @@ For network access, configure HTTPS and authentication.
 
 ### Managed deployment with SlotSwap
 
-The SSH deployment wrapper now uses [SlotSwap](https://github.com/SafeGuardian/slotswap) (0.1.2 or newer on the deployment machine) and [`deploy.toml`](deploy.toml). SlotSwap is not required for normal Mevin runtime or local pip installation.
+The SSH deployment wrapper now uses [SlotSwap](https://github.com/SafeGuardian/slotswap) (0.1.1 or newer on the deployment machine) and [`deploy.toml`](deploy.toml). SlotSwap is not required for normal Mevin runtime or local pip installation.
 
 ```bash
-pipx install 'slotswap>=0.1.2'
+pipx install 'slotswap>=0.1.1'
 deploy/deploy-ssh.sh root@host
 deploy/deploy-ssh.sh root@host status
 deploy/deploy-ssh.sh root@host rollback

@@ -42,7 +42,6 @@ data = "/var/lib/mevin"
 data_env = ["MEVIN_DATA", "MIRAGE_DATA"]
 env_file = "/etc/mevin.env"
 environment = { MEVIN_BROWSERS = "{prefix}/browsers" }
-kill_mode = "mixed" # children left after the main process exits (a stuck shell, the browser) are killed at once instead of after 60 s
 sockets = [
   { name = "web", listen = "127.0.0.1:8031" },
   { name = "api", listen = "127.0.0.1:8030" },
