@@ -65,11 +65,38 @@ def run(job, workspace=None):
     cmd = ["powershell", "-NoProfile", "-Command", job["command"]] if win else ["bash", "-lc", job["command"]]
     base = Path(workspace) if workspace else Path.home()
     cwd = base / os.path.expanduser(job.get("cwd") or "")
+    # The result comes when the shell exits: a server left in the background keeps the pipes open, so they are drained by threads
+    # that keep reading (and discarding) after the result, instead of waiting for EOF or leaving the server a closed pipe.
     try:
-        p = subprocess.run(cmd, cwd=str(cwd if cwd.is_dir() else base), capture_output=True, timeout=job.get("timeout") or 120)
-        return (p.stdout + p.stderr).decode(errors="replace"), p.returncode
-    except subprocess.TimeoutExpired as e:
-        return ((e.stdout or b"") + (e.stderr or b"")).decode(errors="replace") + "\n[время вышло]", -1
+        p = subprocess.Popen(cmd, cwd=str(cwd if cwd.is_dir() else base), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        bufs, lock, keep = (bytearray(), bytearray()), threading.Lock(), [True]
+
+        def drain(f, buf):
+            with f:
+                while chunk := f.read1(65536):
+                    with lock:
+                        if keep[0]:
+                            buf.extend(chunk)
+                            if len(buf) > 8 << 20:
+                                buf[1 << 20:len(buf) - (3 << 20)] = "\n[…вывод обрезан…]\n".encode()
+        readers = [threading.Thread(target=drain, args=(f, b), daemon=True) for f, b in zip((p.stdout, p.stderr), bufs)]
+        for t in readers:
+            t.start()
+        try:
+            code, tail = p.wait(timeout=job.get("timeout") or 120), ""
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.wait()
+            code, tail = -1, "\n[время вышло]"
+        deadline = time.monotonic() + 1
+        for t in readers:
+            t.join(max(0, deadline - time.monotonic()))
+        with lock:
+            keep[0] = False
+            out = bytes(bufs[0]) + bytes(bufs[1])
+            for b in bufs:
+                b.clear()
+        return out.decode(errors="replace") + tail, code
     except Exception as e:
         return f"Ошибка запуска: {e}", -1
 
