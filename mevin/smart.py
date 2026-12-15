@@ -68,6 +68,20 @@ def select_tools(tools: list, messages: list, plan: list | None, limit: int = 14
     return keep + extra, rest
 
 
+# "prefix" models: tools whose schemas every chat gets besides CORE (settings.prefixTools replaces this list)
+PREFIX_TOOLS = ("apply_patch", "run_checks", "project_info", "code_symbols", "code_def", "code_refs", "shell_start", "shell_output",
+                "shell_input", "shell_kill", "git", "web_fetch", "web_search", "chat_read", "chat_search", "fs_search", "fs_mkdir",
+                "fs_delete", "fs_rename", "view_image")
+
+
+def stable_tools(tools: list, names=None) -> tuple[list, list]:
+    """(tools sent with schemas, other tools) for a model that reuses a cached prompt start: the same set in every chat, whatever the task."""
+    if len(tools) <= 14 + len(CORE):
+        return tools, []  # a catalog this small has no tool_search: every tool keeps its schema, as in select_tools
+    want = CORE | set(names if isinstance(names, list) else PREFIX_TOOLS)
+    return [t for t in tools if t.name in want], [t for t in tools if t.name not in want]
+
+
 def find_tools(tools: list, query: str = "", names=()) -> tuple[list, str]:
     """tool_search: the description and parameters of tools the model sees only by name (up to 8)."""
     if isinstance(names, str):
@@ -417,7 +431,9 @@ def state_note(plan: list | None, tips: str, used: int, budget: int, extra: str 
     brief: a "prefix" model keeps every note in its history, so after the first one the goal, the whole plan,
     the tips and the facts (all already in the history) are left out and the history does not fill up with them."""
     task = task or {}
-    if not plan and not extra and not any(task.get(k) for k in ("facts", "failed", "where", "machine", "env", "checks", "dirty", "tests_touched")) and used < budget * 0.5:
+    asks = report_asks(task.get("request") or task.get("goal") or "")
+    if (not plan and not extra and not any(task.get(k) for k in ("facts", "failed", "where", "machine", "env", "checks", "dirty", "tests_touched"))
+            and used < budget * 0.5 and not (asks and not brief)):
         return ""
     out = ["[Состояние — служебная заметка, не от пользователя]", f"Сейчас {datetime.now().strftime('%H:%M')}. Контекст занят на {min(99, used * 100 // max(1, budget))}%"
            + (" — скоро будет сжатие: держи важное в плане (plan_update)." if used > budget * 0.7 else ".")]
@@ -458,6 +474,10 @@ def state_note(plan: list | None, tips: str, used: int, budget: int, extra: str 
         out += ["Уже сделано и подтверждено инструментами (не повторяй без причины):", "\n".join(f"- {f}" for f in task["facts"])]
     if task.get("failed"):
         out += ["Ещё не исправленные ошибки:", "\n".join(f"- {f}" for f in task["failed"])]
+    left = [x for x in plan or [] if x.get("status") != "done"]
+    if asks and (not brief or plan and len(left) <= 1):
+        out.append("Итоговый ответ должен содержать то, что просит задача: " + " ".join(asks)
+                   + (" Приводи только то, что видно в выводе инструментов этой задачи." if plan else ""))
     if extra:
         out.append(extra)
     return "\n".join(out)
@@ -514,6 +534,20 @@ def journal(messages: list, limit: int = 40) -> str:
             c = c if len(c) <= 500 else c[:150] + " … " + c[-350:]
             out.append(f"- {m.get('toolName')}({(m.get('toolArgs') or '')[:160]}) → {m.get('toolStatus')}: {c}")
     return "\n".join(out[-limit:]) or "(инструменты не вызывались)"
+
+
+_REPORT = re.compile(r"отчита|отч[её]т|итогов\w*\s+ответ|в\s+ответе|в\s+итоге|в\s+конце", re.I)
+
+
+def report_asks(text: str) -> list:
+    """The sentences of a request that say what the final answer must contain ("В конце коротко отчитайся: …")."""
+    text = text or ""
+    if text.lstrip().startswith("[Задача от главного агента"):
+        text = text.split("]", 1)[-1]  # the subagent's service prefix is not the user's request
+    parts = re.split(r"(?<=[.!?])\s+|\n+", text)
+    asks = [re.sub(r"\s+", " ", x).strip()[:400] for x in parts if _REPORT.search(x) and len(x.strip()) > 15]
+    keep = sorted(range(len(asks)), key=lambda i: bool(re.fullmatch(r"\[[^\]]*\]", asks[i])))[:3]  # a bracketed line ("[Еженедельный отчёт]") only fills a free slot
+    return [asks[i] for i in sorted(keep)]
 
 
 def task_items(text: str) -> list:

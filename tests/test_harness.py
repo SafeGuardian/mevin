@@ -209,3 +209,37 @@ def test_claims_unbacked_by_journal():
     assert smart.claims_unbacked(rep, [click, shot, tests]) == []
     assert len(smart.claims_unbacked("Итог: 16 passed, ruff без ошибок", [tests])) == 2
     assert len(smart.claims_unbacked(rep, [shot, tests])) == 1
+
+
+def test_stable_tools_are_the_same_for_every_task():
+    class T:
+        def __init__(self, n):
+            self.name = n
+    small = [T("shell_exec"), T("browser_open")]
+    assert smart.stable_tools(small) == (small, [])          # no tool_search in a catalog this small: every schema stays
+    tools = [T(n) for n in ("shell_exec", "apply_patch", "weather_now", "browser_open", "fs_read")] + [T(f"x{i}") for i in range(40)]
+    sel, rest = smart.stable_tools(tools)
+    assert [t.name for t in sel] == ["shell_exec", "apply_patch", "fs_read"]
+    assert [t.name for t in rest][:2] == ["weather_now", "browser_open"]
+    sel, _ = smart.stable_tools(tools, ["weather_now"])
+    assert [t.name for t in sel] == ["shell_exec", "weather_now", "fs_read"]
+
+
+def test_state_note_reminds_what_the_report_must_contain():
+    req = "Сделай проект.\n\n1. parser\n2. tests\n\nЗапусти тесты. В конце коротко отчитайся: структура проекта, вывод pytest и rt_p95."
+    assert smart.report_asks(req) == ["В конце коротко отчитайся: структура проекта, вывод pytest и rt_p95."]
+    t = {"goal": req, "request": req}
+    plan = [{"title": "a", "status": "done"}, {"title": "b", "status": "in_progress"}]
+    assert "rt_p95" in smart.state_note(plan, "", 0, 100000, "", t, brief=True)
+    early = [{"title": "a", "status": "in_progress"}, {"title": "b", "status": "pending"}]
+    assert "rt_p95" not in smart.state_note(early, "", 0, 100000, "", t, brief=True)
+    assert "rt_p95" in smart.state_note(early, "", 0, 100000, "", t)
+    assert smart.report_asks("Привет, как дела?") == []
+    short = "Поправь опечатку в README. В ответе перечисли изменённые файлы."
+    assert "изменённые файлы" in smart.state_note(None, "", 0, 100000, "", {"request": short})
+    tr = smart.state_note(None, "", 0, 100000, "", {"request": "Переведи на английский: «Добрый день». В ответе только перевод."})
+    assert "только перевод" in tr and "инструментов" not in tr
+    assert smart.report_asks("[Еженедельный отчёт]\nВ конце дай итог по A.\nВ ответе укажи B.\nВ итоге приведи C.") == [
+        "В конце дай итог по A.", "В ответе укажи B.", "В итоге приведи C."]
+    assert smart.report_asks("Сделай.\n[В конце перечисли изменённые файлы]") == ["[В конце перечисли изменённые файлы]"]
+    assert smart.report_asks("[Важно] В конце перечисли изменённые файлы и вывод тестов.") == ["[Важно] В конце перечисли изменённые файлы и вывод тестов."]

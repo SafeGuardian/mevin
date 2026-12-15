@@ -938,6 +938,8 @@ class Runner:
             u = c.setdefault("usage", {"in": 0, "out": 0, "calls": 0})
             u.setdefault("compress", {})[reason] = u.get("compress", {}).get(reason, 0) + 1
         self.update(chat_id, done)
+        if chat_id in self.prefix_keep:
+            self.prefix_keep[chat_id]["rules_for"] = None  # the note that carried the project's rules and lessons was compressed away
         return True
 
     async def subagent(self, task: str, title: str, parent: str | None = None, call_id: str | None = None, agent_name: str | None = None,
@@ -1140,9 +1142,11 @@ class Runner:
                 ensure_ascii=False, sort_keys=True, default=str).encode()).hexdigest())
             kept = self.prefix_keep.get(chat_id) if llm.has_cap(s, "prefix") and not speaker else None
             sp_base = None  # the project the system prompt was built for
+            rules_for = None  # "prefix" models: the project whose rules (and the task's lessons) the notes already carry
             if kept and kept["key"] == pkey:
                 # A new run in the same chat (an answer, a system hint) keeps the prompt start the model server has cached.
                 sp, stage, sp_project, sp_base = kept["sp"], kept["stage"], kept["project"], kept.get("base", kept["project"])
+                rules_for = kept.get("rules_for")
                 sel = None if kept["sel"] is None else [by[n] for n in kept["sel"]]
                 rest = [by[n] for n in kept["rest"] if n in by]
             run_start = len((self.store.chat(chat_id) or {}).get("messages", []))
@@ -1192,36 +1196,40 @@ class Runner:
                 project = jroot or (c.get("task") or {}).get("project") or ""
                 notes = llm.has_cap(s, "prefix") and not speaker
                 late_rules = ""
-                if notes and sp is not None and (project != sp_project and not compressed
-                                                 or compressed and project == sp_project and project != sp_base):
-                    # a "prefix" model would reread the whole prompt for a new system prompt: the new project's rules go into the note once
-                    prev = sp_project if sp_project != project else sp_base
-                    old = "" if prev in (None, "") or prev == project else f"Работа перешла из workspace/{prev} в workspace/{project or '…'}: правила workspace/{prev} из системного промпта больше не действуют."
-                    sp_project = project
-                    pr = smart.project_rules(self.store.workspace / project) if project else ""
-                    late_rules = "\n".join(x for x in (old, f"Правила проекта workspace/{project} (из его AGENTS.md / CLAUDE.md — соблюдай их):\n{pr}" if pr else "") if x)
-                if sp is None or (compressed and not notes) or project != sp_project:
-                    sp = system_prompt(self.store, set(by), mnames, task_title, prof, group, speaker, focus=focus or smart.recent_text(c["messages"]))
+                if sp is None or (compressed and not notes) or (project != sp_project and not notes):
+                    # A "prefix" model gets one system prompt in every chat (the model server reuses it across chats): what depends on the
+                    # task (the matching lessons, the project's rules) goes into the note instead.
+                    sp = system_prompt(self.store, set(by), mnames, task_title, prof, group, speaker, focus="" if notes else focus or smart.recent_text(c["messages"]))
                     if MESSAGE in by:
                         sp += V2_PROMPT
                     sp_project = sp_base = project
-                    pr = smart.project_rules(Path(jroot) if jroot else self.store.workspace / project if project else None)
+                    pr = None if notes else smart.project_rules(Path(jroot) if jroot else self.store.workspace / project if project else None)
                     if pr:
                         sp += f"\n\n## Правила проекта {'(твой worktree)' if jroot else 'workspace/' + project} (из его AGENTS.md / CLAUDE.md — соблюдай их)\n{pr}"
+                if notes and (rules_for is None or rules_for != project or compressed):
+                    old = (f"Работа перешла из workspace/{rules_for} в workspace/{project or '…'}: правила workspace/{rules_for} больше не действуют."
+                           if rules_for and rules_for != project else "")
+                    pr = smart.project_rules(Path(jroot) if jroot else self.store.workspace / project if project else None)
+                    les = smart.relevant(self.store.read_kb(LESSONS).strip(), focus, 2500) if focus and (rules_for is None or compressed) else ""
+                    late_rules = "\n".join(x for x in (
+                        old, f"Правила проекта {'(твой worktree)' if jroot else 'workspace/' + project} (из его AGENTS.md / CLAUDE.md — соблюдай их):\n{pr}" if pr else "",
+                        f"Уроки прошлых задач (lessons.md — учитывай их):\n{les}" if les.count("\n") > 0 else "") if x)
+                    rules_for = project
                 if s.get("toolSelect", True):
                     # A "prefix" model rereads the whole prompt whenever the tool list changes: there the selection is made once
                     # and only grows by the tools the model calls or finds.
                     cur = next((x.get("title") for x in c.get("plan") or [] if x.get("status") == "in_progress"), None)
                     if sel is None or (cur != stage and not notes):
                         stage = cur
-                        fresh, rest = smart.select_tools(tools, c["messages"], c.get("plan"), earlier=c.get("usedTools") or ())
+                        fresh, rest = (smart.stable_tools(tools, s.get("prefixTools")) if notes else
+                                       smart.select_tools(tools, c["messages"], c.get("plan"), earlier=c.get("usedTools") or ()))
                         sel = [t for t in sel or [] if t in fresh] + [t for t in fresh if t not in (sel or [])]
                     used = smart.used_tools(c["messages"], c.get("usedTools"))
                     sel += [t for t in tools if (t.name in used or t.name in pinned) and t not in sel]  # a tool the model already called or found keeps its schema
                     specs = [t.spec() for t in sel]
                     rest = rest if notes else [t for t in rest if t not in sel]
                 if notes:
-                    self.prefix_keep[chat_id] = {"key": pkey, "sp": sp, "stage": stage, "project": sp_project, "base": sp_base,
+                    self.prefix_keep[chat_id] = {"key": pkey, "sp": sp, "stage": stage, "project": sp_project, "base": sp_base, "rules_for": rules_for,
                                                  "sel": None if sel is None else [t.name for t in sel], "rest": [t.name for t in rest]}
                 full = sp + ("\n\n## Другие инструменты\nИх описание и параметры здесь не показаны: узнай через tool_search (names=[…] или query=…), потом вызывай. Имена: " + ", ".join(t.name for t in rest) if rest else "")
                 if not llm.has_vision(s) and (s.get("visionModel") or "").strip():
