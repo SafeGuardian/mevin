@@ -839,7 +839,7 @@ class Runner:
         """After a finished turn: lets the model add/remove long-term facts in memory.md."""
         s = self.store.settings()
         c = self.store.chat(chat_id)
-        if not s.get("autoMemory", True) or not c or c.get("parentId"):
+        if not s.get("autoMemory", True) or not c or c.get("parentId") or c.get("social"):
             return False
         msgs, n = c["messages"], len(c["messages"])
         new = [m for m in msgs[int(c.get("memoryAt") or 0):] if m["role"] in ("user", "assistant") and (m.get("content") or "").strip()]
