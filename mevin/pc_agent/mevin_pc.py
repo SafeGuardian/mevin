@@ -75,8 +75,10 @@ def run(job, workspace=None):
             with f:
                 while chunk := f.read1(65536):
                     with lock:
-                        if keep[0] and len(buf) < 8 << 20:
+                        if keep[0]:
                             buf.extend(chunk)
+                            if len(buf) > 8 << 20:
+                                buf[1 << 20:len(buf) - (3 << 20)] = "\n[…вывод обрезан…]\n".encode()
         readers = [threading.Thread(target=drain, args=(f, b), daemon=True) for f, b in zip((p.stdout, p.stderr), bufs)]
         for t in readers:
             t.start()
@@ -92,6 +94,8 @@ def run(job, workspace=None):
         with lock:
             keep[0] = False
             out = bytes(bufs[0]) + bytes(bufs[1])
+            for b in bufs:
+                b.clear()
         return out.decode(errors="replace") + tail, code
     except Exception as e:
         return f"Ошибка запуска: {e}", -1
