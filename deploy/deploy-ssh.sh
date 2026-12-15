@@ -37,5 +37,7 @@ print(json.dumps([x.replace("'./src[all]'", f"'./src[{sys.argv[1]}]'") for x in 
 PY
 )")
 fi
+# 0.1.2: children left after Mevin exits (a stuck shell, the browser) are killed at once, not after TimeoutStopSec
+printf '0.1.2\n%s\n' "$v" | sort -VC 2>/dev/null && args+=(--set 'service.kill_mode="mixed"')
 [ -n "${SSH_KEY:-}" ] && args+=(-i "$SSH_KEY")
 exec slotswap "$ACTION" "$HOST" "${args[@]}"
