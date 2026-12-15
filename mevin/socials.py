@@ -124,7 +124,10 @@ class Conn:
             runner.send(cid, msg)
             return await self.say(conv, "Добавил к текущей задаче, ответ придёт, когда агент закончит.", reply)
         loop = asyncio.get_running_loop()
-        if not runner.send(cid, msg, on_done=lambda status, final: loop.create_task(self.say(conv, final or status, reply))):
+        def done(status, final):
+            if status != "superseded":  # the answer to the agent's question continues the task under a new callback
+                loop.create_task(self.say(conv, final or status, reply))
+        if not runner.send(cid, msg, on_done=done):
             return await self.say(conv, "Не получилось запустить агента.", reply)
         loop.create_task(self.hub.watch_question(self, conv, reply, cid))
 
