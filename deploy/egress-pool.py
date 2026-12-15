@@ -64,6 +64,7 @@ class Pool:
         self.a = a
         self.good: dict[str, float] = {}  # public proxy -> TLS check latency
         self.bad: dict[tuple, float] = {}  # (route, host) -> skip until
+        self.last: dict[str, str] = {}  # host -> route that last reached it, tried first
         try:
             self.good = json.load(open(a.state))
         except (OSError, ValueError):
@@ -74,6 +75,8 @@ class Pool:
         rs = ["direct"] + self.a.upstream
         if port == 443:  # public proxies only carry TLS: their operators must not read plaintext requests
             rs += sorted(self.good, key=self.good.get)
+        if self.last.get(host) in rs:
+            rs.insert(0, rs.pop(rs.index(self.last[host])))
         return [x for x in rs if self.bad.get((x, host), 0) < now][: 2 + len(self.a.upstream) + 4]
 
     async def open(self, host: str, port: int):
@@ -87,6 +90,7 @@ class Pool:
                 else:
                     c = await via_socks(x, host, port, 8)
                 self.bad.pop((x, host), None)
+                self.last[host] = x
                 return c
             except (OSError, asyncio.TimeoutError, asyncio.IncompleteReadError) as e:
                 err = e
