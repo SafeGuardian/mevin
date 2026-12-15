@@ -164,3 +164,48 @@ def test_shell_exec_goes_to_the_task_machine(monkeypatch):
     assert go({"command": "ls", "server": True})["name"] == "shell_exec"
     me.remote.online = lambda: []
     assert go({"command": "ls"})["name"] == "shell_exec"
+
+
+def test_env_state_from_commands():
+    t = smart.task_state({}, "pc_exec", json.dumps({"machine": "box", "command": "cd notes-api && .venv/bin/python -m pytest -q"}), "DONE", "exit 0\n15 passed")
+    t = smart.task_state(t, "pc_exec", json.dumps({"machine": "box", "cwd": "notes-api", "command": "nohup .venv/bin/uvicorn app:app --port 8077 &"}), "DONE", "exit 0")
+    t = smart.task_state(t, "pc_exec", json.dumps({"machine": "box", "cwd": "other", "command": "ls"}), "DONE", "exit 1")  # failed: not where the work is
+    assert t["env"] == {"host": "box", "cwd": "notes-api", "python": "notes-api/.venv/bin/python", "ports": ["8077"]}
+    note = smart.state_note(None, "", 0, 1000, "", t)
+    assert "notes-api/.venv/bin/python" in note and "8077" in note
+    t = smart.task_state(t, "shell_exec", json.dumps({"command": "python3 -m venv /srv/app/venv"}), "DONE", "exit 0")
+    assert t["env"] == {"host": "сервер Mevin", "python": "/srv/app/venv/bin/python"}
+
+
+def test_prompt_change_names_what_is_reread():
+    m = [{"role": "system", "content": "s"}, {"role": "user", "content": "a"}]
+    fp, c = agent.prompt_change(None, [], m)
+    assert c == {"why": "first"}
+    fp, c = agent.prompt_change(fp, [], m + [{"role": "assistant", "content": "b"}])
+    assert c == {"why": "append"}
+    fp2, c = agent.prompt_change(fp, [{"name": "t"}], m)
+    assert c == {"why": "tools"}
+    _, c = agent.prompt_change(fp, [], [m[0], {"role": "user", "content": "A"}])
+    assert c == {"why": "history", "at": 1, "of": 2}
+    _, c = agent.prompt_change(fp, [], [{"role": "system", "content": "S"}, m[1]], compressed=True)
+    assert c["why"] == "system"
+
+
+def test_chat_usage_keeps_cache_and_prefill():
+    c = {}
+    agent.add_chat_usage(c, {"in": 1000, "out": 10}, {"cached": 900, "prefill_n": 100, "prefill_ms": 2500.0, "decode_ms": 800.0}, {"why": "append"})
+    agent.add_chat_usage(c, {"in": 1200, "out": 10}, {"cached": 0, "prefill_n": 1200, "prefill_ms": 30000.0}, {"why": "tools"})
+    u = c["usage"]
+    assert (u["in"], u["cached"], u["prefill_n"], u["prefill_ms"], u["decode_ms"]) == (2200, 900, 1300, 32500.0, 800.0)
+    assert u["prompt"] == {"append": 1, "tools": 1}
+
+
+def test_claims_unbacked_by_journal():
+    shot = {"role": "tool", "toolStatus": "DONE", "toolName": "browser_screenshot", "content": "ok"}
+    click = {"role": "tool", "toolStatus": "DONE", "toolName": "browser_click", "content": "ok"}
+    tests = {"role": "tool", "toolStatus": "DONE", "toolName": "shell_exec", "toolArgs": "{}", "content": "15 passed in 1s"}
+    rep = "Скриншот 1440 снят после клика «Все →». 15 passed."
+    assert len(smart.claims_unbacked(rep, [shot, click, tests])) == 1
+    assert smart.claims_unbacked(rep, [click, shot, tests]) == []
+    assert len(smart.claims_unbacked("Итог: 16 passed, ruff без ошибок", [tests])) == 2
+    assert len(smart.claims_unbacked(rep, [shot, tests])) == 1
