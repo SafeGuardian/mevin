@@ -314,7 +314,7 @@ class Hub:
         cid = self.map.get(key)
         if not cid or self.store.chat(cid) is None:
             cid = self.store.create_chat(title)["id"]
-            self.runner.update(cid, lambda c: c.update(agentId=bot["id"], **({"parentId": bot["chatId"]} if bot.get("chatId") else {})))
+            self.runner.update(cid, lambda c: c.update(agentId=bot["id"]))  # not a sub-agent chat: it can ask the user and request approvals
             self.map[key] = cid
             self._save()
         return cid

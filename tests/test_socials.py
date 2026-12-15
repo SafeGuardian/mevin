@@ -81,7 +81,7 @@ def test_telegram_dm_group_mention_and_access(tmp_path, monkeypatch):
         cid = hub.map["telegram:botX:7:"]
         assert r.sent == [(cid, "[Telegram · @av] сводка")] and out[-1][2] == {"chat_id": 7, "text": "Ответ агента"}
         chat = st.chat(cid)
-        assert chat["agentId"] == "botX" and chat["parentId"] == "main-chat"
+        assert chat["agentId"] == "botX" and not chat.get("parentId")
         await c.handle({"message": {"text": "без упоминания", "chat": {"id": -5, "type": "group"}, "from": {"id": 42}}})
         await c.handle({"message": {"text": "/new@other_bot", "chat": {"id": -5, "type": "group"}, "from": {"id": 42}}})
         assert len(r.sent) == 1
