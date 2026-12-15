@@ -338,6 +338,9 @@ class Hub:
                 asked = w
                 q = (w.get("question") or w.get("text") or json.dumps(w, ensure_ascii=False)) if isinstance(w, dict) else str(w)
                 opts = w.get("options") if isinstance(w, dict) else None
+                if q.startswith("Подтверждение в «Нужно вам»"):  # Runner.block: only the panel grants an approval
+                    await conn.say(conv, q + "\nПодтвердите в веб-панели Mevin, раздел «Нужно вам».", reply)
+                    continue
                 await conn.say(conv, "Вопрос агента: " + q + ("\n" + "\n".join(f"• {o}" for o in opts) if opts else "") + "\nОтветьте сообщением.", reply)
             if cid not in self.runner.running() and not w:
                 return
