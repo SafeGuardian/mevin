@@ -979,12 +979,21 @@ function hostLine(h) {
   return r.join(" · ");
 }
 function infraMap(inf, box) {
-  const m = inf.map, col = {ok: "var(--ok)", warn: "var(--warn)", bad: "var(--err)", idle: "var(--dim)"};
+  const mids = Object.keys(inf.maps), col = {ok: "var(--ok)", warn: "var(--warn)", bad: "var(--err)", idle: "var(--dim)"};
+  let mid = mids.includes(S.infraMapId) ? S.infraMapId : mids[0] || null;
+  if (!mid) { mid = "m" + Date.now().toString(36); inf.maps[mid] = {nodes: [], links: [], pos: {}, rev: 0, name: "Карта 1"}; }
+  S.infraMapId = localStorage.infraMapId = mid;
+  const m = inf.maps[mid];
   let sel = S.infraSel || null, tSave;
-  const save = () => { clearTimeout(tSave); S.infraSaving = true; tSave = setTimeout(() => api("/api/infra/map", {method: "PUT", body: m}).then(r => { m.rev = r.rev; }).catch(e => { toast(e.message); if (e.status === 409) setTimeout(infraPage); }).finally(() => { S.infraSaving = false; }), 400); };
+  let saving = false, again = false;
+  const save = () => { clearTimeout(tSave); tSave = setTimeout(() => {
+    if (saving) { again = true; return; }
+    saving = true; S.infraSaving = true;
+    api("/api/infra/map", {method: "PUT", body: {...m, id: mid}}).then(r => { m.rev = r.rev; }).catch(e => { toast(e.message); if (e.status === 409) setTimeout(infraPage); }).finally(() => { saving = false; S.infraSaving = false; if (again) { again = false; save(); } });
+  }, 400); };
   const pick = id => { sel = S.infraSel = id; draw(); };
   const items = () => [...inf.hosts.map(h => ({id: h.id, host: h, label: h.name})), ...m.nodes.map(n => ({id: n.id, node: n, label: n.label || MAPK[n.kind][0], kind: n.kind}))];
-  box.innerHTML = `<div class="wfbar">${Object.entries(MAPK).map(([k, [t, i]]) => `<button class="btn sm" data-madd="${k}">${icon(i)}${esc(t)}</button>`).join("")}</div>
+  box.innerHTML = `<div class="wfbar"><select id="mSel" class="in" style="max-width:180px">${Object.entries(inf.maps).map(([x, mm]) => `<option value="${x}" ${x === mid ? "selected" : ""}>${esc(mm.name || x)}</option>`).join("")}</select><button class="btn sm" id="mAdd" title="Новая карта">${icon("add")}</button>${Object.entries(MAPK).map(([k, [t, i]]) => `<button class="btn sm" data-madd="${k}">${icon(i)}${esc(t)}</button>`).join("")}</div>
     <div class="wfed"><div class="wfcanvas mmap" id="mG"></div><div class="wfins" id="mI"></div></div>
     <p class="dim small">Тяните узел, чтобы переместить. Тяните из точки справа на другой узел, чтобы связать. Щелчок по узлу или связи открывает их справа.</p>`;
   const inspector = () => {
@@ -998,7 +1007,10 @@ function infraMap(inf, box) {
       return;
     }
     const it = items().find(x => x.id === sel);
-    if (!it) { I.innerHTML = `<div class="wfih">${icon("hub")}Карта</div><div class="dim small">Серверы из раздела появляются на карте сами. Добавьте интернет, роутеры, ПК и облака кнопками сверху и соедините их. Бот, которому выданы оба сервера связи, видит её в infra_status.</div>`; return; }
+    if (!it) { I.innerHTML = `<div class="wfih">${icon("hub")}Карта</div><label class="field"><span>Название карты</span><input id="mT" value="${esc(m.name)}"></label><div class="dim small">Серверы из раздела появляются на каждой карте сами. Карт может быть несколько, у каждой свои узлы, связи и расположение. Бот, которому выданы оба сервера связи, видит её в infra_status и может рисовать через infra_map.</div>${Object.keys(inf.maps).length > 1 ? `<button class="btn sm ghost danger" id="mDelMap">${icon("delete")}Удалить карту</button>` : ""}`;
+      $("#mT").oninput = e => { m.name = e.target.value; save(); }; $("#mT").onchange = draw;
+      const dm = $("#mDelMap"); if (dm) dm.onclick = async () => { if (confirm("Удалить карту «" + m.name + "»?")) { await api("/api/infra/map/" + mid, {method: "DELETE"}).catch(e => toast(e.message)); delete inf.maps[mid]; S.infraMapId = localStorage.infraMapId = Object.keys(inf.maps)[0] || ""; infraPage(); } };
+      return; }
     if (it.host) {
       const h = it.host;
       I.innerHTML = `<div class="wfih"><span class="idot ${hostSt(h)}"></span>${esc(h.name)}</div><div class="muted small">${h.local ? "здесь работает Mevin" : esc((h.user || "root") + "@" + h.host + ":" + (h.port || 22))}</div>
@@ -1076,6 +1088,8 @@ function infraMap(inf, box) {
     inspector();
   };
   $$("[data-madd]").forEach(b => b.onclick = () => { const k = b.dataset.madd, id = "n" + Date.now().toString(36); m.nodes.push({id, label: MAPK[k][0], kind: k}); save(); pick(id); });
+  $("#mSel").onchange = e => { S.infraMapId = localStorage.infraMapId = e.target.value; S.infraSel = null; infraPage(); };
+  $("#mAdd").onclick = async () => { const x = "m" + Date.now().toString(36), nm = {nodes: [], links: [], pos: {}, rev: 0, name: "Карта " + (Object.keys(inf.maps).length + 1)}; await api("/api/infra/map", {method: "PUT", body: {...nm, id: x}}).then(r => { nm.rev = r.rev; }).catch(e => toast(e.message)); inf.maps[x] = nm; S.infraMapId = localStorage.infraMapId = x; S.infraSel = null; infraPage(); };
   draw();
 }
 async function infraPage() {

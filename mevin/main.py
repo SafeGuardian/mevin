@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import re
+import uuid
 import secrets
 import tarfile
 import time
@@ -979,19 +980,42 @@ def infra_get(who: str = Depends(auth)):
     s = store.settings()
     hide = who != "admin" and protected_control_plane()
     return {"hosts": [_infra_view(h) for h in infra.all_hosts(s)], "thresholds": {**infra.ALERTS, **(s.get("infraAlerts") or {})},
-            "interval": s.get("infraInterval") or 60, "local": s.get("infraLocal", True), "map": {} if hide else infra.clean_map(s.get("infraMap") or {})}
+            "interval": s.get("infraInterval") or 60, "local": s.get("infraLocal", True), "maps": {} if hide else infra.clean_maps(s.get("infraMaps") or s.get("infraMap") or {})}
 
 
 @app.put("/api/infra/map")
 def infra_map_put(body: dict = Body(...), who: str = Depends(auth)):
+    import re as _re
     from . import infra
     panel_only(who, "карту инфраструктуры")
-    cur = infra.clean_map(store.settings().get("infraMap") or {})["rev"]
-    if body.get("rev") is not None and body.get("rev") != cur:
-        raise HTTPException(409, "Карту успели изменить, она перечитана")
-    m = infra.clean_map(body) | {"rev": cur + 1}
-    store.save_settings({"infraMap": m})
-    return m
+    s = store.settings()
+    mm = infra.clean_maps(s.get("infraMaps") or s.get("infraMap") or {})
+    mid = str(body.get("id") or "")[:40]
+    if not mid:
+        mid = "m" + uuid.uuid4().hex[:8]
+    if not _re.fullmatch(r"m[\w-]{1,39}", mid):
+        raise HTTPException(400, "Неверный id карты")
+    with store.lock:  # check-and-increment must be atomic with concurrent bot/panel saves
+        cur = (mm.get(mid) or {}).get("rev") or 0
+        if body.get("rev") is not None and mid in mm and body.get("rev") != cur:
+            raise HTTPException(409, "Карту успели изменить, она перечитана")
+        m = infra.clean_map(body) | {"rev": cur + 1}
+        if not m["name"]:
+            m["name"] = (mm.get(mid) or {}).get("name") or f"Карта {len(mm) + 1}"
+        mm[mid] = m
+        store.save_settings({"infraMaps": mm})
+    return {"id": mid, **m}
+
+
+@app.delete("/api/infra/map/{mid}")
+def infra_map_delete(mid: str, who: str = Depends(auth)):
+    from . import infra
+    panel_only(who, "карту инфраструктуры")
+    s = store.settings()
+    mm = infra.clean_maps(s.get("infraMaps") or s.get("infraMap") or {})
+    mm.pop(mid, None)
+    store.save_settings({"infraMaps": mm})
+    return {"ok": True}
 
 
 @app.put("/api/infra/hosts/{hid}")

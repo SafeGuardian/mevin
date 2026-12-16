@@ -60,9 +60,25 @@ def test_map_is_cleaned_and_shown_to_bots(client):
                                            "links": [{"a": "nr", "b": "local", "label": "LAN"}, {"a": "local", "b": "nr"}, {"a": "nr", "b": "nr"}],
                                            "pos": {"nr": {"x": 10, "y": -5}}}).json()
     assert [n["id"] for n in r["nodes"]] == ["nr"] and len(r["links"]) == 1 and r["pos"]["nr"] == {"x": 10, "y": 0}
-    assert client.get("/api/infra").json()["map"]["links"][0]["label"] == "LAN"
+    got = client.get("/api/infra").json()["maps"]
+    assert list(got.values())[0]["links"][0]["label"] == "LAN"
     s = main.store.settings()
     assert "Роутер — Сервер Mevin (LAN)" in infra.map_text(s, infra.all_hosts(s))
+
+
+def test_several_maps_share_servers(client):
+    r1 = client.put("/api/infra/map", json={"id": "mone", "name": "Проект А", "nodes": [{"id": "n1", "label": "Роутер", "kind": "router"}], "links": [], "pos": {}}).json()
+    assert r1["id"] == "mone" and r1["name"] == "Проект А" and r1["rev"] == 1
+    r2 = client.put("/api/infra/map", json={"id": "mtwo", "name": "Проект Б", "nodes": [{"id": "n9", "label": "ПК", "kind": "pc"}], "links": [{"a": "local", "b": "n9", "label": ""}], "pos": {}}).json()
+    assert r2["rev"] == 1
+    assert client.put("/api/infra/map", json={"id": "mone", "rev": 5, "nodes": [], "links": [], "pos": {}}).status_code == 409
+    assert client.put("/api/infra/map", json={"id": "mone", "rev": 1, "name": "Проект А2", "nodes": [], "links": [], "pos": {}}).json()["rev"] == 2
+    got = client.get("/api/infra").json()["maps"]
+    assert set(got) == {"mone", "mtwo"} and got["mone"]["name"] == "Проект А2" and got["mone"]["nodes"] == []
+    s = main.store.settings()
+    assert 'Карта «Проект Б»: Сервер Mevin — ПК' in infra.map_text(s, infra.all_hosts(s))
+    assert client.delete("/api/infra/map/mtwo").status_code == 200
+    assert set(client.get("/api/infra").json()["maps"]) == {"mone"}
 
 
 def test_ssh_entry_takes_key_from_vault(client):
@@ -147,11 +163,12 @@ def test_bot_draws_map_only_around_its_servers(client):
     assert "не этот бот" in run(b2, action="remove_node", a="Роутер")
     s = main.store.settings()
     assert "Роутер — gpu (LAN)" in infra.map_text(s, infra.all_hosts(s))
-    main.store.save_settings({"infraMap": {**s["infraMap"], "nodes": s["infraMap"]["nodes"] + [{"id": "nu1", "label": "ПК", "kind": "pc"}, {"id": "nu2", "label": "ПК", "kind": "pc"}],
-                                           "links": s["infraMap"]["links"] + [{"a": "nu1", "b": "nu2", "label": ""}]}})
+    mid, mp = next(iter(s["infraMaps"].items()))
+    main.store.save_settings({"infraMaps": {mid: {**mp, "nodes": mp["nodes"] + [{"id": "nu1", "label": "ПК", "kind": "pc"}, {"id": "nu2", "label": "ПК", "kind": "pc"}],
+                                                  "links": mp["links"] + [{"a": "nu1", "b": "nu2", "label": ""}]}}})
     assert "Нет узла" in run(b1, action="unlink", a="nu1", b="nu2")
     assert "несколько" in run(None, action="unlink", a="ПК", b="gpu")
     assert "Нет своего узла" in run(None, action="remove_node")
     assert "Связь убрана" in run(None, action="unlink", a="nu1", b="nu2")
     assert "Удалён" in run(b1, action="remove_node", a="Роутер")
-    assert main.store.settings()["infraMap"]["links"] == []
+    assert list(main.store.settings()["infraMaps"].values())[0]["links"] == []

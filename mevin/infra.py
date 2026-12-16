@@ -308,16 +308,36 @@ def clean_map(m: dict) -> dict:
             links.append({"a": a, "b": b, "label": str(ln.get("label") or "")[:60]})
     pos = {str(k)[:40]: {"x": max(0, min(5000, int(v.get("x") or 0))), "y": max(0, min(5000, int(v.get("y") or 0)))}
            for k, v in list((m.get("pos") or {}).items())[:400] if isinstance(v, dict)}
-    return {"nodes": nodes, "links": links, "pos": pos, "rev": int(m.get("rev") or 0)}
+    return {"nodes": nodes, "links": links, "pos": pos, "rev": int(m.get("rev") or 0), "name": str(m.get("name") or "")[:60]}
+
+
+def clean_maps(mm: dict) -> dict:
+    """Storage is {map_id: map}. A legacy flat map migrates into the first map."""
+    if not isinstance(mm, dict):
+        mm = {}
+    if "nodes" in mm or "links" in mm or "pos" in mm or not mm:
+        mm = {"m1": {**mm, "name": mm.get("name") or "Карта 1"}} if mm else {}
+    out, ids = {}, set()
+    for mid, m in list(mm.items())[:20]:
+        mid = str(mid or "")[:40]
+        if not re.fullmatch(r"m[\w-]{1,39}", mid) or mid in ids or not isinstance(m, dict):
+            continue
+        ids.add(mid)
+        out[mid] = clean_map(m)
+    return out
 
 
 def map_text(s: dict, visible: list) -> str:
-    m = s.get("infraMap") or {}
-    names = {h["id"]: h["name"] for h in visible} | {n["id"]: n.get("label") or n["kind"] for n in m.get("nodes") or []}
+    mm = clean_maps(s.get("infraMaps") or s.get("infraMap") or {})
     hidden = {h["id"] for h in all_hosts(s)} - {h["id"] for h in visible}
-    rows = [f"{names[x['a']]} — {names[x['b']]}" + (f" ({x['label']})" if x.get("label") else "")
-            for x in m.get("links") or [] if x["a"] in names and x["b"] in names and not {x["a"], x["b"]} & hidden]
-    return "Связи на карте: " + "; ".join(rows) if rows else ""
+    out = []
+    for mid, m in mm.items():
+        names = {h["id"]: h["name"] for h in visible} | {n["id"]: n.get("label") or n["kind"] for n in m.get("nodes") or []}
+        rows = [f"{names[x['a']]} — {names[x['b']]}" + (f" ({x['label']})" if x.get("label") else "")
+                for x in m.get("links") or [] if x["a"] in names and x["b"] in names and not {x["a"], x["b"]} & hidden]
+        if rows:
+            out.append((f"Карта «{m['name']}»: " if len(mm) > 1 else "Связи на карте: ") + "; ".join(rows))
+    return "\n".join(out)
 
 
 def infra_tools(mon, store, prof: dict | None) -> list:
@@ -346,8 +366,19 @@ def infra_tools(mon, store, prof: dict | None) -> list:
             return str(x)
 
     def change_map(a):
+        with store.lock:
+            return change(a)
+
+    def change(a):
         s, p = store.settings(), live(store, prof)
-        m = clean_map(s.get("infraMap") or {})
+        mm = clean_maps(s.get("infraMaps") or s.get("infraMap") or {})
+        q = (a.get("map") or "").strip().casefold()
+        mid = next((x for x in mm if q and q in (x.casefold(), mm[x]["name"].casefold())), None) or (next(iter(mm), None) if not q else None)
+        if not mid:
+            if q:
+                return "Нет карты «%s». Карты: %s" % (a["map"], ", ".join(x["name"] for x in mm.values()) or "ни одной")
+            mid, mm[mid] = "m1", clean_map({"name": "Карта 1"})
+        m = dict(mm[mid])
         mine = (p or {}).get("id") if p and p.get("bot") else None
 
         def node(name, own=False):
@@ -394,7 +425,8 @@ def infra_tools(mon, store, prof: dict | None) -> list:
         else:
             return "action: add_node, remove_node, link или unlink"
         m["rev"] += 1
-        store.save_settings({"infraMap": clean_map(m)})
+        mm[mid] = clean_map(m)
+        store.save_settings({"infraMaps": mm})
         return done
 
     return [make_tool("infra_map", "Изменить карту в разделе «Инфраструктура»: добавить или удалить узел (Интернет, роутер, ПК, облако) "
@@ -403,7 +435,8 @@ def infra_tools(mon, store, prof: dict | None) -> list:
                        "label": P("string", "add_node: название узла; link: подпись связи (VPN, SSH 2224, 1 Гбит/с)"),
                        "kind": P("string", "add_node: тип узла", enum=list(MAP_KINDS)),
                        "a": P("string", "Узел или сервер: имя или название (remove_node, link, unlink)"),
-                       "b": P("string", "Второй узел или сервер (link, unlink)")},
+                       "b": P("string", "Второй узел или сервер (link, unlink)"),
+                       "map": P("string", "Карта по имени или id; без него первая")},
                       ["action"], edit_map),
             make_tool("infra_status", "Состояние серверов из раздела «Инфраструктура»: нагрузка, память, диски, GPU (температура, частота), "
                       "контейнеры, упавшие службы и активные тревоги. Команды на сервере: ssh_exec с server = имя сервера.",
