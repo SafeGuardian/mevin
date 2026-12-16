@@ -257,7 +257,7 @@ async def ssh_copy(e1: dict, src: str, e2: dict, dst: str, known_hosts: Path, ti
         chk = await c1.run(f"test -e {q(src)} || echo missing-copy-src", check=False)
         if "missing-copy-src" in (chk.stdout or ""):
             raise ValueError(f"На «{e1.get('name')}» нет «{src}»")
-        mk = await c2.run(f"mkdir -p {q(staging)}", check=False)
+        mk = await c2.run(f"mkdir -p {q(staging)} && chmod 700 {q(staging)}", check=False)
         if mk.exit_status:
             raise ValueError(f"На «{e2.get('name')}» не создать каталог в {dp}: {(mk.stderr or '').strip()[:200]}")
         rp = await c1.create_process(f"tar -C {q(sp)} -cf - {q(sn)}", encoding=None)
@@ -279,21 +279,23 @@ async def ssh_copy(e1: dict, src: str, e2: dict, dst: str, known_hosts: Path, ti
             n = await asyncio.wait_for(pump(), timeout)
             r = await rp.wait(check=False)
             w = await wp.wait(check=False)
-        except Exception:
-            await c2.run(f"rm -rf {q(staging)}", check=False)
+        except BaseException:
+            try:
+                await asyncio.wait_for(c2.run(f"rm -rf {q(staging)}", check=False), 30)
+            except BaseException:
+                pass
             raise
         if r.exit_status or w.exit_status:
             err = (r.stderr or w.stderr or "").strip()[:300]
             await c2.run(f"rm -rf {q(staging)}", check=False)
             raise ValueError(f"Копирование оборвалось (источник rc={r.exit_status}, приёмник rc={w.exit_status}): {err}")
-        ver = await c2.run(f"ls -A {q(staging)}", check=False)
-        if (ver.stdout or "").split() != [sn]:
+        ver = await c2.run(f'[ "$(ls -A {q(staging)} | wc -l)" = 1 ] && [ -e {q(staging + "/" + sn)} ]', check=False)
+        if ver.exit_status:
             await c2.run(f"rm -rf {q(staging)}", check=False)
             raise ValueError("В архиве с источника не то содержимое, копирование отменено")
         inner = q(staging + "/" + sn)
         place = await c2.run(
-            f"mv -T {inner} {q(target)} 2>/dev/null"
-            f" || {{ [ -d {q(target)} ] && [ -d {inner} ] && cp -a {inner}/. {q(target)}/; }}", check=False)
+            f"mv -T {inner} {q(target)} 2>/dev/null || cp -aT {inner} {q(target)}", check=False)
         cl = await c2.run(f"rm -rf {q(staging)}", check=False)
         if place.exit_status:
             raise ValueError(f"Не положить копию в {target}: {(place.stderr or '').strip()[:200]}")
