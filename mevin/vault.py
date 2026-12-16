@@ -232,6 +232,51 @@ async def ssh_run(e: dict, command: str, timeout: int, known_hosts: Path, upload
         return f"[exit {r.exit_status}]\n{out}"
 
 
+async def ssh_copy(e1: dict, src: str, e2: dict, dst: str, known_hosts: Path, timeout: int = 1800) -> str:
+    """Stream a file or directory from one server to another through Mevin as a tar archive:
+    permissions survive, binary data never enters the model context."""
+    import posixpath
+    import shlex
+    q = shlex.quote
+    into = dst.endswith("/")
+    src, dst = src.rstrip("/"), dst.rstrip("/")
+    sp, sn = posixpath.split(src)
+    dp, dn = posixpath.split(dst)
+    sp, dp = sp or "/", dp or "/"
+    if into or not dn:
+        dn = sn
+    async with ssh_connect(e1, known_hosts) as c1, ssh_connect(e2, known_hosts) as c2:
+        chk = await c1.run(f"test -e {q(src)} || echo missing-copy-src", check=False)
+        if "missing-copy-src" in (chk.stdout or ""):
+            raise ValueError(f"На «{e1.get('name')}» нет «{src}»")
+        mk = await c2.run(f"mkdir -p {q(dp)}", check=False)
+        if mk.exit_status:
+            raise ValueError(f"На «{e2.get('name')}» не создать {dp}: {(mk.stderr or '').strip()[:200]}")
+        rp = await c1.create_process(f"tar -C {q(sp)} -cf - {q(sn)}", encoding=None)
+        wp = await c2.create_process(f"tar -C {q(dp)} -xf -", encoding=None)
+
+        async def pump():
+            n = 0
+            while True:
+                chunk = await rp.stdout.read(1 << 16)
+                if not chunk:
+                    break
+                wp.stdin.write(chunk)
+                n += len(chunk)
+            wp.stdin.write_eof()
+            return n
+
+        n = await asyncio.wait_for(pump(), timeout)
+        r = await rp.wait(check=False)
+        w = await wp.wait(check=False)
+        if r.exit_status or w.exit_status:
+            err = (r.stderr or w.stderr or "").strip()[:300]
+            raise ValueError(f"Копирование оборвалось (источник rc={r.exit_status}, приёмник rc={w.exit_status}): {err}")
+        if dn != sn:
+            await c2.run(f"mv {q(dp + '/' + sn)} {q(dp + '/' + dn)}", check=False)
+        return f"Скопировано {n} байт: {e1.get('name')}:{src} → {e2.get('name')}:{dp}/{dn}"
+
+
 def vault_tools(vault: Vault, store, confirm=None, server=None) -> list:
     """confirm(kind, server, command, cwd) -> text: a dangerous SSH command goes to the user instead of running.
     server(name) -> connection of a server from the Infrastructure section, which names its key in the vault."""
@@ -265,6 +310,13 @@ def vault_tools(vault: Vault, store, confirm=None, server=None) -> list:
         out = redact(out, vault)
         return out if len(out) <= 12000 else out[:6000] + f"\n[…{len(out) - 12000} символов пропущено, сузь вывод: tail, grep, --since…]\n" + out[-6000:]
 
+    async def scopy(a):
+        e1, e2 = entry(a["src_server"]), entry(a["dst_server"])
+        if e1 is e2 or (e1.get("host"), e1.get("port")) == (e2.get("host"), e2.get("port")):
+            raise ValueError("Источник и приёмник совпадают: используй ssh_exec с cp")
+        vault.audit(f"{e1.get('name')}→{e2.get('name')}", f"ssh_copy {a['src_path']}")
+        return await ssh_copy(e1, a["src_path"], e2, a["dst_path"], kh, min(int(a.get("timeout") or 1800), 7200))
+
     async def supload(a):
         e = entry(a.get("server", ""))
         data = a["content"].encode() if a.get("content") is not None else None
@@ -287,6 +339,11 @@ def vault_tools(vault: Vault, store, confirm=None, server=None) -> list:
                   "Секреты не показываются. Опасные команды (удаление, перезагрузка, mkfs, dd…) уходят пользователю на подтверждение.",
                   {"server": P("string", "Имя записи vault или сервера из «Инфраструктуры»"), "command": P("string", "Команда shell"), "timeout": P("integer", "Секунд, по умолчанию 120")},
                   ["server", "command"], sexec),
+        make_tool("ssh_copy", "Скопировать файл или каталог с одного сервера на другой напрямую (tar-поток через Mevin, права сохраняются). "
+                  "Данные не проходят через модель. dst_path — полный путь; с / на конце имя сохраняется.",
+                  {"src_server": P("string", "Сервер-источник: имя записи vault или сервера из «Инфраструктуры»"), "src_path": P("string", "Путь на источнике"),
+                   "dst_server": P("string", "Сервер-приёмник"), "dst_path": P("string", "Путь на приёмнике; с / на конце — каталог"), "timeout": P("integer", "Секунд, по умолчанию 1800")},
+                  ["src_server", "src_path", "dst_server", "dst_path"], scopy),
         make_tool("ssh_upload", "Записать файл на удалённый сервер по SFTP: текст content или файл from из синхронизированной папки.",
                   {"server": P("string", "Имя записи vault или сервера из «Инфраструктуры»"), "path": P("string", "Путь на удалённом сервере"), "content": P("string", "Текст файла"),
                    "from": P("string", "Файл в синхронизированной папке")}, ["server", "path"], supload),

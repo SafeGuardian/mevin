@@ -42,10 +42,10 @@ def test_ssh_exec_with_vault_entry(tmp_path):
                 return u == "bob" and p == "pw-123456"
 
         async def proc(p):
-            p.stdout.write(f"ran: {p.command} pw-123456\n")
+            p.stdout.write(f"ran: {p.command} pw-123456\n".encode())
             p.exit(0)
 
-        srv = await asyncssh.create_server(S, "127.0.0.1", 0, server_host_keys=[key], process_factory=proc)
+        srv = await asyncssh.create_server(S, "127.0.0.1", 0, server_host_keys=[key], process_factory=proc, encoding=None)
         port = srv.sockets[0].getsockname()[1]
         try:
             v = Vault(tmp_path)
@@ -64,4 +64,56 @@ def test_ssh_exec_with_vault_entry(tmp_path):
                 await t["ssh_exec"].run({"server": "nope", "command": "x"})
         finally:
             srv.close()
+    asyncio.run(go())
+
+
+def test_ssh_copy_between_servers(tmp_path):
+    async def go():
+        key = asyncssh.generate_private_key("ssh-ed25519")
+        received = {}
+
+        class S(asyncssh.SSHServer):
+            def begin_auth(self, u):
+                return True
+
+            def password_auth_supported(self):
+                return True
+
+            def validate_password(self, u, p):
+                return p == "pw-123456"
+
+        async def proc(p):
+            cmd = p.command or ""
+            if cmd.startswith("tar -C") and "-cf -" in cmd:
+                p.stdout.write(b"bin\x00\xff" * 5000)
+                p.exit(0)
+            elif cmd.startswith("tar -C") and "-xf -" in cmd:
+                received["data"] = await p.stdin.read()
+                p.exit(0)
+            elif "missing-copy-src" in cmd:
+                p.exit(0)
+            elif cmd.startswith("mkdir") or cmd.startswith("mv"):
+                received.setdefault("mv", cmd if cmd.startswith("mv") else None)
+                p.exit(0)
+            else:
+                p.exit(0)
+
+        srv = await asyncssh.create_server(S, "127.0.0.1", 0, server_host_keys=[key], process_factory=proc, encoding=None)
+        srv2 = await asyncssh.create_server(S, "127.0.0.1", 0, server_host_keys=[key], process_factory=proc, encoding=None)
+        try:
+            p1 = srv.sockets[0].getsockname()[1]
+            p2 = srv2.sockets[0].getsockname()[1]
+            v = Vault(tmp_path)
+            v.put({"id": "s1", "name": "one", "kind": "ssh", "host": "127.0.0.1", "port": p1, "user": "bob", "secret": "pw-123456"}, 1)
+            v.put({"id": "s2", "name": "two", "kind": "ssh", "host": "127.0.0.1", "port": p2, "user": "bob", "secret": "pw-123456"}, 1)
+            t = {x.name: x for x in vault_tools(v, main.store)}
+            out = await t["ssh_copy"].run({"src_server": "one", "src_path": "/opt/app", "dst_server": "two", "dst_path": "/opt/app"})
+            assert "Скопировано" in out, out
+            assert received["data"] == b"bin\x00\xff" * 5000
+            assert "pw-123456" not in out
+            with pytest.raises(ValueError):
+                await t["ssh_copy"].run({"src_server": "one", "src_path": "/x", "dst_server": "one", "dst_path": "/y"})
+        finally:
+            srv.close()
+            srv2.close()
     asyncio.run(go())
