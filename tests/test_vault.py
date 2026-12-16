@@ -92,8 +92,12 @@ def test_ssh_copy_between_servers(tmp_path):
                 p.exit(0)
             elif "missing-copy-src" in cmd:
                 p.exit(0)
-            elif cmd.startswith("mkdir") or cmd.startswith("mv"):
-                received.setdefault("mv", cmd if cmd.startswith("mv") else None)
+            elif cmd.startswith("mkdir") or cmd.startswith("mv") or cmd.startswith("rm"):
+                if cmd.startswith("mv"):
+                    received["mv"] = cmd
+                p.exit(0)
+            elif cmd.startswith("ls -A"):
+                p.stdout.write(b"app\n")
                 p.exit(0)
             else:
                 p.exit(0)

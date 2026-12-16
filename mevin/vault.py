@@ -234,26 +234,34 @@ async def ssh_run(e: dict, command: str, timeout: int, known_hosts: Path, upload
 
 async def ssh_copy(e1: dict, src: str, e2: dict, dst: str, known_hosts: Path, timeout: int = 1800) -> str:
     """Stream a file or directory from one server to another through Mevin as a tar archive:
-    permissions survive, binary data never enters the model context."""
+    permissions survive, binary data never enters the model context. Paths must be absolute.
+    The archive is unpacked in a private staging directory (modern tar refuses ".." members),
+    the single expected top entry is verified, and only then moved into place."""
     import posixpath
     import shlex
+    import uuid as _uuid
     q = shlex.quote
+    if not src.startswith("/") or not dst.startswith("/"):
+        raise ValueError("Нужны полные пути от корня, например /opt/app")
     into = dst.endswith("/")
-    src, dst = src.rstrip("/"), dst.rstrip("/")
+    src = src.rstrip("/")
     sp, sn = posixpath.split(src)
-    dp, dn = posixpath.split(dst)
-    sp, dp = sp or "/", dp or "/"
-    if into or not dn:
-        dn = sn
+    sp = sp or "/"
+    if not sn:
+        raise ValueError("Нельзя копировать корень /")
+    target = (dst + sn) if into else dst.rstrip("/")
+    dp, dn = posixpath.split(target)
+    dp = dp or "/"
+    staging = f"{dp}/.ssh-copy-{_uuid.uuid4().hex[:12]}"
     async with ssh_connect(e1, known_hosts) as c1, ssh_connect(e2, known_hosts) as c2:
         chk = await c1.run(f"test -e {q(src)} || echo missing-copy-src", check=False)
         if "missing-copy-src" in (chk.stdout or ""):
             raise ValueError(f"На «{e1.get('name')}» нет «{src}»")
-        mk = await c2.run(f"mkdir -p {q(dp)}", check=False)
+        mk = await c2.run(f"mkdir -p {q(staging)}", check=False)
         if mk.exit_status:
-            raise ValueError(f"На «{e2.get('name')}» не создать {dp}: {(mk.stderr or '').strip()[:200]}")
+            raise ValueError(f"На «{e2.get('name')}» не создать каталог в {dp}: {(mk.stderr or '').strip()[:200]}")
         rp = await c1.create_process(f"tar -C {q(sp)} -cf - {q(sn)}", encoding=None)
-        wp = await c2.create_process(f"tar -C {q(dp)} -xf -", encoding=None)
+        wp = await c2.create_process(f"tar -C {q(staging)} -xf -", encoding=None)
 
         async def pump():
             n = 0
@@ -262,19 +270,34 @@ async def ssh_copy(e1: dict, src: str, e2: dict, dst: str, known_hosts: Path, ti
                 if not chunk:
                     break
                 wp.stdin.write(chunk)
+                await wp.stdin.drain()  # backpressure: a slow receiver must not pile up Mevin's memory
                 n += len(chunk)
             wp.stdin.write_eof()
             return n
 
-        n = await asyncio.wait_for(pump(), timeout)
-        r = await rp.wait(check=False)
-        w = await wp.wait(check=False)
+        try:
+            n = await asyncio.wait_for(pump(), timeout)
+            r = await rp.wait(check=False)
+            w = await wp.wait(check=False)
+        except Exception:
+            await c2.run(f"rm -rf {q(staging)}", check=False)
+            raise
         if r.exit_status or w.exit_status:
             err = (r.stderr or w.stderr or "").strip()[:300]
+            await c2.run(f"rm -rf {q(staging)}", check=False)
             raise ValueError(f"Копирование оборвалось (источник rc={r.exit_status}, приёмник rc={w.exit_status}): {err}")
-        if dn != sn:
-            await c2.run(f"mv {q(dp + '/' + sn)} {q(dp + '/' + dn)}", check=False)
-        return f"Скопировано {n} байт: {e1.get('name')}:{src} → {e2.get('name')}:{dp}/{dn}"
+        ver = await c2.run(f"ls -A {q(staging)}", check=False)
+        if (ver.stdout or "").split() != [sn]:
+            await c2.run(f"rm -rf {q(staging)}", check=False)
+            raise ValueError("В архиве с источника не то содержимое, копирование отменено")
+        inner = q(staging + "/" + sn)
+        place = await c2.run(
+            f"mv -T {inner} {q(target)} 2>/dev/null"
+            f" || {{ [ -d {q(target)} ] && [ -d {inner} ] && cp -a {inner}/. {q(target)}/; }}", check=False)
+        cl = await c2.run(f"rm -rf {q(staging)}", check=False)
+        if place.exit_status:
+            raise ValueError(f"Не положить копию в {target}: {(place.stderr or '').strip()[:200]}")
+        return f"Скопировано {n} байт: {e1.get('name')}:{src} → {e2.get('name')}:{target}"
 
 
 def vault_tools(vault: Vault, store, confirm=None, server=None) -> list:
@@ -314,6 +337,11 @@ def vault_tools(vault: Vault, store, confirm=None, server=None) -> list:
         e1, e2 = entry(a["src_server"]), entry(a["dst_server"])
         if e1 is e2 or (e1.get("host"), e1.get("port")) == (e2.get("host"), e2.get("port")):
             raise ValueError("Источник и приёмник совпадают: используй ssh_exec с cp")
+        from .tools import strict
+        if strict(store) and not a.get("_approved"):
+            if confirm is None:
+                return "Ошибка: копирование между серверами выполняется только после подтверждения пользователя, а спросить его здесь нельзя"
+            return await confirm("ssh", e2.get("id") or a["dst_server"], f"scp {a['src_path']} → {a['dst_path']}", "", label=e2.get("name") or "")
         vault.audit(f"{e1.get('name')}→{e2.get('name')}", f"ssh_copy {a['src_path']}")
         return await ssh_copy(e1, a["src_path"], e2, a["dst_path"], kh, min(int(a.get("timeout") or 1800), 7200))
 
