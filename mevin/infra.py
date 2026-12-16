@@ -4,6 +4,7 @@ serves many servers and the model never sees it."""
 import asyncio
 import json
 import logging
+import re
 
 from .store import new_id, now_ms
 from .tools import P, make_tool
@@ -13,9 +14,11 @@ KEEP_MS = 7 * 24 * 3600 * 1000
 ALERTS = {"disk": 95, "mem": 95, "gpuTemp": 85}
 SCRIPT = r"""LC_ALL=C; export LC_ALL
 echo "load=$(cut -d' ' -f1 /proc/loadavg)"; echo "cpus=$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN)"
+c1=$(head -1 /proc/stat); sleep 1; c2=$(head -1 /proc/stat)
+printf '%s\n%s\n' "$c1" "$c2" | awk '{t=0;for(i=2;i<=NF;i++)t+=$i;id=$5+$6;if(NR==1){t1=t;i1=id}else if(t>t1)printf "cpu=%.1f\n",100*(1-(id-i1)/(t-t1))}'
 echo "uptime=$(cut -d' ' -f1 /proc/uptime)"
 awk '/^MemTotal:/{t=$2}/^MemAvailable:/{a=$2}END{print "mem="t"|"a}' /proc/meminfo
-df -P -k -x tmpfs -x devtmpfs -x overlay -x squashfs -x efivarfs 2>/dev/null | awk 'NR>1&&$2>0{print "disk="$6"|"$2"|"$3}'
+df -P -k -x tmpfs -x devtmpfs -x overlay -x squashfs -x efivarfs 2>/dev/null | awk 'NR>1&&$2>0{print "disk="$6"|"$2"|"($2-$4)}'
 command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi --query-gpu=name,temperature.gpu,clocks.sm,utilization.gpu,memory.used,memory.total,power.draw --format=csv,noheader,nounits 2>/dev/null | sed 's/^/gpu=/'
 command -v docker >/dev/null 2>&1 && docker ps -a --format '{{.Names}}|{{.Status}}' 2>/dev/null | sed 's/^/ct=/'
 command -v systemctl >/dev/null 2>&1 && systemctl --failed --no-legend --plain 2>/dev/null | awk '$1!=""{print "failed="$1}'
@@ -40,6 +43,8 @@ def parse(text: str) -> dict:
         k, _, v = line.strip().partition("=")
         if k == "load":
             d["load"] = _num(v)
+        elif k == "cpu":
+            d["cpu"] = _num(v)
         elif k == "cpus":
             d["cpus"] = _num(v, int)
         elif k == "uptime":
@@ -86,8 +91,15 @@ def allowed(prof: dict | None, h: dict) -> bool:
     """The owner's agent sees every server; a bot sees the ones ticked on its page."""
     if not (prof and prof.get("bot")):
         return True
-    names = {str(x).casefold() for x in prof.get("infra") or []}
-    return h["id"].casefold() in names or h["name"].casefold() in names
+    return h["id"] in (prof.get("infra") or [])
+
+
+def live(store, prof: dict | None) -> dict | None:
+    """The profile as saved now, so a grant removed mid-run stops working at once. A deleted bot keeps no servers."""
+    if not (prof and prof.get("bot")):
+        return prof
+    cur = next((a for a in store.settings().get("agents") or [] if a.get("id") == prof.get("id")), None)
+    return cur or {**prof, "infra": []}
 
 
 def ssh_entry(vault, h: dict) -> dict:
@@ -132,13 +144,24 @@ class Monitor:
         self.active: dict[str, dict] = {}  # host id -> {alert key: text}
         self.started: dict[str, set] = {}  # containers seen running; one that never ran is not an alert
         self.fails: dict[str, int] = {}
+        self.unit0: dict[str, set] = {}  # units already failed when watching began: shown, but not an alert
         self.wake = asyncio.Event()
         init_db(store)
 
     async def _run(self, h: dict) -> str:
         if h.get("local"):
-            p = await asyncio.create_subprocess_exec("sh", "-c", SCRIPT, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
-            out, _ = await asyncio.wait_for(p.communicate(), 30)
+            p = await asyncio.create_subprocess_exec("sh", "-c", SCRIPT, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, start_new_session=True)
+            try:
+                out, _ = await asyncio.wait_for(p.communicate(), 30)
+            except BaseException:
+                import os
+                import signal
+                try:
+                    os.killpg(p.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                await p.wait()
+                raise
             return out.decode(errors="replace")
         from .vault import ssh_run
         e = ssh_entry(self.vault, h)
@@ -165,10 +188,16 @@ class Monitor:
                 return
         else:
             self.fails[h["id"]] = 0
-        ran = self.started.setdefault(h["id"], set())
-        ran |= {c["name"] for c in d.get("containers") or [] if c["up"]}
-        now = {k: v for k, v in alerts(s, d) if not k.startswith("ct:") or k[3:] in ran}
         old = self.active.get(h["id"], {})
+        ran = self.started.setdefault(h["id"], set())
+        if d.get("error"):  # what was wrong before the outage cannot be measured now, so it is neither new nor resolved
+            now = {**old, **dict(alerts(s, d))}
+        else:
+            ran |= {c["name"] for c in d.get("containers") or [] if c["up"]}
+            failed = set(d.get("failed") or [])
+            u0 = self.unit0.setdefault(h["id"], set(failed))
+            u0 &= failed  # a unit that came back and fails again is news
+            now = {k: v for k, v in alerts(s, d) if not (k.startswith("ct:") and k[3:] not in ran) and not (k.startswith("unit:") and k[5:] in u0)}
         new = [v for k, v in now.items() if k not in old]
         gone = [v for k, v in old.items() if k not in now]
         self.active[h["id"]] = now
@@ -217,8 +246,10 @@ def summary(h: dict, d: dict | None, active: dict | None = None) -> str:
     if d.get("error"):
         return f"{h['name']}: не отвечает ({d['error'][:200]})"
     parts = []
+    if d.get("cpu") is not None:
+        parts.append(f"CPU {d['cpu']:.0f}%")
     if d.get("load") is not None:
-        parts.append(f"нагрузка {d['load']:.2f} на {d.get('cpus') or '?'} ядер")
+        parts.append(f"очередь задач (load average) {d['load']:.2f} на {d.get('cpus') or '?'} ядрах")
     m = d.get("mem")
     if m and m["total"]:
         parts.append(f"память {(m['total'] - m['avail']) / 2**30:.1f}/{m['total'] / 2**30:.1f} ГБ")
@@ -237,13 +268,43 @@ def summary(h: dict, d: dict | None, active: dict | None = None) -> str:
     return f"{h['name']} ({h.get('host') or 'локально'}): " + "; ".join(parts) + (f". Тревоги: {'; '.join(al)}" if al else "")
 
 
+MAP_KINDS = ("internet", "router", "pc", "cloud", "other")
+
+
+def clean_map(m: dict) -> dict:
+    nodes, ids = [], set()
+    for n in (m.get("nodes") or [])[:200]:
+        nid = str(n.get("id") or "")[:40]
+        if re.fullmatch(r"n[\w-]{1,39}", nid) and nid not in ids:
+            ids.add(nid)
+            nodes.append({"id": nid, "label": str(n.get("label") or "")[:60], "kind": n.get("kind") if n.get("kind") in MAP_KINDS else "other"})
+    links, seen = [], set()
+    for ln in (m.get("links") or [])[:500]:
+        a, b = str(ln.get("a") or "")[:40], str(ln.get("b") or "")[:40]
+        if a and b and a != b and (a, b) not in seen and (b, a) not in seen:
+            seen.add((a, b))
+            links.append({"a": a, "b": b, "label": str(ln.get("label") or "")[:60]})
+    pos = {str(k)[:40]: {"x": max(0, min(5000, int(v.get("x") or 0))), "y": max(0, min(5000, int(v.get("y") or 0)))}
+           for k, v in list((m.get("pos") or {}).items())[:400] if isinstance(v, dict)}
+    return {"nodes": nodes, "links": links, "pos": pos}
+
+
+def map_text(s: dict, visible: list) -> str:
+    m = s.get("infraMap") or {}
+    names = {h["id"]: h["name"] for h in visible} | {n["id"]: n.get("label") or n["kind"] for n in m.get("nodes") or []}
+    hidden = {h["id"] for h in all_hosts(s)} - {h["id"] for h in visible}
+    rows = [f"{names[x['a']]} — {names[x['b']]}" + (f" ({x['label']})" if x.get("label") else "")
+            for x in m.get("links") or [] if x["a"] in names and x["b"] in names and not {x["a"], x["b"]} & hidden]
+    return "Связи на карте: " + "; ".join(rows) if rows else ""
+
+
 def infra_tools(mon, store, prof: dict | None) -> list:
     async def status(a):
-        s = store.settings()
-        hs = [h for h in all_hosts(s) if allowed(prof, h)]
+        s, p = store.settings(), live(store, prof)
+        hs = [h for h in all_hosts(s) if allowed(p, h)]
         if a.get("server"):
             h = find(s, a["server"])
-            if not h or not allowed(prof, h):
+            if not h or not allowed(p, h):
                 return f"Нет сервера «{a['server']}». Доступны: " + (", ".join(x["name"] for x in hs) or "ни одного")
             hs = [h]
         if not hs:
@@ -252,6 +313,8 @@ def infra_tools(mon, store, prof: dict | None) -> list:
         for h in hs:
             d = await mon.check(h) if a.get("fresh") else mon.last.get(h["id"])
             out.append(summary(h, d, mon.active.get(h["id"])))
+        if not a.get("server") and (links := map_text(s, hs)):
+            out.append(links)
         return "\n".join(out)
 
     return [make_tool("infra_status", "Состояние серверов из раздела «Инфраструктура»: нагрузка, память, диски, GPU (температура, частота), "

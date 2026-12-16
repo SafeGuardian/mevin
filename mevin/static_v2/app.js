@@ -931,12 +931,14 @@ async function vaultPage() {
   $$("[data-vdel]").forEach(b => b.onclick = async () => { if (confirm("Удалить секрет?")) { await api(`/api/vault/${b.dataset.vdel}`, {method: "DELETE"}); vaultPage(); } });
 }
 // ---------- infrastructure ----------
+const cores = n => n % 10 === 1 && n % 100 !== 11 ? "ядро" : [2, 3, 4].includes(n % 10) && ![12, 13, 14].includes(n % 100) ? "ядра" : "ядер";
+const cpuPct = d => d.cpu != null ? d.cpu : d.load != null ? Math.min(100, 100 * d.load / (d.cpus || 1)) : null;
 const gb = b => (b / 2 ** 30).toFixed(b >= 100 * 2 ** 30 ? 0 : 1) + " ГБ";
 const bar = (pct, warn) => `<div class="ibar"><i style="width:${Math.min(100, Math.max(0, pct)).toFixed(0)}%" class="${pct >= warn ? "bad" : pct >= warn - 10 ? "warn" : ""}"></i></div>`;
 function spark(pts, color, max) {
   const v = pts.filter(p => p.y != null);
   if (v.length < 2) return '<span class="dim small">мало данных</span>';
-  const t0 = v[0].x, t1 = v[v.length - 1].x || t0 + 1, top = max || Math.max(...v.map(p => p.y), 1);
+  const t0 = v[0].x, t1 = v[v.length - 1].x || t0 + 1, top = Math.max(max || 0, ...v.map(p => p.y), 1);
   const d = v.map((p, i) => `${i ? "L" : "M"}${(300 * (p.x - t0) / (t1 - t0 || 1)).toFixed(1)},${(40 - 38 * p.y / top).toFixed(1)}`).join("");
   return `<svg viewBox="0 0 300 42" class="spark" preserveAspectRatio="none"><path d="${d}" fill="none" stroke="${color}" stroke-width="1.5" vector-effect="non-scaling-stroke"/></svg>`;
 }
@@ -946,20 +948,131 @@ function hostCard(h, th) {
   if (!d) body = '<div class="dim small">Ещё не опрашивался</div>';
   else if (d.error) body = `<div class="small" style="color:var(--err)">Не отвечает: ${esc(d.error)}</div>`;
   else {
-    const m = d.mem, rows = [];
-    if (d.load != null) rows.push(["Процессор", `${d.load.toFixed(2)} на ${d.cpus || "?"} ядер`, bar(100 * d.load / (d.cpus || 1), 100)]);
+    const m = d.mem, rows = [], known = (d.failed || []).filter(u => (h.knownFailed || []).includes(u)), fresh = (d.failed || []).filter(u => !known.includes(u));
+    if (d.cpu != null || d.load != null) rows.push(["Процессор", (d.cpu != null ? `${d.cpu.toFixed(0)}% · ` : "") + `${d.cpus || "?"} ${cores(d.cpus)}` + (d.load != null ? ` <span class="dim" title="load average: очередь задач, включая ожидание диска">· очередь ${d.load.toFixed(2)}</span>` : ""), bar(cpuPct(d), 90)]);
     if (m && m.total) { const p = 100 * (m.total - m.avail) / m.total; rows.push(["Память", `${gb(m.total - m.avail)} из ${gb(m.total)}`, bar(p, th.mem)]); }
-    (d.disks || []).forEach(x => { const p = 100 * x.used / x.total; rows.push([`Диск ${x.mount}`, `${p.toFixed(0)}%, свободно ${gb(x.total - x.used)}`, bar(p, th.disk)]); });
+    (d.disks || []).forEach(x => { const p = 100 * x.used / x.total; rows.push([`Диск ${esc(x.mount)}`, `${p.toFixed(0)}%, свободно ${gb(x.total - x.used)}`, bar(p, th.disk)]); });
     (d.gpus || []).forEach(g => rows.push([esc(g.name), `${(g.temp ?? 0).toFixed(0)} °C · ${(g.clock ?? 0).toFixed(0)} МГц · ${(g.util ?? 0).toFixed(0)}% · ${((g.memUsed ?? 0) / 1024).toFixed(1)}/${((g.memTotal ?? 0) / 1024).toFixed(1)} ГБ${g.power != null ? " · " + g.power.toFixed(0) + " Вт" : ""}`, bar(100 * (g.temp ?? 0) / 100, th.gpuTemp)]));
     body = `<div class="imet">${rows.map(([k, v, b]) => `<div class="dim small">${k}</div><div class="small">${v}</div>${b}`).join("")}</div>` +
       ((d.containers || []).length ? `<div class="ichips">${d.containers.map(c => `<span class="ichip ${c.up ? "" : "bad"}" title="${esc(c.status)}">${esc(c.name)}</span>`).join("")}</div>` : "") +
-      ((d.failed || []).length ? `<div class="small" style="color:var(--err)">Упали службы: ${d.failed.map(esc).join(", ")}</div>` : "");
+      (fresh.length ? `<div class="small" style="color:var(--err)">Упали службы: ${fresh.map(esc).join(", ")}</div>` : "") +
+      (known.length ? `<div class="dim small">Не работали уже при начале наблюдения: ${known.map(esc).join(", ")}</div>` : "");
   }
   return `<div class="card ihost" data-hid="${esc(h.id)}"><div class="row"><span class="idot ${st}"></span><div class="grow"><div style="font-weight:600">${esc(h.name)}</div>
     <div class="muted small">${h.local ? "здесь работает Mevin" : esc((h.user || "root") + "@" + h.host + ":" + (h.port || 22)) + (h.key ? " · ключ «" + esc(h.key) + "»" : " · ключ не выбран")}${d ? " · " + ago(d.ts) : ""}</div></div>
     <button class="ib" data-ihist="${esc(h.id)}" title="История за сутки">${icon("monitoring")}</button><button class="ib" data-icheck="${esc(h.id)}" title="Проверить сейчас">${icon("refresh")}</button>
     ${h.local ? "" : `<button class="ib" data-iedit="${esc(h.id)}" title="Изменить">${icon("edit")}</button><button class="ib" data-idel="${esc(h.id)}" title="Удалить">${icon("delete")}</button>`}</div>
     ${h.alerts.length ? `<div class="ialerts">${h.alerts.map(a => `<div class="small">${icon("warning")} ${esc(a)}</div>`).join("")}</div>` : ""}${body}<div class="ihistory hidden"></div></div>`;
+}
+const MAPK = {internet: ["Интернет", "public"], router: ["Роутер", "router"], pc: ["ПК", "computer"], cloud: ["Облако", "cloud"], other: ["Узел", "radio_button_unchecked"]};
+const MW = 200, MH = 70;
+const hostSt = h => !h.last ? "idle" : h.last.error ? "bad" : h.alerts.length ? "warn" : "ok";
+function hostLine(h) {
+  const d = h.last;
+  if (!d) return "не опрашивался";
+  if (d.error) return "не отвечает";
+  const r = [];
+  if (cpuPct(d) != null) r.push("CPU " + cpuPct(d).toFixed(0) + "%");
+  if (d.mem && d.mem.total) r.push("RAM " + (100 * (d.mem.total - d.mem.avail) / d.mem.total).toFixed(0) + "%");
+  if ((d.disks || []).length) r.push("диск " + Math.max(...d.disks.map(x => 100 * x.used / x.total)).toFixed(0) + "%");
+  (d.gpus || []).forEach(g => r.push((g.temp ?? 0).toFixed(0) + " °C"));
+  return r.join(" · ");
+}
+function infraMap(inf, box) {
+  const m = inf.map, col = {ok: "var(--ok)", warn: "var(--warn)", bad: "var(--err)", idle: "var(--dim)"};
+  let sel = S.infraSel || null, tSave;
+  const save = () => { clearTimeout(tSave); S.infraSaving = true; tSave = setTimeout(() => api("/api/infra/map", {method: "PUT", body: m}).catch(e => toast(e.message)).finally(() => { S.infraSaving = false; }), 400); };
+  const pick = id => { sel = S.infraSel = id; draw(); };
+  const items = () => [...inf.hosts.map(h => ({id: h.id, host: h, label: h.name})), ...m.nodes.map(n => ({id: n.id, node: n, label: n.label || MAPK[n.kind][0], kind: n.kind}))];
+  box.innerHTML = `<div class="wfbar">${Object.entries(MAPK).map(([k, [t, i]]) => `<button class="btn sm" data-madd="${k}">${icon(i)}${esc(t)}</button>`).join("")}</div>
+    <div class="wfed"><div class="wfcanvas mmap" id="mG"></div><div class="wfins" id="mI"></div></div>
+    <p class="dim small">Тяните узел, чтобы переместить. Тяните из точки справа на другой узел, чтобы связать. Щелчок по узлу или связи открывает их справа.</p>`;
+  const inspector = () => {
+    const I = $("#mI"), li = sel && sel[0] === "l" ? +sel.slice(1) : -1, l = m.links[li];
+    if (l) {
+      const nm = id => items().find(x => x.id === id)?.label || id;
+      I.innerHTML = `<div class="wfih">${icon("link")}Связь</div><div class="small" style="margin-bottom:8px">${esc(nm(l.a))} — ${esc(nm(l.b))}</div>
+        <label class="field"><span>Подпись</span><input id="mL" value="${esc(l.label)}" placeholder="VPN, SSH 2224, 1 Гбит/с"></label><button class="btn sm ghost danger" id="mDel">${icon("delete")}Удалить связь</button>`;
+      $("#mL").oninput = e => { l.label = e.target.value; save(); }; $("#mL").onchange = draw;
+      $("#mDel").onclick = () => { m.links.splice(li, 1); save(); pick(null); };
+      return;
+    }
+    const it = items().find(x => x.id === sel);
+    if (!it) { I.innerHTML = `<div class="wfih">${icon("hub")}Карта</div><div class="dim small">Серверы из раздела появляются на карте сами. Добавьте интернет, роутеры, ПК и облака кнопками сверху и соедините их. Бот, которому выданы оба сервера связи, видит её в infra_status.</div>`; return; }
+    if (it.host) {
+      const h = it.host;
+      I.innerHTML = `<div class="wfih"><span class="idot ${hostSt(h)}"></span>${esc(h.name)}</div><div class="muted small">${h.local ? "здесь работает Mevin" : esc((h.user || "root") + "@" + h.host + ":" + (h.port || 22))}</div>
+        ${h.alerts.map(a => `<div class="small" style="color:var(--warn);margin-top:6px">${icon("warning")} ${esc(a)}</div>`).join("")}<div class="small" style="margin:8px 0">${esc(hostLine(h))}</div>
+        <button class="btn sm" id="mList">${icon("view_list")}Подробно в списке</button>`;
+      $("#mList").onclick = () => { S.infraView = "list"; infraPage(); };
+      return;
+    }
+    const n = it.node;
+    I.innerHTML = `<div class="wfih">${icon(MAPK[n.kind][1])}${esc(MAPK[n.kind][0])}</div><label class="field"><span>Название</span><input id="mN" value="${esc(n.label)}"></label>
+      <label class="field"><span>Тип</span><select id="mK">${Object.entries(MAPK).map(([k, [t]]) => `<option value="${k}" ${k === n.kind ? "selected" : ""}>${esc(t)}</option>`).join("")}</select></label>
+      <button class="btn sm ghost danger" id="mDel">${icon("delete")}Удалить узел</button>`;
+    $("#mN").oninput = e => { n.label = e.target.value; save(); }; $("#mN").onchange = draw;
+    $("#mK").onchange = e => { n.kind = e.target.value; save(); draw(); };
+    $("#mDel").onclick = () => { m.nodes = m.nodes.filter(x => x !== n); m.links = m.links.filter(x => x.a !== n.id && x.b !== n.id); delete m.pos[n.id]; save(); pick(null); };
+  };
+  const draw = () => {
+    const its = items(), pos = {}, G = $("#mG"), sx = G.scrollLeft, sy = G.scrollTop;
+    let hi = 0, ni = 0;
+    its.forEach(it => { pos[it.id] = m.pos[it.id] || (it.host ? {x: 30 + hi++ * (MW + 60), y: 40} : {x: 30 + ni++ * (MW + 60), y: 40 + MH + 110}); });
+    const W = Math.max(900, ...Object.values(pos).map(p => p.x + MW + 60)), H = Math.max(420, ...Object.values(pos).map(p => p.y + MH + 60));
+    G.innerHTML = `<div class="wfworld" style="width:${W}px;height:${H}px"><svg class="wfsvg" width="${W}" height="${H}"><g class="edges"></g><path class="wftmp" d=""/></svg></div>`;
+    const world = G.firstChild, eg = world.querySelector(".edges"), tmp = world.querySelector(".wftmp");
+    its.forEach(it => {
+      const st = it.host ? hostSt(it.host) : null, [kl, ki] = it.host ? [it.host.local ? "Сервер Mevin" : "Сервер", "dns"] : MAPK[it.kind];
+      const n = document.createElement("div");
+      n.className = "wfnode" + (sel === it.id ? " sel" : ""); n.dataset.id = it.id;
+      n.style.cssText = `left:${pos[it.id].x}px;top:${pos[it.id].y}px;width:${MW}px;height:${MH}px;--k:${st ? col[st] : "var(--accent)"}`;
+      n.innerHTML = `<div class="wfh">${icon(ki)}${esc(kl)}${st ? `<span class="idot ${st}" style="margin-left:auto"></span>` : ""}</div><div class="wft ell">${esc(it.label)}</div>
+        <div class="wfs ell">${esc(it.host ? it.host.alerts[0] || hostLine(it.host) : "")}</div><span class="port in"></span><span class="port out"></span>`;
+      world.append(n);
+    });
+    const mid = id => ({x: pos[id].x + MW / 2, y: pos[id].y + MH / 2});
+    const edges = () => {
+      eg.innerHTML = "";
+      m.links.forEach((l, i) => {
+        if (!pos[l.a] || !pos[l.b]) return;
+        const a = mid(l.a), b = mid(l.b), d = `M${a.x} ${a.y}L${b.x} ${b.y}`;
+        eg.insertAdjacentHTML("beforeend", `<path class="wfe${sel === "l" + i ? " on" : ""}" d="${d}"/><path class="wfhit" data-l="${i}" d="${d}"/>` +
+          (l.label ? `<text class="mlbl" x="${(a.x + b.x) / 2}" y="${(a.y + b.y) / 2 - 6}" text-anchor="middle">${esc(l.label)}</text>` : ""));
+      });
+      eg.querySelectorAll(".wfhit").forEach(p => p.onclick = () => pick("l" + p.dataset.l));
+    };
+    edges();
+    world.querySelectorAll(".wfnode").forEach(n => {
+      const id = n.dataset.id;
+      n.onpointerdown = e => {
+        if (e.button !== 0) return;
+        const r = world.getBoundingClientRect(), out = e.target.classList.contains("out"), x0 = e.clientX, y0 = e.clientY, ox = pos[id].x, oy = pos[id].y;
+        let moved = false; e.preventDefault(); S.infraDrag = true;
+        const mv = ev => {
+          if (out) { const a = {x: pos[id].x + MW, y: pos[id].y + MH / 2}, b = {x: ev.clientX - r.left, y: ev.clientY - r.top}; tmp.setAttribute("d", `M${a.x} ${a.y}L${b.x} ${b.y}`); return; }
+          const dx = ev.clientX - x0, dy = ev.clientY - y0;
+          if (Math.abs(dx) + Math.abs(dy) > 3) moved = true;
+          pos[id] = {x: Math.max(0, ox + dx), y: Math.max(0, oy + dy)}; n.style.left = pos[id].x + "px"; n.style.top = pos[id].y + "px"; edges();
+        };
+        const up = ev => {
+          removeEventListener("pointermove", mv); removeEventListener("pointerup", up); S.infraDrag = false;
+          if (out) {
+            tmp.setAttribute("d", "");
+            const t = document.elementFromPoint(ev.clientX, ev.clientY)?.closest(".wfnode")?.dataset.id;
+            if (t && t !== id && !m.links.some(l => (l.a === id && l.b === t) || (l.a === t && l.b === id))) { m.links.push({a: id, b: t, label: ""}); save(); pick("l" + (m.links.length - 1)); }
+            return;
+          }
+          if (moved) { m.pos[id] = {x: Math.round(pos[id].x), y: Math.round(pos[id].y)}; save(); } else pick(id);
+        };
+        addEventListener("pointermove", mv); addEventListener("pointerup", up);
+      };
+    });
+    G.scrollLeft = sx; G.scrollTop = sy;
+    inspector();
+  };
+  $$("[data-madd]").forEach(b => b.onclick = () => { const k = b.dataset.madd, id = "n" + Date.now().toString(36); m.nodes.push({id, label: MAPK[k][0], kind: k}); save(); pick(id); });
+  draw();
 }
 async function infraPage() {
   let inf, vs;
@@ -968,8 +1081,10 @@ async function infraPage() {
   if (location.hash.slice(1) !== "infra") return;
   const keys = vs.filter(v => v.kind === "ssh"), th = inf.thresholds;
   page("Инфраструктура", `Серверы опрашиваются по SSH раз в ${inf.interval} с. Ключ хранится в «Сейфе» одной записью типа ssh и подходит любому числу серверов. Боту сервер выдаётся на его странице: он видит состояние (infra_status) и выполняет команды (ssh_exec), не видя ключа. Тревоги приходят в «Нужно вам» и в канал отчётов ботов, которым выдан сервер.`,
-    inf.hosts.map(h => hostCard(h, th)).join("") || '<div class="empty">Серверов пока нет</div>',
-    `<button class="btn sm ghost" id="iTh">${icon("tune")}Пороги</button><button class="btn sm primary" id="iAdd">${icon("add")}Сервер</button>`);
+    S.infraView === "map" ? '<div id="iMap"></div>' : inf.hosts.map(h => hostCard(h, th)).join("") || '<div class="empty">Серверов пока нет</div>',
+    `<div class="seg" id="iView"><button data-v="list" class="${S.infraView === "map" ? "" : "on"}">Список</button><button data-v="map" class="${S.infraView === "map" ? "on" : ""}">Карта</button></div><button class="btn sm ghost" id="iTh">${icon("tune")}Пороги</button><button class="btn sm primary" id="iAdd">${icon("add")}Сервер</button>`);
+  $$("#iView button").forEach(b => b.onclick = () => { S.infraView = b.dataset.v; infraPage(); });
+  if (S.infraView === "map") { $(".pagein")?.classList.add("wide"); infraMap(inf, $("#iMap")); }
   const edit = (h = {}) => {
     dialog(`<h3>${h.id ? "Сервер" : "Новый сервер"}</h3><div class="grid2"><label class="field"><span>Имя (по нему обращается бот)</span><input id="iN" value="${esc(h.name || "")}" placeholder="gpu"></label>
       <label class="field"><span>Адрес</span><input id="iH" value="${esc(h.host || "")}" placeholder="81.31.247.245"></label><label class="field"><span>Порт</span><input id="iP" type="number" value="${esc(h.port || 22)}"></label>
@@ -1000,13 +1115,13 @@ async function infraPage() {
     if (!box.classList.toggle("hidden")) {
       const pts = (await api(`/api/infra/hosts/${b.dataset.ihist}/history`).catch(() => [])).filter(p => !p.error);
       const ser = f => pts.map(p => ({x: p.ts, y: f(p)}));
-      const lines = [["Процессор, %", "var(--accent)", p => p.load != null ? 100 * p.load / (p.cpus || 1) : null, 100], ["Память, %", "var(--warn)", p => p.mem && p.mem.total ? 100 * (p.mem.total - p.mem.avail) / p.mem.total : null, 100],
+      const lines = [["Процессор, %", "var(--accent)", cpuPct, 100], ["Память, %", "var(--warn)", p => p.mem && p.mem.total ? 100 * (p.mem.total - p.mem.avail) / p.mem.total : null, 100],
         ["Диск (самый полный), %", "var(--accent2)", p => (p.disks || []).length ? Math.max(...p.disks.map(x => 100 * x.used / x.total)) : null, 100]];
       if (pts.some(p => (p.gpus || []).length)) lines.push(["GPU, °C", "var(--err)", p => (p.gpus || []).length ? Math.max(...p.gpus.map(g => g.temp ?? 0)) : null, 100], ["GPU, МГц", "var(--ok)", p => (p.gpus || []).length ? Math.min(...p.gpus.map(g => g.clock ?? 0)) : null, 0]);
       box.innerHTML = lines.map(([n, c, f, max]) => { const v = ser(f).filter(p => p.y != null), last = v.length ? v[v.length - 1].y : null; return `<div class="ispark"><div class="dim small">${n}${last != null ? ": " + last.toFixed(0) : ""}</div>${spark(v, c, max)}</div>`; }).join("") || '<span class="dim small">Истории пока нет</span>';
     }
   });
-  clearTimeout(S.infraT); S.infraT = setTimeout(() => location.hash.slice(1) === "infra" && !$(".ihistory:not(.hidden)") && $("#dialog").classList.contains("hidden") && infraPage(), 20000);
+  clearTimeout(S.infraT); S.infraT = setTimeout(() => location.hash.slice(1) === "infra" && !$(".ihistory:not(.hidden)") && $("#dialog").classList.contains("hidden") && !S.infraDrag && !S.infraSaving && !document.activeElement?.closest("#mI") && infraPage(), 20000);
 }
 // ---------- bots & inbox ----------
 const KIND = {decision: ["Решение", "alt_route"], review_pr: ["Ревью PR", "rate_review"], merge_pr: ["Мёрж PR", "merge"], permission: ["Доступ", "verified_user"], report: ["Отчёт", "summarize"], fyi: ["К сведению", "info"]};
@@ -1047,7 +1162,7 @@ async function botsPage() {
 async function botEdit(id) {
   const [{bots}, vs, mcp, mem, groups, soc, inf] = await Promise.all([api("/api/bots"), api("/api/vault"), api("/api/mcp").catch(() => []), api(`/api/bots/${id}/memory`).catch(() => ({content: ""})), loadModels(), api("/api/socials").catch(() => ({slack: false, status: {}})), api("/api/infra").catch(() => ({hosts: []}))]);
   const b = bots.find(x => x.id === id); if (!b) return go("bots");
-  const chk = (cls, list, on) => list.map(n => `<label class="row small" style="gap:6px"><input type="checkbox" class="${cls}" value="${esc(n)}" ${on.includes(n) ? "checked" : ""}>${esc(n)}</label>`).join("") || '<span class="dim small">нет</span>';
+  const chk = (cls, list, on) => list.map(x => { const [v, t] = Array.isArray(x) ? x : [x, x]; return `<label class="row small" style="gap:6px"><input type="checkbox" class="${cls}" value="${esc(v)}" ${on.includes(v) ? "checked" : ""}>${esc(t)}</label>`; }).join("") || '<span class="dim small">нет</span>';
   const models = groups.flatMap(g => g.models);
   const so = b.socials || {}, tg = so.telegram || {}, sl = so.slack || {}, st = soc.status[id] || {};
   const vsel = (sid, cur) => `<select id="${sid}"><option value="">не выбран</option>${vs.map(v => `<option value="${esc(v.name)}" ${v.name === cur ? "selected" : ""}>${esc(v.name)}</option>`).join("")}</select>`;
@@ -1066,7 +1181,7 @@ async function botEdit(id) {
     <label class="field"><span>Инструкции (бот читает их в начале каждой сессии)</span><textarea id="bI" style="min-height:220px">${esc(b.role || "")}</textarea></label>
     <div class="grid2"><div class="field"><span>Секреты из сейфа, доступные боту</span>${chk("bS", vs.map(v => v.name), b.secrets || [])}</div>
       <div class="field"><span>MCP-серверы бота</span>${chk("bC", (mcp || []).map(m => m.name), b.mcp || [])}</div></div>
-    ${infraOn() ? `<div class="field"><span>Серверы из «Инфраструктуры»: бот видит их состояние и подключается по SSH, не видя ключа</span>${chk("bH", inf.hosts.filter(h => !h.local).map(h => h.name), b.infra || [])}</div>` : ""}
+    ${infraOn() ? `<div class="field"><span>Серверы из «Инфраструктуры»: бот видит их состояние и подключается по SSH, не видя ключа</span>${chk("bH", inf.hosts.filter(h => !h.local).map(h => [h.id, h.name]), b.infra || [])}</div>` : ""}
     ${socialsHtml}
     <label class="field"><span>Память бота (пишет сам бот, общая для всех его сессий)</span><textarea id="bMem" style="min-height:140px">${esc(mem.content || "")}</textarea></label>
     <div class="field"><span>Автоматизации</span>${b.tasks.map(t => `<div class="row small"><span class="dot ${t.enabled ? "done" : ""}"></span><span class="grow">${esc(t.title)} <span class="mono dim">${esc(t.schedule)}</span></span><button class="btn sm" data-tog="${esc(t.id)}" data-on="${t.enabled ? 1 : 0}">${t.enabled ? "Выключить" : "Включить"}</button><button class="ib" data-go="s/${esc(t.chat_id)}">${icon("forum")}</button></div>`).join("") || '<span class="dim small">Нет. Попросите бота в его чате: «каждый день в 9 проверяй…» — он создаст автоматизацию и попросит подтверждение.</span>'}</div>

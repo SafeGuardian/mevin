@@ -26,8 +26,43 @@ def test_parse_and_alerts():
 
 def test_bot_sees_only_granted_servers():
     h = {"id": "h1", "name": "gpu"}
-    assert infra.allowed(None, h) and infra.allowed({"bot": True, "infra": ["GPU"]}, h)
+    assert infra.allowed(None, h) and infra.allowed({"bot": True, "infra": ["h1"]}, h)
     assert not infra.allowed({"bot": True, "infra": []}, h)
+    assert not infra.allowed({"bot": True, "infra": ["gpu"]}, h)  # a grant is by id: a new server under an old name is not granted
+
+
+def test_outage_keeps_alerts_and_old_units_are_quiet(client):
+    from mevin import bots
+    st = main.store
+    mon, h = infra.Monitor(st, None), {"id": "h1", "name": "gpu"}
+    ok = {"disks": [{"mount": "/", "total": 100, "used": 99}], "failed": ["old.service"]}
+    mon._alert(h, ok)
+    assert set(mon.active["h1"]) == {"disk:/"}
+    for _ in range(3):
+        mon._alert(h, {"error": "timeout"})
+    assert set(mon.active["h1"]) == {"disk:/", "down"}
+    assert not any("в норме" in i["title"] for i in bots.inbox(st))
+    mon._alert(h, {"disks": [{"mount": "/", "total": 100, "used": 10}], "failed": ["old.service", "new.service"]})
+    assert set(mon.active["h1"]) == {"unit:new.service"}
+    mon._alert(h, {"failed": []})
+    mon._alert(h, {"failed": ["old.service"]})
+    assert "unit:old.service" in mon.active["h1"]
+
+
+def test_revoked_grant_applies_mid_run(client):
+    main.store.save_settings({"agents": [{"id": "b1", "bot": True, "infra": []}]})
+    assert infra.live(main.store, {"id": "b1", "bot": True, "infra": ["h1"]})["infra"] == []
+    assert infra.live(main.store, {"id": "gone", "bot": True, "infra": ["h1"]})["infra"] == []
+
+
+def test_map_is_cleaned_and_shown_to_bots(client):
+    r = client.put("/api/infra/map", json={"nodes": [{"id": "nr", "label": "Роутер", "kind": "router"}, {"id": "bad id", "kind": "x"}],
+                                           "links": [{"a": "nr", "b": "local", "label": "LAN"}, {"a": "local", "b": "nr"}, {"a": "nr", "b": "nr"}],
+                                           "pos": {"nr": {"x": 10, "y": -5}}}).json()
+    assert [n["id"] for n in r["nodes"]] == ["nr"] and len(r["links"]) == 1 and r["pos"]["nr"] == {"x": 10, "y": 0}
+    assert client.get("/api/infra").json()["map"]["links"][0]["label"] == "LAN"
+    s = main.store.settings()
+    assert "Роутер — Сервер Mevin (LAN)" in infra.map_text(s, infra.all_hosts(s))
 
 
 def test_ssh_entry_takes_key_from_vault(client):
@@ -67,3 +102,18 @@ def test_infra_status_tool(client):
     assert "Нет сервера" in asyncio.run(t.run({"server": "Сервер Mevin"}))
     owner = infra.infra_tools(main.runner.infra, main.store, None)[0]
     assert "Сервер Mevin" in asyncio.run(owner.run({"fresh": True}))
+
+
+def test_ssh_name_prefers_server_over_hostless_key(client):
+    from mevin.vault import vault_tools
+    v = main.runner.vault
+    v.put({"id": "k2", "name": "gpu", "kind": "ssh", "secret": "pw"}, 1)
+    seen = []
+
+    def server(name):
+        seen.append(name)
+        return {"id": "h1", "name": "gpu", "host": "127.0.0.1", "port": 1, "user": "u", "secret": "pw"}
+    t = next(t for t in vault_tools(v, main.store, None, server) if t.name == "ssh_exec")
+    with pytest.raises(OSError):
+        asyncio.run(t.run({"server": "gpu", "command": "true", "timeout": 1}))
+    assert seen == ["gpu"]

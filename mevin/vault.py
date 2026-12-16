@@ -227,7 +227,9 @@ def vault_tools(vault: Vault, store, confirm=None, server=None) -> list:
                          (f" — {e['description']}" if e.get("description") else "") for e in items)
 
     def entry(name):
-        e = vault.get(name) or (server(name) if server else None)
+        e = vault.get(name)
+        if not (e and e.get("host")):  # a key without an address is not a server; the Infrastructure server of that name is
+            e = (server(name) if server else None) or e
         if not e:
             raise ValueError(f"В vault нет записи «{name}», и это не сервер из «Инфраструктуры». Список: vault_list, infra_status")
         return e

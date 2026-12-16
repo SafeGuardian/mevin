@@ -130,7 +130,7 @@ def panel_only(who: str, what: str):
 
 SENSITIVE_SETTINGS = ("baseUrl", "apiKey", "fallbackBaseUrl", "fallbackApiKey", "providers", "agents", "proxy",
                       "model", "fallbackModel", "plannerModel", "fastModel", "escalateModel", "ultraModel", "visionModel",
-                      "thinkBudgetParam")
+                      "thinkBudgetParam", "infraHosts", "infraMap", "infraLocal")
 
 
 def admin(who: str = Depends(auth)) -> str:
@@ -968,7 +968,7 @@ HOST_FIELDS = ("name", "host", "port", "user", "key", "description")
 
 def _infra_view(h: dict) -> dict:
     m = runner.infra
-    return {**h, "last": m.last.get(h["id"]), "alerts": list((m.active.get(h["id"]) or {}).values())}
+    return {**h, "last": m.last.get(h["id"]), "alerts": list((m.active.get(h["id"]) or {}).values()), "knownFailed": sorted(m.unit0.get(h["id"]) or ())}
 
 
 @app.get("/api/infra")
@@ -976,7 +976,16 @@ def infra_get(_: str = Depends(auth)):
     from . import infra
     s = store.settings()
     return {"hosts": [_infra_view(h) for h in infra.all_hosts(s)], "thresholds": {**infra.ALERTS, **(s.get("infraAlerts") or {})},
-            "interval": s.get("infraInterval") or 60, "local": s.get("infraLocal", True)}
+            "interval": s.get("infraInterval") or 60, "local": s.get("infraLocal", True), "map": infra.clean_map(s.get("infraMap") or {})}
+
+
+@app.put("/api/infra/map")
+def infra_map_put(body: dict = Body(...), who: str = Depends(auth)):
+    from . import infra
+    panel_only(who, "карту инфраструктуры")
+    m = infra.clean_map(body)
+    store.save_settings({"infraMap": m})
+    return m
 
 
 @app.put("/api/infra/hosts/{hid}")
