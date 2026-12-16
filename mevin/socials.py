@@ -162,6 +162,9 @@ class TelegramConn(Conn):
         while True:
             for u in await self.call("getUpdates", offset=self.offset, timeout=50, allowed_updates=["message"]):
                 self.offset = u["update_id"] + 1
+                m = u.get("message") or {}
+                log.info("telegram %s: update %s from %s in %s %s", self.bot.get("name"), u["update_id"],
+                         (m.get("from") or {}).get("id"), (m.get("chat") or {}).get("type"), (m.get("chat") or {}).get("id"))
                 try:
                     await self.handle(u)
                 except Exception as e:
