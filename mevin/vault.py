@@ -289,7 +289,7 @@ async def ssh_copy(e1: dict, src: str, e2: dict, dst: str, known_hosts: Path, ti
             err = (r.stderr or w.stderr or "").strip()[:300]
             await c2.run(f"rm -rf {q(staging)}", check=False)
             raise ValueError(f"Копирование оборвалось (источник rc={r.exit_status}, приёмник rc={w.exit_status}): {err}")
-        ver = await c2.run(f'[ "$(ls -A {q(staging)} | wc -l)" = 1 ] && [ -e {q(staging + "/" + sn)} ]', check=False)
+        ver = await c2.run(f'[ "$(ls -A {q(staging)} | wc -l)" = 1 ] && [ -e {q(staging + "/" + sn)} -o -L {q(staging + "/" + sn)} ]', check=False)
         if ver.exit_status:
             await c2.run(f"rm -rf {q(staging)}", check=False)
             raise ValueError("В архиве с источника не то содержимое, копирование отменено")
