@@ -963,12 +963,14 @@ async def _infra_notify(h: dict, texts: list):
                 logging.warning("infra alert to %s/%s: %s", b.get("name"), rep, ex)
 
 
-HOST_FIELDS = ("name", "host", "port", "user", "key", "description")
+HOST_FIELDS = ("name", "host", "port", "user", "key", "via", "description")
 
 
 def _infra_view(h: dict) -> dict:
+    from . import infra
     m = runner.infra
-    return {**h, "last": m.last.get(h["id"]), "alerts": list((m.active.get(h["id"]) or {}).values()), "knownFailed": sorted(m.unit0.get(h["id"]) or ())}
+    return {**h, "last": m.last.get(h["id"]), "alerts": list((m.active.get(h["id"]) or {}).values()), "knownFailed": sorted(m.unit0.get(h["id"]) or ()),
+            "viaName": next((x["name"] for x in infra.hosts(store.settings()) if h.get("via") and x["id"] == h["via"]), "")}
 
 
 @app.get("/api/infra")
@@ -1003,6 +1005,8 @@ def infra_put(hid: str, body: dict = Body(...), who: str = Depends(auth)):
     hs = infra.hosts(store.settings())
     if any(x["id"] != hid and x["name"].casefold() == h["name"].casefold() for x in hs):
         raise HTTPException(400, "Сервер с таким именем уже есть")
+    if h["via"] and infra.via_loop(hs, hid, h["via"]):
+        raise HTTPException(400, "Через этот сервер нельзя: его нет, цепочка замыкается или длиннее трёх серверов")
     h["id"] = hid
     store.save_settings({"infraHosts": [h if x["id"] == hid else x for x in hs] if any(x["id"] == hid for x in hs) else hs + [h]})
     runner.infra.wake.set()
@@ -1112,7 +1116,7 @@ async def _approved_exec(it: dict, act: dict):
             if not e:
                 from . import infra
                 h = infra.find(store.settings(), where)
-                e = infra.ssh_entry(runner.vault, h) if h and not h.get("local") and infra.allowed(prof, h) else None
+                e = infra.ssh_entry(runner.vault, h, store.settings()) if h and not h.get("local") and infra.allowed(prof, h) else None
             if not e:
                 raise ValueError(f"в сейфе нет записи «{where}»")
             runner.vault.audit(e.get("name") or where, "ssh_exec (подтверждено)")

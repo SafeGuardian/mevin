@@ -1,5 +1,6 @@
 """Encrypted vault (Fernet, key derived from MIRAGE_SECRET) and SSH tools that use its entries without showing secrets to the model."""
 import asyncio
+import contextlib
 import base64
 import json
 import os
@@ -189,7 +190,9 @@ def redact(text: str, vault: Vault) -> str:
     return text
 
 
-async def ssh_run(e: dict, command: str, timeout: int, known_hosts: Path, upload: tuple | None = None) -> str:
+@contextlib.asynccontextmanager
+async def ssh_connect(e: dict, known_hosts: Path, depth: int = 0):
+    """An SSH connection to e, opened through e["via"] (a jump server entry) when the server is not reachable directly."""
     import asyncssh
     host, port, user = e.get("host"), int(e.get("port") or 22), e.get("user") or "root"
     if not host:
@@ -200,10 +203,22 @@ async def ssh_run(e: dict, command: str, timeout: int, known_hosts: Path, upload
     pinned = [ln.split(" ", 1)[1] for ln in known if ln.split(" ", 1)[0] == f"[{host}]:{port}"]
     # Trust on first use: the first host key is pinned, later connections must present it.
     trust = (lambda h, a, p: ([asyncssh.import_public_key(k) for k in pinned], [], [])) if pinned else None
-    async with asyncssh.connect(host, port=port, username=user, known_hosts=trust, connect_timeout=20, **kw) as conn:
+    async with contextlib.AsyncExitStack() as st:
+        tunnel = None
+        if e.get("via") and depth < 3:
+            try:
+                tunnel = await st.enter_async_context(ssh_connect(e["via"], known_hosts, depth + 1))
+            except (OSError, asyncssh.Error) as x:
+                raise ConnectionError(f"не достучаться до промежуточного сервера «{e['via'].get('name')}»: {x}") from x
+        conn = await st.enter_async_context(asyncssh.connect(host, port=port, username=user, known_hosts=trust, connect_timeout=20, tunnel=tunnel, **kw))
         if not pinned:
             with known_hosts.open("a") as f:
                 f.write(f"[{host}]:{port} {conn.get_server_host_key().export_public_key().decode().strip()}\n")
+        yield conn
+
+
+async def ssh_run(e: dict, command: str, timeout: int, known_hosts: Path, upload: tuple | None = None) -> str:
+    async with ssh_connect(e, known_hosts) as conn:
         if upload:
             async with conn.start_sftp_client() as sftp:
                 async with sftp.open(upload[0], "wb") as f:

@@ -102,13 +102,33 @@ def live(store, prof: dict | None) -> dict | None:
     return cur or {**prof, "infra": []}
 
 
-def ssh_entry(vault, h: dict) -> dict:
-    """The connection for a server: its address plus the secret of the vault key it names. Raises if the key is gone."""
+def ssh_entry(vault, h: dict, s: dict | None = None, depth: int = 0) -> dict:
+    """The connection for a server: its address plus the secret of the vault key it names, and the same for the server
+    it is reached through (h["via"]). Raises if a key or the jump server is gone."""
     k = vault.get(h.get("key") or "")
     if not k or not k.get("secret"):
         raise ValueError(f"У сервера «{h['name']}» нет ключа: выберите запись сейфа в разделе «Инфраструктура»")
-    return {"id": h["id"], "name": h["name"], "host": h.get("host"), "port": h.get("port") or 22, "user": h.get("user") or "root",
-            "secret": k["secret"], "keyName": k.get("name") or ""}
+    e = {"id": h["id"], "name": h["name"], "host": h.get("host"), "port": h.get("port") or 22, "user": h.get("user") or "root",
+         "secret": k["secret"], "keyName": k.get("name") or ""}
+    if h.get("via"):
+        j = next((x for x in hosts(s or {}) if x["id"] == h["via"]), None)
+        if not j or depth >= 3:
+            raise ValueError(f"У сервера «{h['name']}» нет промежуточного сервера: проверьте поле «Через сервер»")
+        e["via"] = ssh_entry(vault, j, s, depth + 1)
+    return e
+
+
+def via_loop(hs: list, hid: str, via: str) -> bool:
+    """True when reaching hid through via would pass hid again, or the chain is longer than 3 jumps."""
+    by, seen = {x["id"]: x for x in hs}, {hid}
+    for _ in range(4):
+        if not via:
+            return False
+        if via in seen or via not in by:
+            return True
+        seen.add(via)
+        via = by[via].get("via") or ""
+    return True
 
 
 def alerts(s: dict, d: dict) -> list:
@@ -164,7 +184,7 @@ class Monitor:
                 raise
             return out.decode(errors="replace")
         from .vault import ssh_run
-        e = ssh_entry(self.vault, h)
+        e = ssh_entry(self.vault, h, self.store.settings())
         out = await asyncio.wait_for(ssh_run(e, SCRIPT, 30, self.vault.root / "ssh_known_hosts"), 45)
         return out.split("\n", 1)[1] if out.startswith("[exit") else out
 

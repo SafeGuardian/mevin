@@ -959,7 +959,7 @@ function hostCard(h, th) {
       (known.length ? `<div class="dim small">Не работали уже при начале наблюдения: ${known.map(esc).join(", ")}</div>` : "");
   }
   return `<div class="card ihost" data-hid="${esc(h.id)}"><div class="row"><span class="idot ${st}"></span><div class="grow"><div style="font-weight:600">${esc(h.name)}</div>
-    <div class="muted small">${h.local ? "здесь работает Mevin" : esc((h.user || "root") + "@" + h.host + ":" + (h.port || 22)) + (h.key ? " · ключ «" + esc(h.key) + "»" : " · ключ не выбран")}${d ? " · " + ago(d.ts) : ""}</div></div>
+    <div class="muted small">${h.local ? "здесь работает Mevin" : esc((h.user || "root") + "@" + h.host + ":" + (h.port || 22)) + (h.key ? " · ключ «" + esc(h.key) + "»" : " · ключ не выбран") + (h.viaName ? " · через «" + esc(h.viaName) + "»" : "")}${d ? " · " + ago(d.ts) : ""}</div></div>
     <button class="ib" data-ihist="${esc(h.id)}" title="История за сутки">${icon("monitoring")}</button><button class="ib" data-icheck="${esc(h.id)}" title="Проверить сейчас">${icon("refresh")}</button>
     ${h.local ? "" : `<button class="ib" data-iedit="${esc(h.id)}" title="Изменить">${icon("edit")}</button><button class="ib" data-idel="${esc(h.id)}" title="Удалить">${icon("delete")}</button>`}</div>
     ${h.alerts.length ? `<div class="ialerts">${h.alerts.map(a => `<div class="small">${icon("warning")} ${esc(a)}</div>`).join("")}</div>` : ""}${body}<div class="ihistory hidden"></div></div>`;
@@ -1040,6 +1040,10 @@ function infraMap(inf, box) {
         eg.insertAdjacentHTML("beforeend", `<path class="wfe${sel === "l" + i ? " on" : ""}" d="${d}"/><path class="wfhit" data-l="${i}" d="${d}"/>` +
           (l.label ? `<text class="mlbl" x="${(a.x + b.x) / 2}" y="${(a.y + b.y) / 2 - 6}" text-anchor="middle">${esc(l.label)}</text>` : ""));
       });
+      inf.hosts.filter(h => h.via && pos[h.id] && pos[h.via] && !m.links.some(l => [l.a, l.b].includes(h.id) && [l.a, l.b].includes(h.via))).forEach(h => {
+        const a = mid(h.via), b = mid(h.id);
+        eg.insertAdjacentHTML("beforeend", `<path class="wfe" style="stroke-dasharray:6 5" d="M${a.x} ${a.y}L${b.x} ${b.y}"/><text class="mlbl" x="${(a.x + b.x) / 2}" y="${(a.y + b.y) / 2 - 6}" text-anchor="middle">SSH через</text>`);
+      });
       eg.querySelectorAll(".wfhit").forEach(p => p.onclick = () => pick("l" + p.dataset.l));
     };
     edges();
@@ -1092,10 +1096,11 @@ async function infraPage() {
       <label class="field"><span>Пользователь</span><input id="iU" value="${esc(h.user || "root")}"></label></div>
       <label class="field"><span>Ключ из сейфа (записи типа ssh)</span><select id="iK"><option value="">—</option>${keys.map(k => `<option ${k.name === h.key ? "selected" : ""}>${esc(k.name)}</option>`).join("")}</select></label>
       ${keys.length ? "" : '<div class="dim small">В сейфе нет ключей: добавьте запись типа ssh и вставьте приватный ключ.</div>'}
+      <label class="field"><span>Через сервер (если напрямую до него не достучаться)</span><select id="iV"><option value="">напрямую</option>${inf.hosts.filter(x => !x.local && x.id !== h.id).map(x => `<option value="${esc(x.id)}" ${x.id === h.via ? "selected" : ""}>${esc(x.name)}</option>`).join("")}</select></label>
       <label class="field"><span>Описание</span><input id="iD" value="${esc(h.description || "")}"></label>
       <div class="row" style="justify-content:flex-end"><button class="btn ghost" onclick="closeDialog()">Отмена</button><button class="btn primary" id="iOk">Сохранить</button></div>`);
     $("#iOk").onclick = async () => {
-      try { await api(`/api/infra/hosts/${h.id || "h" + Date.now().toString(36)}`, {method: "PUT", body: {name: $("#iN").value, host: $("#iH").value, port: +$("#iP").value || 22, user: $("#iU").value, key: $("#iK").value, description: $("#iD").value}}); closeDialog(); infraPage(); }
+      try { await api(`/api/infra/hosts/${h.id || "h" + Date.now().toString(36)}`, {method: "PUT", body: {name: $("#iN").value, host: $("#iH").value, port: +$("#iP").value || 22, user: $("#iU").value, key: $("#iK").value, via: $("#iV").value, description: $("#iD").value}}); closeDialog(); infraPage(); }
       catch (e) { toast(e.message); }
     };
   };

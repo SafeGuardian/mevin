@@ -1099,7 +1099,7 @@ class Runner:
 
                 def server(name, prof=prof):
                     h = infra.find(self.store.settings(), name) if on else None
-                    return infra.ssh_entry(self.vault, h) if h and not h.get("local") and infra.allowed(infra.live(self.store, prof), h) else None
+                    return infra.ssh_entry(self.vault, h, self.store.settings()) if h and not h.get("local") and infra.allowed(infra.live(self.store, prof), h) else None
                 tools += vault_tools(vault, self.store, ask_exec, server)
                 if on:
                     tools += infra.infra_tools(self.infra, self.store, prof)

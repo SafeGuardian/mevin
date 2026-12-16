@@ -117,3 +117,15 @@ def test_ssh_name_prefers_server_over_hostless_key(client):
     with pytest.raises(OSError):
         asyncio.run(t.run({"server": "gpu", "command": "true", "timeout": 1}))
     assert seen == ["gpu"]
+
+
+def test_server_through_jump_server(client):
+    v = main.runner.vault
+    v.put({"id": "k1", "name": "shared", "kind": "ssh", "secret": "-----BEGIN OPENSSH PRIVATE KEY-----\nx\n-----END OPENSSH PRIVATE KEY-----"}, 1)
+    assert client.put("/api/infra/hosts/hj", json={"name": "jump", "host": "1.2.3.4", "key": "shared"}).status_code == 200
+    assert client.put("/api/infra/hosts/hi", json={"name": "inner", "host": "10.0.0.5", "key": "shared", "via": "hj"}).status_code == 200
+    assert client.put("/api/infra/hosts/hj", json={"name": "jump", "host": "1.2.3.4", "key": "shared", "via": "hi"}).status_code == 400
+    assert client.put("/api/infra/hosts/hx", json={"name": "x", "host": "h", "key": "shared", "via": "nope"}).status_code == 400
+    s = main.store.settings()
+    e = infra.ssh_entry(v, infra.find(s, "inner"), s)
+    assert e["host"] == "10.0.0.5" and e["via"]["host"] == "1.2.3.4" and "via" not in e["via"]
