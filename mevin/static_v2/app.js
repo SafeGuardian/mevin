@@ -965,7 +965,7 @@ function hostCard(h, th) {
     ${h.alerts.length ? `<div class="ialerts">${h.alerts.map(a => `<div class="small">${icon("warning")} ${esc(a)}</div>`).join("")}</div>` : ""}${body}<div class="ihistory hidden"></div></div>`;
 }
 const MAPK = {internet: ["Интернет", "public"], router: ["Роутер", "router"], pc: ["ПК", "computer"], cloud: ["Облако", "cloud"], other: ["Узел", "radio_button_unchecked"]};
-const MW = 200, MH = 70;
+const MW = 200, MH = 70, lk = l => "l:" + l.a + "|" + l.b;
 const hostSt = h => !h.last ? "idle" : h.last.error ? "bad" : h.alerts.length ? "warn" : "ok";
 function hostLine(h) {
   const d = h.last;
@@ -988,7 +988,7 @@ function infraMap(inf, box) {
     <div class="wfed"><div class="wfcanvas mmap" id="mG"></div><div class="wfins" id="mI"></div></div>
     <p class="dim small">Тяните узел, чтобы переместить. Тяните из точки справа на другой узел, чтобы связать. Щелчок по узлу или связи открывает их справа.</p>`;
   const inspector = () => {
-    const I = $("#mI"), li = sel && sel[0] === "l" ? +sel.slice(1) : -1, l = m.links[li];
+    const I = $("#mI"), li = sel && sel.startsWith("l:") ? m.links.findIndex(x => lk(x) === sel) : -1, l = m.links[li];
     if (l) {
       const nm = id => items().find(x => x.id === id)?.label || id;
       I.innerHTML = `<div class="wfih">${icon("link")}Связь</div><div class="small" style="margin-bottom:8px">${esc(nm(l.a))} — ${esc(nm(l.b))}</div>
@@ -1037,14 +1037,14 @@ function infraMap(inf, box) {
       m.links.forEach((l, i) => {
         if (!pos[l.a] || !pos[l.b]) return;
         const a = mid(l.a), b = mid(l.b), d = `M${a.x} ${a.y}L${b.x} ${b.y}`;
-        eg.insertAdjacentHTML("beforeend", `<path class="wfe${sel === "l" + i ? " on" : ""}" d="${d}"/><path class="wfhit" data-l="${i}" d="${d}"/>` +
+        eg.insertAdjacentHTML("beforeend", `<path class="wfe${sel === lk(l) ? " on" : ""}" d="${d}"/><path class="wfhit" data-l="${i}" d="${d}"/>` +
           (l.label ? `<text class="mlbl" x="${(a.x + b.x) / 2}" y="${(a.y + b.y) / 2 - 6}" text-anchor="middle">${esc(l.label)}</text>` : ""));
       });
       inf.hosts.filter(h => h.via && pos[h.id] && pos[h.via] && !m.links.some(l => [l.a, l.b].includes(h.id) && [l.a, l.b].includes(h.via))).forEach(h => {
         const a = mid(h.via), b = mid(h.id);
         eg.insertAdjacentHTML("beforeend", `<path class="wfe" style="stroke-dasharray:6 5" d="M${a.x} ${a.y}L${b.x} ${b.y}"/><text class="mlbl" x="${(a.x + b.x) / 2}" y="${(a.y + b.y) / 2 - 6}" text-anchor="middle">SSH через</text>`);
       });
-      eg.querySelectorAll(".wfhit").forEach(p => p.onclick = () => pick("l" + p.dataset.l));
+      eg.querySelectorAll(".wfhit").forEach(p => p.onclick = () => pick(lk(m.links[+p.dataset.l])));
     };
     edges();
     world.querySelectorAll(".wfnode").forEach(n => {
@@ -1064,7 +1064,7 @@ function infraMap(inf, box) {
           if (out) {
             tmp.setAttribute("d", "");
             const t = document.elementFromPoint(ev.clientX, ev.clientY)?.closest(".wfnode")?.dataset.id;
-            if (t && t !== id && !m.links.some(l => (l.a === id && l.b === t) || (l.a === t && l.b === id))) { m.links.push({a: id, b: t, label: ""}); save(); pick("l" + (m.links.length - 1)); }
+            if (t && t !== id && !m.links.some(l => (l.a === id && l.b === t) || (l.a === t && l.b === id))) { m.links.push({a: id, b: t, label: ""}); save(); pick(lk(m.links[m.links.length - 1])); }
             return;
           }
           if (moved) { m.pos[id] = {x: Math.round(pos[id].x), y: Math.round(pos[id].y)}; save(); } else pick(id);
