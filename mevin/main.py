@@ -328,7 +328,7 @@ def sync(body: dict = Body(...), who: str = Depends(auth)):
 @app.get("/api/chats")
 def chats(_: str = Depends(auth)):
     run, waits = runner.running(), runner._waits()
-    return [{"id": c["id"], "title": c.get("title"), "parentId": c.get("parentId"), "status": runner.status(c, run, waits), "agentId": c.get("agentId"), "members": c.get("members") or [], "avatar": c.get("avatar") or "",
+    return [{"id": c["id"], "title": c.get("title"), "parentId": c.get("parentId"), "status": runner.status(c, run, waits), "agentId": c.get("agentId"), "social": c.get("social") or "", "members": c.get("members") or [], "avatar": c.get("avatar") or "",
              "updatedAt": c.get("updatedAt"), "count": len(c.get("messages", [])), **_last(c)} for c in store.chats()]
 
 

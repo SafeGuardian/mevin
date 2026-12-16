@@ -46,6 +46,7 @@ function md(src) {
 }
 const args = m => { try { return JSON.parse(m.toolArgs || "{}") || {}; } catch { return {}; } };
 const agentName = () => S.settings.agentName || "Mevin";
+const plural = (n, one, few, many) => n % 10 === 1 && n % 100 !== 11 ? one : n % 10 >= 2 && n % 10 <= 4 && (n % 100 < 10 || n % 100 >= 20) ? few : many;
 function ago(ms) {
   if (!ms) return ""; const d = (Date.now() - ms) / 1000;
   if (d < 60) return "только что"; if (d < 3600) return Math.floor(d / 60) + " мин"; if (d < 86400) return Math.floor(d / 3600) + " ч";
@@ -89,7 +90,8 @@ function route() {
 
 // ---------- sidebar ----------
 const NAV = [["inbox", "Нужно вам", "inbox"], ["bots", "Боты", "smart_toy"], ["playbooks", "Плейбуки", "menu_book"], ["schedule", "Расписание", "schedule"], ["tasks", "Мои задачи", "task_alt"], ["engines", "Движки", "settings"], ["knowledge", "Знания", "psychology"], ["skills", "Навыки", "bolt"], ["vault", "Сейф", "key"], ["settings", "Настройки", "settings"]];
-async function refreshChats() { try { S.chats = await api("/api/chats"); S.inboxN = (await api("/api/inbox")).length; } catch {} }
+const botsOn = () => S.settings.botsSection !== false;
+async function refreshChats() { try { S.chats = await api("/api/chats"); S.inboxN = (await api("/api/inbox")).length; if (botsOn()) S.bots = (await api("/api/bots")).bots; } catch {} }
 function sessRow(c, child) {
   const st = c.status || "done";
   return `<div class="sess ${child ? "child" : ""} ${c.id === S.chatId ? "on" : ""}" data-go="s/${esc(c.id)}"><span class="dot ${st}" title="${STATUS[st] || ""}"></span>
@@ -100,20 +102,30 @@ function renderSide(force) {
   const q = S.q.trim().toLowerCase();
   const all = S.chats.filter(c => !q || (c.title || "").toLowerCase().includes(q) || (c.last?.content || "").toLowerCase().includes(q));
   const kids = {}; all.filter(c => c.parentId).forEach(c => (kids[c.parentId] ||= []).push(c));
-  const roots = all.filter(c => !c.parentId || !all.some(p => p.id === c.parentId));
+  const bots = botsOn() ? S.bots || [] : [], ofBot = c => bots.some(b => b.id === c.agentId);
+  const roots = all.filter(c => !c.parentId || !all.some(p => p.id === c.parentId)), botRoots = roots.filter(ofBot);
+  const h = location.hash.slice(1);
+  let botList = "";
+  if (botsOn()) {
+    botList = `<div class="sgroup bothead" data-go="bots">Mevin Bots</div>` + bots.map(b => {
+      const cs = botRoots.filter(c => c.agentId === b.id).sort((x, y) => y.updatedAt - x.updatedAt), shut = localStorage["bf_" + b.id] === "1";
+      return `<div class="sess botrow ${h === "bot/" + b.id ? "on" : ""}" data-go="bot/${esc(b.id)}">${icon(b.avatar || "smart_toy")}<div class="grow"><div class="t ell">${esc(b.name)}</div><div class="sub ell">${cs.length ? cs.length + " " + plural(cs.length, "диалог", "диалога", "диалогов") : "Диалогов пока нет"}${b.inbox ? " · ждут вас: " + b.inbox : ""}</div></div>
+        ${cs.length ? `<button class="ib" data-bfold="${esc(b.id)}" title="${shut ? "Показать диалоги" : "Скрыть диалоги"}">${icon(shut ? "expand_more" : "expand_less")}</button>` : ""}</div>` +
+        (shut ? "" : cs.map(c => sessRow(c, true) + (kids[c.id] || []).map(k => sessRow(k, true)).join("")).join(""));
+    }).join("") || `<div class="dim small" style="padding:4px 10px">Ботов пока нет</div>`;
+  }
   const day = 86400000, now = Date.now(), groups = [["Сейчас в работе", c => ["working", "waiting", "sleeping"].includes(c.status)], ["Сегодня", c => now - c.updatedAt < day], ["На этой неделе", c => now - c.updatedAt < 7 * day], ["Ранее", () => true]];
   const used = new Set(); let list = "";
   for (const [name, f] of groups) {
-    const items = roots.filter(c => !used.has(c.id) && f(c)); items.forEach(c => used.add(c.id));
+    const items = roots.filter(c => !used.has(c.id) && !ofBot(c) && f(c)); items.forEach(c => used.add(c.id));
     if (!items.length) continue;
     list += `<div class="sgroup">${name}</div>` + items.map(c => sessRow(c) + (kids[c.id] || []).map(k => sessRow(k, true)).join("")).join("");
   }
-  const h = location.hash.slice(1);
   const html = `<div class="shead"><div class="brand"><span class="logo"></span>Mevin</div><button class="ib" id="theme" title="Тема">${icon(document.documentElement.dataset.theme === "dark" ? "light_mode" : "dark_mode")}</button></div>
     <button class="newbtn" data-go="">${icon("add")}Новая сессия<kbd>Ctrl K</kbd></button>
     <div class="search">${icon("search", "dim")}<input id="q" placeholder="Поиск сессий" value="${esc(S.q)}"></div>
-    <div class="snav">${NAV.map(([k, t, i]) => `<div class="nitem ${h === k ? "on" : ""}" data-go="${k}">${icon(i)}${t}${k === "inbox" && S.inboxN ? `<span class="cnt">${S.inboxN}</span>` : ""}</div>`).join("")}</div>
-    <div class="slist">${list || '<div class="dim small" style="padding:16px 10px">Сессий пока нет</div>'}</div>
+    <div class="snav">${NAV.filter(([k]) => !(botsOn() && k === "bots")).map(([k, t, i]) => `<div class="nitem ${h === k ? "on" : ""}" data-go="${k}">${icon(i)}${t}${k === "inbox" && S.inboxN ? `<span class="cnt">${S.inboxN}</span>` : ""}</div>`).join("")}</div>
+    <div class="slist">${botList}${botList && list ? '<div class="sgroup">Сессии</div>' : ""}${list || '<div class="dim small" style="padding:16px 10px">Сессий пока нет</div>'}</div>
     <div class="sfoot"><div class="me"><div class="av">${esc(agentName()[0] || "M")}</div><div class="grow ell small">${esc(agentName())}</div>
       ${S.me?.classic ? `<a class="ib" href="${esc(S.me.classic)}" target="_blank" title="Классический интерфейс">${icon("open_in_new")}</a>` : ""}<button class="ib" id="logout" title="Выйти">${icon("logout")}</button></div></div>`;
   if (!force && html === S.lastSide) return;
@@ -127,6 +139,8 @@ function renderSide(force) {
 document.addEventListener("click", async e => {
   const d = e.target.closest("[data-del]");
   if (d) { e.stopPropagation(); if (!confirm("Удалить сессию?")) return; await api(`/api/chats/${d.dataset.del}`, {method: "DELETE"}); await refreshChats(); if (d.dataset.del === S.chatId) go(""); else renderSide(true); return; }
+  const f = e.target.closest("[data-bfold]");
+  if (f) { e.stopPropagation(); const k = "bf_" + f.dataset.bfold; localStorage[k] = localStorage[k] === "1" ? "0" : "1"; renderSide(true); return; }
   const g = e.target.closest("[data-go]"); if (g) { go(g.dataset.go); return; }
 });
 
@@ -1002,6 +1016,7 @@ async function settingsPage() {
       <label class="field"><span>Машина: процессов</span><input id="vP" type="number" value="${(s.vmLimits || {}).procs || 1024}"></label></div>
       <label class="row small" style="margin:8px 0"><input type="checkbox" id="sT" ${s.sessionTools !== false ? "checked" : ""}> Инструменты v2: ожидание, wait, план, терминалы, git, плейбуки</label>
       <label class="row small" style="margin:8px 0"><input type="checkbox" id="sA" ${s.autoCompress ? "checked" : ""}> Авто-сжатие контекста</label>
+      <label class="row small" style="margin:8px 0"><input type="checkbox" id="sBs" ${s.botsSection !== false ? "checked" : ""}> Раздел «Mevin Bots» в боковой панели: боты и их диалоги отдельно от сессий</label>
       <h3 style="margin:18px 0 4px;font-size:14px">Помощь слабой модели</h3>
       <label class="field"><span>Модель-планировщик и критик (пусто — основная модель; например qwen3-coder:30b)</span><input id="sPl" list="mlist" value="${esc(s.plannerModel || "")}"></label>
       <label class="field"><span>Запасная модель, если основная недоступна (любой провайдер; пусто — без запасной)</span><input id="sFb" list="mlist" value="${esc(s.fallbackModel || "")}"></label>
@@ -1094,13 +1109,13 @@ async function settingsPage() {
     dialog(`<h3>Журнал политики</h3>${chain}<div style="max-height:60vh;overflow:auto">${log.map(r => `<div class="small" style="padding:4px 0;border-bottom:1px solid var(--line)"><b>${esc(EF[r.effect] || r.effect)}</b> · ${esc(r.tool)} · ${new Date(r.t).toLocaleString("ru-RU")}${r.rule ? ` · ${esc(r.rule)}` : ""}<div class="dim ell">${esc(JSON.stringify(r.args))}</div></div>`).join("") || '<div class="dim">Пока пусто</div>'}</div><div class="row" style="justify-content:flex-end;margin-top:10px"><button class="btn" onclick="closeDialog()">Закрыть</button></div>`);
   };
   $("#sS").onclick = async () => { await api("/api/settings/security", {method: "PUT", body: {level: $("#sSec").value, hostShell: $("#sHs").checked}}).catch(e => toast(e.message)); S.settings = await api("/api/settings", {method: "PUT", body: {...s, model: $("#sM").value.trim(), contextChars: +$("#sC").value || 60000, vmLimits: {...(s.vmLimits || {}), memMb: +$("#vM").value || 3072, diskGb: +$("#vD").value || 6, procs: +$("#vP").value || 1024}, maxSteps: +$("#sSt").value || 30, agentName: $("#sN").value.trim() || s.agentName, sessionTools: $("#sT").checked, contextAuto: $("#sCa").checked, autoCompress: $("#sA").checked,
-    plannerModel: $("#sPl").value.trim(), fallbackModel: $("#sFb").value.trim(), visionModel: $("#sVm").value.trim(), ultraModel: $("#sUl").value.trim(), defaultMode: $("#sDm").value, diffReview: $("#sDr").checked, skillHints: $("#sSh").checked, inferenceController: $("#sIc").checked, fastModel: $("#sFm").value.trim(),
+    plannerModel: $("#sPl").value.trim(), fallbackModel: $("#sFb").value.trim(), visionModel: $("#sVm").value.trim(), ultraModel: $("#sUl").value.trim(), defaultMode: $("#sDm").value, diffReview: $("#sDr").checked, skillHints: $("#sSh").checked, inferenceController: $("#sIc").checked, botsSection: $("#sBs").checked, fastModel: $("#sFm").value.trim(),
     thinkLevels: $("#sTl").value.split(/[\s,;]+/).map(Number).filter(x => x > 0), thinkStart: +$("#sTst").value || 1024, thinkMin: +$("#sTmn").value || 256, thinkMax: +$("#sTm").value || 4096,
     thinkMaxSec: +$("#sTsec").value || 0, thinkHardSec: +$("#sThs").value || 0, thinkNoProgressSteps: +$("#sTnp").value || 5, thinkEscalateAfter: +$("#sTea").value || 2, thinkArchFiles: +$("#sTaf").value || 4,
     escalateModel: $("#sTem").value.trim(), thinkBudgetParam: $("#sTbp").value.trim(), publicUrl: $("#sPu").value.trim(),
     telegramAllowed: $("#sTg").value.trim(),
     macros: $("#sMac").value.split("\n").map(l => l.match(/^\s*\/?([\wа-яё-]+)\s*=\s*(.+)$/i)).filter(Boolean).map(m => ({name: m[1], text: m[2].replace(/\\n/g, "\n")})),
-    modelCaps: Object.fromEntries($("#sCaps").value.split("\n").map(l => l.split("=")).filter(x => x.length === 2 && x[0].trim()).map(([k, v]) => [k.trim(), v.split(",").map(x => x.trim()).filter(Boolean)])), memoryChars: +$("#sMem").value || 6000, toolSelect: $("#sTs").checked, critic: $("#sCr").checked, autoTest: $("#sAt").checked, lessons: $("#sLe").checked, toolOutputChars: +$("#sTo").value || 12000, proxy: $("#sPx").value.trim(), providers: (pull(), provs.map(p => ({...p, name: p.name || TYPES[p.type]})))}}); S.models = null; toast("Сохранено"); renderSide(true); };
+    modelCaps: Object.fromEntries($("#sCaps").value.split("\n").map(l => l.split("=")).filter(x => x.length === 2 && x[0].trim()).map(([k, v]) => [k.trim(), v.split(",").map(x => x.trim()).filter(Boolean)])), memoryChars: +$("#sMem").value || 6000, toolSelect: $("#sTs").checked, critic: $("#sCr").checked, autoTest: $("#sAt").checked, lessons: $("#sLe").checked, toolOutputChars: +$("#sTo").value || 12000, proxy: $("#sPx").value.trim(), providers: (pull(), provs.map(p => ({...p, name: p.name || TYPES[p.type]})))}}); S.models = null; toast("Сохранено"); await refreshChats(); renderSide(true); };
 }
 
 boot();

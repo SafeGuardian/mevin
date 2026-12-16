@@ -185,3 +185,14 @@ def test_shells_kill_without_a_loop_still_force_kills(tmp_path, monkeypatch):
     assert sh.kill("stubborn")  # no running loop here, as in a sync API handler
     time.sleep(1)
     assert not shells._alive(p)
+
+
+def test_chats_mark_social_and_bots_section_default(client):
+    assert client.post("/api/login", json={"password": "pw"}).status_code == 200
+    assert client.get("/api/settings").json()["botsSection"] is True
+    c = client.post("/api/chats", json={"agentId": "botX"}).json()
+    main.runner.update(c["id"], lambda x: x.update(social="telegram"))
+    row = next(x for x in client.get("/api/chats").json() if x["id"] == c["id"])
+    assert row["agentId"] == "botX" and row["social"] == "telegram"
+    client.put("/api/settings", json={"botsSection": False})
+    assert client.get("/api/settings").json()["botsSection"] is False
