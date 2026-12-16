@@ -1018,7 +1018,7 @@ function infraMap(inf, box) {
   const draw = () => {
     const its = items(), pos = {}, G = $("#mG"), sx = G.scrollLeft, sy = G.scrollTop;
     let hi = 0, ni = 0;
-    its.forEach(it => { pos[it.id] = m.pos[it.id] || (it.host ? {x: 30 + hi++ * (MW + 60), y: 40} : {x: 30 + ni++ * (MW + 60), y: 40 + MH + 110}); });
+    its.forEach(it => { const k = it.host ? hi++ : ni++; pos[it.id] = m.pos[it.id] || {x: 30 + k * (MW + 60), y: it.host ? 40 : 40 + MH + 110}; });
     const W = Math.max(900, ...Object.values(pos).map(p => p.x + MW + 60)), H = Math.max(420, ...Object.values(pos).map(p => p.y + MH + 60));
     G.innerHTML = `<div class="wfworld" style="width:${W}px;height:${H}px"><svg class="wfsvg" width="${W}" height="${H}"><g class="edges"></g><path class="wftmp" d=""/></svg></div>`;
     const world = G.firstChild, eg = world.querySelector(".edges"), tmp = world.querySelector(".wftmp");
