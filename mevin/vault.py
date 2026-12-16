@@ -1,5 +1,6 @@
 """Encrypted vault (Fernet, key derived from MIRAGE_SECRET) and SSH tools that use its entries without showing secrets to the model."""
 import asyncio
+import contextlib
 import base64
 import json
 import os
@@ -189,7 +190,9 @@ def redact(text: str, vault: Vault) -> str:
     return text
 
 
-async def ssh_run(e: dict, command: str, timeout: int, known_hosts: Path, upload: tuple | None = None) -> str:
+@contextlib.asynccontextmanager
+async def ssh_connect(e: dict, known_hosts: Path, depth: int = 0):
+    """An SSH connection to e, opened through e["via"] (a jump server entry) when the server is not reachable directly."""
     import asyncssh
     host, port, user = e.get("host"), int(e.get("port") or 22), e.get("user") or "root"
     if not host:
@@ -197,13 +200,28 @@ async def ssh_run(e: dict, command: str, timeout: int, known_hosts: Path, upload
     sec = e.get("secret") or ""
     kw = {"client_keys": [asyncssh.import_private_key(sec)]} if "PRIVATE KEY" in sec else {"password": sec, "client_keys": None}
     known = known_hosts.read_text().splitlines() if known_hosts.exists() else []
-    pinned = [ln.split(" ", 1)[1] for ln in known if ln.split(" ", 1)[0] == f"[{host}]:{port}"]
+    label, v = f"[{host}]:{port}", e.get("via")
+    while v:  # a private address behind a jump is a different machine than the same address elsewhere
+        label, v = label + f">{v.get('host')}:{v.get('port') or 22}", v.get("via")
+    pinned = [ln.split(" ", 1)[1] for ln in known if ln.split(" ", 1)[0] == label]
     # Trust on first use: the first host key is pinned, later connections must present it.
     trust = (lambda h, a, p: ([asyncssh.import_public_key(k) for k in pinned], [], [])) if pinned else None
-    async with asyncssh.connect(host, port=port, username=user, known_hosts=trust, connect_timeout=20, **kw) as conn:
+    async with contextlib.AsyncExitStack() as st:
+        tunnel = None
+        if e.get("via") and depth < 3:
+            try:
+                tunnel = await st.enter_async_context(ssh_connect(e["via"], known_hosts, depth + 1))
+            except (OSError, asyncssh.Error) as x:
+                raise ConnectionError(f"не достучаться до промежуточного сервера «{e['via'].get('name')}»: {x}") from x
+        conn = await st.enter_async_context(asyncssh.connect(host, port=port, username=user, known_hosts=trust, connect_timeout=20, tunnel=tunnel, **kw))
         if not pinned:
             with known_hosts.open("a") as f:
-                f.write(f"[{host}]:{port} {conn.get_server_host_key().export_public_key().decode().strip()}\n")
+                f.write(f"{label} {conn.get_server_host_key().export_public_key().decode().strip()}\n")
+        yield conn
+
+
+async def ssh_run(e: dict, command: str, timeout: int, known_hosts: Path, upload: tuple | None = None) -> str:
+    async with ssh_connect(e, known_hosts) as conn:
         if upload:
             async with conn.start_sftp_client() as sftp:
                 async with sftp.open(upload[0], "wb") as f:
@@ -214,8 +232,79 @@ async def ssh_run(e: dict, command: str, timeout: int, known_hosts: Path, upload
         return f"[exit {r.exit_status}]\n{out}"
 
 
-def vault_tools(vault: Vault, store, confirm=None) -> list:
-    """confirm(kind, server, command, cwd) -> text: a dangerous SSH command goes to the user instead of running."""
+async def ssh_copy(e1: dict, src: str, e2: dict, dst: str, known_hosts: Path, timeout: int = 1800) -> str:
+    """Stream a file or directory from one server to another through Mevin as a tar archive:
+    permissions survive, binary data never enters the model context. Paths must be absolute.
+    The archive is unpacked in a private staging directory (modern tar refuses ".." members),
+    the single expected top entry is verified, and only then moved into place."""
+    import posixpath
+    import shlex
+    import uuid as _uuid
+    q = shlex.quote
+    if not src.startswith("/") or not dst.startswith("/"):
+        raise ValueError("Нужны полные пути от корня, например /opt/app")
+    into = dst.endswith("/")
+    src = src.rstrip("/")
+    sp, sn = posixpath.split(src)
+    sp = sp or "/"
+    if not sn:
+        raise ValueError("Нельзя копировать корень /")
+    target = (dst + sn) if into else dst.rstrip("/")
+    dp, dn = posixpath.split(target)
+    dp = dp or "/"
+    staging = f"{dp}/.ssh-copy-{_uuid.uuid4().hex[:12]}"
+    async with ssh_connect(e1, known_hosts) as c1, ssh_connect(e2, known_hosts) as c2:
+        chk = await c1.run(f"test -e {q(src)} || echo missing-copy-src", check=False)
+        if "missing-copy-src" in (chk.stdout or ""):
+            raise ValueError(f"На «{e1.get('name')}» нет «{src}»")
+        mk = await c2.run(f"mkdir -p {q(staging)} && chmod 700 {q(staging)}", check=False)
+        if mk.exit_status:
+            raise ValueError(f"На «{e2.get('name')}» не создать каталог в {dp}: {(mk.stderr or '').strip()[:200]}")
+        rp = await c1.create_process(f"tar -C {q(sp)} -cf - {q(sn)}", encoding=None)
+        wp = await c2.create_process(f"tar -C {q(staging)} -xf -", encoding=None)
+
+        async def pump():
+            n = 0
+            while True:
+                chunk = await rp.stdout.read(1 << 16)
+                if not chunk:
+                    break
+                wp.stdin.write(chunk)
+                await wp.stdin.drain()  # backpressure: a slow receiver must not pile up Mevin's memory
+                n += len(chunk)
+            wp.stdin.write_eof()
+            return n
+
+        try:
+            n = await asyncio.wait_for(pump(), timeout)
+            r = await rp.wait(check=False)
+            w = await wp.wait(check=False)
+        except BaseException:
+            try:
+                await asyncio.wait_for(c2.run(f"rm -rf {q(staging)}", check=False), 30)
+            except BaseException:
+                pass
+            raise
+        if r.exit_status or w.exit_status:
+            err = (r.stderr or w.stderr or "").strip()[:300]
+            await c2.run(f"rm -rf {q(staging)}", check=False)
+            raise ValueError(f"Копирование оборвалось (источник rc={r.exit_status}, приёмник rc={w.exit_status}): {err}")
+        ver = await c2.run(f'[ "$(ls -A {q(staging)} | wc -l)" = 1 ] && [ -e {q(staging + "/" + sn)} -o -L {q(staging + "/" + sn)} ]', check=False)
+        if ver.exit_status:
+            await c2.run(f"rm -rf {q(staging)}", check=False)
+            raise ValueError("В архиве с источника не то содержимое, копирование отменено")
+        inner = q(staging + "/" + sn)
+        place = await c2.run(
+            f"mv -T {inner} {q(target)} 2>/dev/null || cp -aT {inner} {q(target)}", check=False)
+        cl = await c2.run(f"rm -rf {q(staging)}", check=False)
+        if place.exit_status:
+            raise ValueError(f"Не положить копию в {target}: {(place.stderr or '').strip()[:200]}")
+        return f"Скопировано {n} байт: {e1.get('name')}:{src} → {e2.get('name')}:{target}"
+
+
+def vault_tools(vault: Vault, store, confirm=None, server=None) -> list:
+    """confirm(kind, server, command, cwd) -> text: a dangerous SSH command goes to the user instead of running.
+    server(name) -> connection of a server from the Infrastructure section, which names its key in the vault."""
     kh = vault.root / "ssh_known_hosts"
 
     async def vlist(a):
@@ -227,8 +316,10 @@ def vault_tools(vault: Vault, store, confirm=None) -> list:
 
     def entry(name):
         e = vault.get(name)
+        if not (e and e.get("host")):  # a key without an address is not a server; the Infrastructure server of that name is
+            e = (server(name) if server else None) or e
         if not e:
-            raise ValueError(f"В vault нет записи «{name}». Список: vault_list")
+            raise ValueError(f"В vault нет записи «{name}», и это не сервер из «Инфраструктуры». Список: vault_list, infra_status")
         return e
 
     async def sexec(a):
@@ -243,6 +334,18 @@ def vault_tools(vault: Vault, store, confirm=None) -> list:
         out = await ssh_run(e, a.get("command", ""), min(int(a.get("timeout") or 120), 1800), kh)
         out = redact(out, vault)
         return out if len(out) <= 12000 else out[:6000] + f"\n[…{len(out) - 12000} символов пропущено, сузь вывод: tail, grep, --since…]\n" + out[-6000:]
+
+    async def scopy(a):
+        e1, e2 = entry(a["src_server"]), entry(a["dst_server"])
+        if e1 is e2 or (e1.get("host"), e1.get("port")) == (e2.get("host"), e2.get("port")):
+            raise ValueError("Источник и приёмник совпадают: используй ssh_exec с cp")
+        from .tools import strict
+        if strict(store) and not a.get("_approved"):
+            if confirm is None:
+                return "Ошибка: копирование между серверами выполняется только после подтверждения пользователя, а спросить его здесь нельзя"
+            return await confirm("ssh", e2.get("id") or a["dst_server"], f"scp {a['src_path']} → {a['dst_path']}", "", label=e2.get("name") or "")
+        vault.audit(f"{e1.get('name')}→{e2.get('name')}", f"ssh_copy {a['src_path']}")
+        return await ssh_copy(e1, a["src_path"], e2, a["dst_path"], kh, min(int(a.get("timeout") or 1800), 7200))
 
     async def supload(a):
         e = entry(a.get("server", ""))
@@ -264,9 +367,14 @@ def vault_tools(vault: Vault, store, confirm=None) -> list:
         make_tool("vault_list", "Список записей зашифрованного vault (серверы, пароли, токены) без самих секретов.", {}, [], vlist),
         make_tool("ssh_exec", "Выполнить команду на удалённом сервере по SSH. server — имя записи из vault (там host, user, ключ или пароль). "
                   "Секреты не показываются. Опасные команды (удаление, перезагрузка, mkfs, dd…) уходят пользователю на подтверждение.",
-                  {"server": P("string", "Имя записи vault"), "command": P("string", "Команда shell"), "timeout": P("integer", "Секунд, по умолчанию 120")},
+                  {"server": P("string", "Имя записи vault или сервера из «Инфраструктуры»"), "command": P("string", "Команда shell"), "timeout": P("integer", "Секунд, по умолчанию 120")},
                   ["server", "command"], sexec),
+        make_tool("ssh_copy", "Скопировать файл или каталог с одного сервера на другой напрямую (tar-поток через Mevin, права сохраняются). "
+                  "Данные не проходят через модель. dst_path — полный путь; с / на конце имя сохраняется.",
+                  {"src_server": P("string", "Сервер-источник: имя записи vault или сервера из «Инфраструктуры»"), "src_path": P("string", "Путь на источнике"),
+                   "dst_server": P("string", "Сервер-приёмник"), "dst_path": P("string", "Путь на приёмнике; с / на конце — каталог"), "timeout": P("integer", "Секунд, по умолчанию 1800")},
+                  ["src_server", "src_path", "dst_server", "dst_path"], scopy),
         make_tool("ssh_upload", "Записать файл на удалённый сервер по SFTP: текст content или файл from из синхронизированной папки.",
-                  {"server": P("string", "Имя записи vault"), "path": P("string", "Путь на удалённом сервере"), "content": P("string", "Текст файла"),
+                  {"server": P("string", "Имя записи vault или сервера из «Инфраструктуры»"), "path": P("string", "Путь на удалённом сервере"), "content": P("string", "Текст файла"),
                    "from": P("string", "Файл в синхронизированной папке")}, ["server", "path"], supload),
     ]

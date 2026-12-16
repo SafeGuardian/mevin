@@ -54,13 +54,14 @@ browser_screenshot browser_scroll browser_snapshot browser_type chat_read chat_s
 delegate_task disable_task fs_delete fs_edit fs_list fs_mkdir fs_read fs_rename fs_search fs_write git github_api github_pr github_pr_checks
 github_pr_comments github_pr_diff github_pr_reply github_pr_review grep kb_read kb_write list_tasks memory_update message_user needs_you pc_exec
 pc_list pc_sync plan_update playbook_list playbook_read playbook_save project_info repo_map run_checks schedule_task shell_exec shell_input
-shell_kill shell_list shell_output shell_start site_publish skill_install skill_load skill_market_search skill_save skill_search social_post ssh_exec ssh_upload
+shell_kill shell_list shell_output shell_start site_publish skill_install skill_load skill_market_search skill_save skill_search social_post ssh_copy ssh_exec ssh_upload infra_map infra_status
 task_record task_records task_update task_propose memory_record memory_search artifact_capture artifact_records vault_list view_image vm_clean vm_status wait web_fetch workspace_clean workspace_drop workspace_list workspace_merge workspace_usage
 """.split())
 ASK_TOOLS = {
     "skill_install": "установить навык из магазина",
     "skill_save": "создать или изменить навык",
     "ssh_upload": "записать файл на удалённый сервер",
+    "ssh_copy": "скопировать файлы между серверами",
     "playbook_save": "изменить плейбук",
 }
 
