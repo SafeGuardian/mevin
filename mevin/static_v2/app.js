@@ -1004,7 +1004,7 @@ function infraMap(inf, box) {
       I.innerHTML = `<div class="wfih"><span class="idot ${hostSt(h)}"></span>${esc(h.name)}</div><div class="muted small">${h.local ? "здесь работает Mevin" : esc((h.user || "root") + "@" + h.host + ":" + (h.port || 22))}</div>
         ${h.alerts.map(a => `<div class="small" style="color:var(--warn);margin-top:6px">${icon("warning")} ${esc(a)}</div>`).join("")}<div class="small" style="margin:8px 0">${esc(hostLine(h))}</div>
         <button class="btn sm" id="mList">${icon("view_list")}Подробно в списке</button>`;
-      $("#mList").onclick = () => { S.infraView = "list"; infraPage(); };
+      $("#mList").onclick = () => { S.infraView = localStorage.infraView = "list"; infraPage(); };
       return;
     }
     const n = it.node;
@@ -1079,11 +1079,12 @@ async function infraPage() {
   try { [inf, vs] = await Promise.all([api("/api/infra"), api("/api/vault").catch(() => [])]); }
   catch (e) { return page("Инфраструктура", "", `<div class="card note block">${esc(e.message)}</div>`); }
   if (location.hash.slice(1) !== "infra") return;
+  S.infraView ??= localStorage.infraView || "list";
   const keys = vs.filter(v => v.kind === "ssh"), th = inf.thresholds;
   page("Инфраструктура", `Серверы опрашиваются по SSH раз в ${inf.interval} с. Ключ хранится в «Сейфе» одной записью типа ssh и подходит любому числу серверов. Боту сервер выдаётся на его странице: он видит состояние (infra_status) и выполняет команды (ssh_exec), не видя ключа. Тревоги приходят в «Нужно вам» и в канал отчётов ботов, которым выдан сервер.`,
     S.infraView === "map" ? '<div id="iMap"></div>' : inf.hosts.map(h => hostCard(h, th)).join("") || '<div class="empty">Серверов пока нет</div>',
     `<div class="seg" id="iView"><button data-v="list" class="${S.infraView === "map" ? "" : "on"}">Список</button><button data-v="map" class="${S.infraView === "map" ? "on" : ""}">Карта</button></div><button class="btn sm ghost" id="iTh">${icon("tune")}Пороги</button><button class="btn sm primary" id="iAdd">${icon("add")}Сервер</button>`);
-  $$("#iView button").forEach(b => b.onclick = () => { S.infraView = b.dataset.v; infraPage(); });
+  $$("#iView button").forEach(b => b.onclick = () => { S.infraView = localStorage.infraView = b.dataset.v; infraPage(); });
   if (S.infraView === "map") { $(".pagein")?.classList.add("wide"); infraMap(inf, $("#iMap")); }
   const edit = (h = {}) => {
     dialog(`<h3>${h.id ? "Сервер" : "Новый сервер"}</h3><div class="grid2"><label class="field"><span>Имя (по нему обращается бот)</span><input id="iN" value="${esc(h.name || "")}" placeholder="gpu"></label>
