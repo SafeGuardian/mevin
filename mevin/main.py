@@ -1005,10 +1005,11 @@ def infra_put(hid: str, body: dict = Body(...), who: str = Depends(auth)):
     hs = infra.hosts(store.settings())
     if any(x["id"] != hid and x["name"].casefold() == h["name"].casefold() for x in hs):
         raise HTTPException(400, "Сервер с таким именем уже есть")
-    if h["via"] and infra.via_loop(hs, hid, h["via"]):
-        raise HTTPException(400, "Через этот сервер нельзя: его нет, цепочка замыкается или длиннее трёх серверов")
     h["id"] = hid
-    store.save_settings({"infraHosts": [h if x["id"] == hid else x for x in hs] if any(x["id"] == hid for x in hs) else hs + [h]})
+    new = [h if x["id"] == hid else x for x in hs] if any(x["id"] == hid for x in hs) else hs + [h]
+    if any(x.get("via") and infra.via_loop(new, x["id"], x["via"]) for x in new):
+        raise HTTPException(400, "Через этот сервер нельзя: его нет, цепочка замыкается или длиннее трёх серверов")
+    store.save_settings({"infraHosts": new})
     runner.infra.wake.set()
     return _infra_view(h)
 
@@ -1017,7 +1018,11 @@ def infra_put(hid: str, body: dict = Body(...), who: str = Depends(auth)):
 def infra_delete(hid: str, who: str = Depends(auth)):
     from . import infra
     panel_only(who, "серверы инфраструктуры")
-    store.save_settings({"infraHosts": [x for x in infra.hosts(store.settings()) if x["id"] != hid]})
+    hs = infra.hosts(store.settings())
+    used = [x["name"] for x in hs if x.get("via") == hid]
+    if used:
+        raise HTTPException(400, "Через этот сервер подключаются: " + ", ".join(used) + ". Сначала смените им «Через сервер»")
+    store.save_settings({"infraHosts": [x for x in hs if x["id"] != hid]})
     runner.infra.last.pop(hid, None)
     runner.infra.active.pop(hid, None)
     return {"ok": True}

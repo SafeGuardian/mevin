@@ -126,6 +126,11 @@ def test_server_through_jump_server(client):
     assert client.put("/api/infra/hosts/hi", json={"name": "inner", "host": "10.0.0.5", "key": "shared", "via": "hj"}).status_code == 200
     assert client.put("/api/infra/hosts/hj", json={"name": "jump", "host": "1.2.3.4", "key": "shared", "via": "hi"}).status_code == 400
     assert client.put("/api/infra/hosts/hx", json={"name": "x", "host": "h", "key": "shared", "via": "nope"}).status_code == 400
+    assert client.delete("/api/infra/hosts/hj").status_code == 400
+    for hid, via in [("h3", "hi"), ("h4", "h3")]:
+        assert client.put(f"/api/infra/hosts/{hid}", json={"name": hid, "host": "10.0.0.9", "key": "shared", "via": via}).status_code == 200
+    assert client.put("/api/infra/hosts/h0", json={"name": "h0", "host": "1.1.1.1", "key": "shared"}).status_code == 200
+    assert client.put("/api/infra/hosts/hj", json={"name": "jump", "host": "1.2.3.4", "key": "shared", "via": "h0"}).status_code == 400
     s = main.store.settings()
     e = infra.ssh_entry(v, infra.find(s, "inner"), s)
     assert e["host"] == "10.0.0.5" and e["via"]["host"] == "1.2.3.4" and "via" not in e["via"]
