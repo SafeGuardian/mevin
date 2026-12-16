@@ -972,11 +972,12 @@ def _infra_view(h: dict) -> dict:
 
 
 @app.get("/api/infra")
-def infra_get(_: str = Depends(auth)):
+def infra_get(who: str = Depends(auth)):
     from . import infra
     s = store.settings()
+    hide = who != "admin" and protected_control_plane()
     return {"hosts": [_infra_view(h) for h in infra.all_hosts(s)], "thresholds": {**infra.ALERTS, **(s.get("infraAlerts") or {})},
-            "interval": s.get("infraInterval") or 60, "local": s.get("infraLocal", True), "map": infra.clean_map(s.get("infraMap") or {})}
+            "interval": s.get("infraInterval") or 60, "local": s.get("infraLocal", True), "map": {} if hide else infra.clean_map(s.get("infraMap") or {})}
 
 
 @app.put("/api/infra/map")
