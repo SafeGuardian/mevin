@@ -18,7 +18,7 @@ c1=$(head -1 /proc/stat); sleep 1; c2=$(head -1 /proc/stat)
 printf '%s\n%s\n' "$c1" "$c2" | awk '{t=0;for(i=2;i<=NF;i++)t+=$i;id=$5+$6;if(NR==1){t1=t;i1=id}else if(t>t1)printf "cpu=%.1f\n",100*(1-(id-i1)/(t-t1))}'
 echo "uptime=$(cut -d' ' -f1 /proc/uptime)"
 awk '/^MemTotal:/{t=$2}/^MemAvailable:/{a=$2}END{print "mem="t"|"a}' /proc/meminfo
-df -P -k -x tmpfs -x devtmpfs -x overlay -x squashfs -x efivarfs 2>/dev/null | awk 'NR>1&&$2>0{print "disk="$6"|"$2"|"($2-$4)}'
+df -P -k -x tmpfs -x devtmpfs -x overlay -x squashfs -x efivarfs 2>/dev/null | awk 'NR>1&&$2>0{printf "disk=%s|%.0f|%.0f\n",$6,$2,$2-$4}'
 command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi --query-gpu=name,temperature.gpu,clocks.sm,utilization.gpu,memory.used,memory.total,power.draw --format=csv,noheader,nounits 2>/dev/null | sed 's/^/gpu=/'
 command -v docker >/dev/null 2>&1 && docker ps -a --format '{{.Names}}|{{.Status}}' 2>/dev/null | sed 's/^/ct=/'
 command -v systemctl >/dev/null 2>&1 && systemctl --failed --no-legend --plain 2>/dev/null | awk '$1!=""{print "failed="$1}'
