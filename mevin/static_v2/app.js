@@ -965,7 +965,7 @@ function hostCard(h, th) {
     ${h.alerts.length ? `<div class="ialerts">${h.alerts.map(a => `<div class="small">${icon("warning")} ${esc(a)}</div>`).join("")}</div>` : ""}${body}<div class="ihistory hidden"></div></div>`;
 }
 const MAPK = {internet: ["Интернет", "public"], router: ["Роутер", "router"], pc: ["ПК", "computer"], cloud: ["Облако", "cloud"], other: ["Узел", "radio_button_unchecked"]};
-const MW = 200, MH = 70, lk = l => "l:" + l.a + "|" + l.b;
+const MW = 200, MH = 70, lk = l => "l:" + JSON.stringify([l.a, l.b]);
 const hostSt = h => !h.last ? "idle" : h.last.error ? "bad" : h.alerts.length ? "warn" : "ok";
 function hostLine(h) {
   const d = h.last;
