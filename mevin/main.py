@@ -56,6 +56,8 @@ async def lifespan(app):
     from .socials import Hub
     runner.socials = Hub(store, runner)
     so = asyncio.create_task(runner.socials.loop())
+    runner.infra.notify = _infra_notify
+    inf = asyncio.create_task(runner.infra.loop())
     import os
     import signal
     (store.root / "drained").unlink(missing_ok=True)
@@ -80,6 +82,7 @@ async def lifespan(app):
     w.cancel()
     tg.cancel()
     so.cancel()
+    inf.cancel()
     runner.socials.stop()
     runner.shells.close()
     runner.engines.close()
@@ -844,7 +847,7 @@ async def playbook_run(pid: str, body: dict = Body(default={}), _: str = Depends
 
 
 # ---- bots ----
-BOT_FIELDS = ("name", "role", "model", "avatar", "secrets", "mcp", "description", "socials")
+BOT_FIELDS = ("name", "role", "model", "avatar", "secrets", "mcp", "description", "socials", "infra")
 
 
 def _bot(bid: str) -> dict:
@@ -905,8 +908,8 @@ def bot_update(bid: str, body: dict = Body(...), who: str = Depends(auth)):
     b = _bot(bid)
     if "socials" in body:
         body, b = {**body, "socials": socials.clean(body["socials"])}, {**b, "socials": socials.clean(b.get("socials"))}
-    if any(k in body and body[k] != b.get(k) for k in ("secrets", "mcp", "socials")):
-        panel_only(who, "доступ ботов к секретам, MCP, Telegram и Slack")
+    if any(k in body and body[k] != b.get(k) for k in ("secrets", "mcp", "socials", "infra")):
+        panel_only(who, "доступ ботов к секретам, серверам, MCP, Telegram и Slack")
     if any(k in body and body[k] != b.get(k) for k in BOT_FIELDS):
         panel_only(who, "изменение ботов (это профили агентов)")
     patch = {k: body[k] for k in BOT_FIELDS if k in body}
@@ -945,6 +948,80 @@ def bot_template(bid: str, _: str = Depends(auth)):
     """Sharing a bot as a template carries only its prompt: no memory, secrets, connections or conversation."""
     b = _bot(bid)
     return {"name": b["name"], "description": b.get("description", ""), "instructions": b.get("role", "")}
+
+
+# ---- infrastructure ----
+async def _infra_notify(h: dict, texts: list):
+    """New alerts also go to the report channel of each bot that was given this server."""
+    from . import infra
+    for b in bots.bots(store.settings()):
+        rep = ((b.get("socials") or {}).get("report") or "").strip()
+        if rep and b.get("infra") and infra.allowed(b, h) and runner.socials:
+            try:
+                await runner.socials.post(b["id"], rep, f"Инфраструктура, {h['name']}:\n" + "\n".join("- " + t for t in texts))
+            except Exception as ex:
+                logging.warning("infra alert to %s/%s: %s", b.get("name"), rep, ex)
+
+
+HOST_FIELDS = ("name", "host", "port", "user", "key", "description")
+
+
+def _infra_view(h: dict) -> dict:
+    m = runner.infra
+    return {**h, "last": m.last.get(h["id"]), "alerts": list((m.active.get(h["id"]) or {}).values())}
+
+
+@app.get("/api/infra")
+def infra_get(_: str = Depends(auth)):
+    from . import infra
+    s = store.settings()
+    return {"hosts": [_infra_view(h) for h in infra.all_hosts(s)], "thresholds": {**infra.ALERTS, **(s.get("infraAlerts") or {})},
+            "interval": s.get("infraInterval") or 60, "local": s.get("infraLocal", True)}
+
+
+@app.put("/api/infra/hosts/{hid}")
+def infra_put(hid: str, body: dict = Body(...), who: str = Depends(auth)):
+    from . import infra
+    panel_only(who, "серверы инфраструктуры")
+    if hid == infra.LOCAL:
+        raise HTTPException(400, "Сервер Mevin не настраивается")
+    h = {k: (str(body.get(k) or "").strip() if k != "port" else int(body.get("port") or 22)) for k in HOST_FIELDS}
+    if not h["name"] or not h["host"]:
+        raise HTTPException(400, "Нужны имя и адрес")
+    if h["key"] and not runner.vault.get(h["key"]):
+        raise HTTPException(400, f"В сейфе нет записи «{h['key']}»")
+    hs = infra.hosts(store.settings())
+    if any(x["id"] != hid and x["name"].casefold() == h["name"].casefold() for x in hs):
+        raise HTTPException(400, "Сервер с таким именем уже есть")
+    h["id"] = hid
+    store.save_settings({"infraHosts": [h if x["id"] == hid else x for x in hs] if any(x["id"] == hid for x in hs) else hs + [h]})
+    runner.infra.wake.set()
+    return _infra_view(h)
+
+
+@app.delete("/api/infra/hosts/{hid}")
+def infra_delete(hid: str, who: str = Depends(auth)):
+    from . import infra
+    panel_only(who, "серверы инфраструктуры")
+    store.save_settings({"infraHosts": [x for x in infra.hosts(store.settings()) if x["id"] != hid]})
+    runner.infra.last.pop(hid, None)
+    runner.infra.active.pop(hid, None)
+    return {"ok": True}
+
+
+@app.post("/api/infra/hosts/{hid}/check")
+async def infra_check(hid: str, _: str = Depends(auth)):
+    from . import infra
+    h = next((x for x in infra.all_hosts(store.settings()) if x["id"] == hid), None)
+    if not h:
+        raise HTTPException(404, "Нет сервера")
+    await runner.infra.check(h)
+    return _infra_view(h)
+
+
+@app.get("/api/infra/hosts/{hid}/history")
+def infra_history(hid: str, hours: float = 24, _: str = Depends(auth)):
+    return runner.infra.history(hid, min(max(hours, 0.1), 24 * 7))
 
 
 # ---- "needs you" inbox ----
@@ -1022,6 +1099,10 @@ async def _approved_exec(it: dict, act: dict):
             elif profile and profile!="main" and not prof:
                 raise PermissionError("Agent profile unavailable")
             e = v.get(where)
+            if not e:
+                from . import infra
+                h = infra.find(store.settings(), where)
+                e = infra.ssh_entry(runner.vault, h) if h and not h.get("local") and infra.allowed(prof, h) else None
             if not e:
                 raise ValueError(f"в сейфе нет записи «{where}»")
             runner.vault.audit(e.get("name") or where, "ssh_exec (подтверждено)")

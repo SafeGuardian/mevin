@@ -214,8 +214,9 @@ async def ssh_run(e: dict, command: str, timeout: int, known_hosts: Path, upload
         return f"[exit {r.exit_status}]\n{out}"
 
 
-def vault_tools(vault: Vault, store, confirm=None) -> list:
-    """confirm(kind, server, command, cwd) -> text: a dangerous SSH command goes to the user instead of running."""
+def vault_tools(vault: Vault, store, confirm=None, server=None) -> list:
+    """confirm(kind, server, command, cwd) -> text: a dangerous SSH command goes to the user instead of running.
+    server(name) -> connection of a server from the Infrastructure section, which names its key in the vault."""
     kh = vault.root / "ssh_known_hosts"
 
     async def vlist(a):
@@ -226,9 +227,9 @@ def vault_tools(vault: Vault, store, confirm=None) -> list:
                          (f" — {e['description']}" if e.get("description") else "") for e in items)
 
     def entry(name):
-        e = vault.get(name)
+        e = vault.get(name) or (server(name) if server else None)
         if not e:
-            raise ValueError(f"В vault нет записи «{name}». Список: vault_list")
+            raise ValueError(f"В vault нет записи «{name}», и это не сервер из «Инфраструктуры». Список: vault_list, infra_status")
         return e
 
     async def sexec(a):
@@ -264,9 +265,9 @@ def vault_tools(vault: Vault, store, confirm=None) -> list:
         make_tool("vault_list", "Список записей зашифрованного vault (серверы, пароли, токены) без самих секретов.", {}, [], vlist),
         make_tool("ssh_exec", "Выполнить команду на удалённом сервере по SSH. server — имя записи из vault (там host, user, ключ или пароль). "
                   "Секреты не показываются. Опасные команды (удаление, перезагрузка, mkfs, dd…) уходят пользователю на подтверждение.",
-                  {"server": P("string", "Имя записи vault"), "command": P("string", "Команда shell"), "timeout": P("integer", "Секунд, по умолчанию 120")},
+                  {"server": P("string", "Имя записи vault или сервера из «Инфраструктуры»"), "command": P("string", "Команда shell"), "timeout": P("integer", "Секунд, по умолчанию 120")},
                   ["server", "command"], sexec),
         make_tool("ssh_upload", "Записать файл на удалённый сервер по SFTP: текст content или файл from из синхронизированной папки.",
-                  {"server": P("string", "Имя записи vault"), "path": P("string", "Путь на удалённом сервере"), "content": P("string", "Текст файла"),
+                  {"server": P("string", "Имя записи vault или сервера из «Инфраструктуры»"), "path": P("string", "Путь на удалённом сервере"), "content": P("string", "Текст файла"),
                    "from": P("string", "Файл в синхронизированной папке")}, ["server", "path"], supload),
     ]

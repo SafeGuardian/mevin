@@ -406,6 +406,8 @@ class Runner:
         self.engines = Engines(store)
         self.browser = Browser(store.root)
         self.vault = Vault(store.root)
+        from .infra import Monitor
+        self.infra = Monitor(store, self.vault)
         self.sched = None
         self.socials = None
         self.browser.redact = lambda t: redact(t, self.vault)
@@ -1092,7 +1094,15 @@ class Runner:
             if s.get("browserTool", True):
                 tools += browser_tools(self.browser, chat_id, vault)
             if s.get("sshTool", True) and not jroot:
-                tools += vault_tools(vault, self.store, ask_exec)
+                from . import infra
+                on = s.get("infraSection", True)
+
+                def server(name, prof=prof):
+                    h = infra.find(self.store.settings(), name) if on else None
+                    return infra.ssh_entry(self.vault, h) if h and not h.get("local") and infra.allowed(prof, h) else None
+                tools += vault_tools(vault, self.store, ask_exec, server)
+                if on:
+                    tools += infra.infra_tools(self.infra, self.store, prof)
                 from .remote import remote_tools
                 from .remote import pcs
                 tools += remote_tools(self.remote, self.redact, lambda: pcs(self.store), lambda m, c, cwd: ask_exec("pc", m, c, cwd))
