@@ -373,11 +373,18 @@ def infra_tools(mon, store, prof: dict | None) -> list:
         s, p = store.settings(), live(store, prof)
         mm = clean_maps(s.get("infraMaps") or s.get("infraMap") or {})
         q = (a.get("map") or "").strip().casefold()
-        mid = next((x for x in mm if q and q in (x.casefold(), mm[x]["name"].casefold())), None) or (next(iter(mm), None) if not q else None)
-        if not mid:
-            if q:
+        mid = None
+        if q:
+            hit = [x for x in mm if x.casefold() == q] or [x for x in mm if mm[x]["name"].casefold() == q]
+            if len(hit) > 1:
+                return "Карт «%s» несколько, укажи id: %s" % (a["map"], ", ".join(hit))
+            mid = hit[0] if hit else None
+            if not mid:
                 return "Нет карты «%s». Карты: %s" % (a["map"], ", ".join(x["name"] for x in mm.values()) or "ни одной")
-            mid, mm[mid] = "m1", clean_map({"name": "Карта 1"})
+        else:
+            mid = next(iter(mm), None)
+            if not mid:
+                mid, mm[mid] = "m1", clean_map({"name": "Карта 1"})
         m = dict(mm[mid])
         mine = (p or {}).get("id") if p and p.get("bot") else None
 

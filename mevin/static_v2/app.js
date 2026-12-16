@@ -1089,7 +1089,7 @@ function infraMap(inf, box) {
   };
   $$("[data-madd]").forEach(b => b.onclick = () => { const k = b.dataset.madd, id = "n" + Date.now().toString(36); m.nodes.push({id, label: MAPK[k][0], kind: k}); save(); pick(id); });
   $("#mSel").onchange = e => { S.infraMapId = localStorage.infraMapId = e.target.value; S.infraSel = null; infraPage(); };
-  $("#mAdd").onclick = async () => { const x = "m" + Date.now().toString(36), nm = {nodes: [], links: [], pos: {}, rev: 0, name: "Карта " + (Object.keys(inf.maps).length + 1)}; await api("/api/infra/map", {method: "PUT", body: {...nm, id: x}}).then(r => { nm.rev = r.rev; }).catch(e => toast(e.message)); inf.maps[x] = nm; S.infraMapId = localStorage.infraMapId = x; S.infraSel = null; infraPage(); };
+  $("#mAdd").onclick = async () => { const x = "m" + Date.now().toString(36), nm = {nodes: [], links: [], pos: {}, rev: 0, name: "Карта " + (Object.keys(inf.maps).length + 1)}; await api("/api/infra/map", {method: "PUT", body: {nodes: [], links: [], pos: {}, name: nm.name, id: x}}).then(r => { nm.rev = r.rev; }).catch(e => toast(e.message)); inf.maps[x] = nm; S.infraMapId = localStorage.infraMapId = x; S.infraSel = null; infraPage(); };
   draw();
 }
 async function infraPage() {

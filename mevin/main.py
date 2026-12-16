@@ -131,7 +131,7 @@ def panel_only(who: str, what: str):
 
 SENSITIVE_SETTINGS = ("baseUrl", "apiKey", "fallbackBaseUrl", "fallbackApiKey", "providers", "agents", "proxy",
                       "model", "fallbackModel", "plannerModel", "fastModel", "escalateModel", "ultraModel", "visionModel",
-                      "thinkBudgetParam", "infraHosts", "infraMap", "infraLocal")
+                      "thinkBudgetParam", "infraHosts", "infraMap", "infraMaps", "infraLocal")
 
 
 def admin(who: str = Depends(auth)) -> str:
@@ -997,7 +997,12 @@ def infra_map_put(body: dict = Body(...), who: str = Depends(auth)):
         raise HTTPException(400, "Неверный id карты")
     with store.lock:  # check-and-increment must be atomic with concurrent bot/panel saves
         cur = (mm.get(mid) or {}).get("rev") or 0
-        if body.get("rev") is not None and mid in mm and body.get("rev") != cur:
+        if mid not in mm:
+            if body.get("rev"):
+                raise HTTPException(409, "Карта удалена, перечитана")
+            if len(mm) >= 20:
+                raise HTTPException(400, "Не больше 20 карт")
+        elif body.get("rev") is not None and body.get("rev") != cur:
             raise HTTPException(409, "Карту успели изменить, она перечитана")
         m = infra.clean_map(body) | {"rev": cur + 1}
         if not m["name"]:
