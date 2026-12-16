@@ -340,16 +340,29 @@ def infra_tools(mon, store, prof: dict | None) -> list:
         return "\n".join(out)
 
     async def edit_map(a):
+        try:
+            return change_map(a)
+        except ValueError as x:
+            return str(x)
+
+    def change_map(a):
         s, p = store.settings(), live(store, prof)
         m = clean_map(s.get("infraMap") or {})
         mine = (p or {}).get("id") if p and p.get("bot") else None
 
-        def node(name):
+        def node(name, own=False):
             n = (name or "").strip().casefold()
+            if not n:
+                return None
             h = find(s, name)
             if h:
                 return h["id"] if allowed(p, h) else None
-            return next((x["id"] for x in m["nodes"] if n in (x["id"].casefold(), x["label"].casefold())), None)
+            hit = [x for x in m["nodes"] if n == x["id"].casefold()] or [x for x in m["nodes"] if n == x["label"].casefold()]
+            if own and mine:  # a bot draws only around its own nodes and its servers
+                hit = [x for x in hit if x.get("by") == mine]
+            if len(hit) > 1:
+                raise ValueError(f"Узлов «{name}» несколько, укажи id: " + ", ".join(x["id"] for x in hit))
+            return hit[0]["id"] if hit else None
         act = a.get("action")
         if act == "add_node":
             if not (a.get("label") or "").strip():
@@ -371,7 +384,7 @@ def infra_tools(mon, store, prof: dict | None) -> list:
             m["pos"].pop(nid, None)
             done = f"Удалён узел «{n['label']}»"
         elif act in ("link", "unlink"):
-            x, y = node(a.get("a")), node(a.get("b"))
+            x, y = node(a.get("a"), True), node(a.get("b"), True)
             if not x or not y or x == y:
                 return f"Нет узла «{a.get('a') if not x else a.get('b')}». Узлы: серверы из infra_status и узлы карты"
             m["links"] = [ln for ln in m["links"] if {ln["a"], ln["b"]} != {x, y}]

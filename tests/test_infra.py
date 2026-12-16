@@ -147,5 +147,11 @@ def test_bot_draws_map_only_around_its_servers(client):
     assert "не этот бот" in run(b2, action="remove_node", a="Роутер")
     s = main.store.settings()
     assert "Роутер — gpu (LAN)" in infra.map_text(s, infra.all_hosts(s))
+    main.store.save_settings({"infraMap": {**s["infraMap"], "nodes": s["infraMap"]["nodes"] + [{"id": "nu1", "label": "ПК", "kind": "pc"}, {"id": "nu2", "label": "ПК", "kind": "pc"}],
+                                           "links": s["infraMap"]["links"] + [{"a": "nu1", "b": "nu2", "label": ""}]}})
+    assert "Нет узла" in run(b1, action="unlink", a="nu1", b="nu2")
+    assert "несколько" in run(None, action="unlink", a="ПК", b="gpu")
+    assert "Нет своего узла" in run(None, action="remove_node")
+    assert "Связь убрана" in run(None, action="unlink", a="nu1", b="nu2")
     assert "Удалён" in run(b1, action="remove_node", a="Роутер")
     assert main.store.settings()["infraMap"]["links"] == []
