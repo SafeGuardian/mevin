@@ -1121,7 +1121,12 @@ async function infraPage() {
       box.innerHTML = lines.map(([n, c, f, max]) => { const v = ser(f).filter(p => p.y != null), last = v.length ? v[v.length - 1].y : null; return `<div class="ispark"><div class="dim small">${n}${last != null ? ": " + last.toFixed(0) : ""}</div>${spark(v, c, max)}</div>`; }).join("") || '<span class="dim small">Истории пока нет</span>';
     }
   });
-  clearTimeout(S.infraT); S.infraT = setTimeout(() => location.hash.slice(1) === "infra" && !$(".ihistory:not(.hidden)") && $("#dialog").classList.contains("hidden") && !S.infraDrag && !S.infraSaving && !document.activeElement?.closest("#mI") && infraPage(), 20000);
+  const tick = () => {
+    if (location.hash.slice(1) !== "infra") return;
+    if ($(".ihistory:not(.hidden)") || !$("#dialog").classList.contains("hidden") || S.infraDrag || S.infraSaving || document.activeElement?.closest("#mI")) S.infraT = setTimeout(tick, 5000);
+    else infraPage();
+  };
+  clearTimeout(S.infraT); S.infraT = setTimeout(tick, 20000);
 }
 // ---------- bots & inbox ----------
 const KIND = {decision: ["Решение", "alt_route"], review_pr: ["Ревью PR", "rate_review"], merge_pr: ["Мёрж PR", "merge"], permission: ["Доступ", "verified_user"], report: ["Отчёт", "summarize"], fyi: ["К сведению", "info"]};
