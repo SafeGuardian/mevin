@@ -328,7 +328,7 @@ def sync(body: dict = Body(...), who: str = Depends(auth)):
 @app.get("/api/chats")
 def chats(_: str = Depends(auth)):
     run, waits = runner.running(), runner._waits()
-    return [{"id": c["id"], "title": c.get("title"), "parentId": c.get("parentId"), "status": runner.status(c, run, waits), "agentId": c.get("agentId"), "members": c.get("members") or [], "avatar": c.get("avatar") or "",
+    return [{"id": c["id"], "title": c.get("title"), "parentId": c.get("parentId"), "status": runner.status(c, run, waits), "agentId": c.get("agentId"), "social": c.get("social") or "", "members": c.get("members") or [], "avatar": c.get("avatar") or "",
              "updatedAt": c.get("updatedAt"), "count": len(c.get("messages", [])), **_last(c)} for c in store.chats()]
 
 
@@ -1423,4 +1423,8 @@ app.mount("/static", StaticFiles(directory=STATIC), name="static")
 
 @app.get("/", response_class=HTMLResponse)
 def index():
-    return (STATIC / "index.html").read_text("utf-8")
+    import re
+    # ?v= follows the installed file, so a browser that cached the old app.js takes the new one after every deploy.
+    html = re.sub(r'/static/([\w.-]+)\?v=\w+', lambda m: f"/static/{m[1]}?v={int((STATIC / m[1]).stat().st_mtime)}" if (STATIC / m[1]).is_file() else m[0],
+                  (STATIC / "index.html").read_text("utf-8"))
+    return HTMLResponse(html, headers={"Cache-Control": "no-cache"})
