@@ -15,7 +15,7 @@ ALERTS = {"disk": 95, "mem": 95, "gpuTemp": 85}
 SCRIPT = r"""LC_ALL=C; export LC_ALL
 echo "load=$(cut -d' ' -f1 /proc/loadavg)"; echo "cpus=$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN)"
 c1=$(head -1 /proc/stat); sleep 1; c2=$(head -1 /proc/stat)
-printf '%s\n%s\n' "$c1" "$c2" | awk '{t=0;for(i=2;i<=NF;i++)t+=$i;id=$5+$6;if(NR==1){t1=t;i1=id}else if(t>t1)printf "cpu=%.1f\n",100*(1-(id-i1)/(t-t1))}'
+printf '%s\n%s\n' "$c1" "$c2" | awk '{t=0;for(i=2;i<=9&&i<=NF;i++)t+=$i;id=$5+$6;if(NR==1){t1=t;i1=id}else if(t>t1)printf "cpu=%.1f\n",100*(1-(id-i1)/(t-t1))}'
 echo "uptime=$(cut -d' ' -f1 /proc/uptime)"
 awk '/^MemTotal:/{t=$2}/^MemAvailable:/{a=$2}END{print "mem="t"|"a}' /proc/meminfo
 df -P -k -x tmpfs -x devtmpfs -x overlay -x squashfs -x efivarfs 2>/dev/null | awk 'NR>1&&$2>0{printf "disk=%s|%.0f|%.0f\n",$6,$2,$2-$4}'
