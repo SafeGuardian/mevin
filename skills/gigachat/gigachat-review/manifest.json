@@ -1,0 +1,10 @@
+{
+  "version": "1.0.0",
+  "tools": [
+    "fs_read",
+    "grep",
+    "shell_exec"
+  ],
+  "permissions": [],
+  "requires": []
+}

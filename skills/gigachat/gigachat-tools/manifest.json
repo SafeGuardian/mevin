@@ -1,0 +1,15 @@
+{
+  "version": "1.0.0",
+  "tools": [
+    "fs_list",
+    "fs_read",
+    "fs_edit",
+    "fs_write",
+    "repo_map",
+    "grep",
+    "fs_search",
+    "shell_exec"
+  ],
+  "permissions": [],
+  "requires": []
+}
