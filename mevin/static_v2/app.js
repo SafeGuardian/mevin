@@ -110,7 +110,7 @@ function renderSide(force) {
     botList = `<div class="sgroup bothead" data-go="bots">Mevin Bots</div>` + bots.map(b => {
       const cs = botRoots.filter(c => c.agentId === b.id).sort((x, y) => y.updatedAt - x.updatedAt), shut = localStorage["bf_" + b.id] === "1";
       return `<div class="sess botrow ${h === "bot/" + b.id ? "on" : ""}" data-go="bot/${esc(b.id)}">${icon(esc(b.avatar || "smart_toy"))}<div class="grow"><div class="t ell">${esc(b.name)}</div><div class="sub ell">${cs.length ? cs.length + " " + plural(cs.length, "диалог", "диалога", "диалогов") : "Диалогов пока нет"}${b.inbox ? " · ждут вас: " + b.inbox : ""}</div></div>
-        ${cs.length ? `<button class="ib" data-bfold="${esc(b.id)}" title="${shut ? "Показать диалоги" : "Скрыть диалоги"}">${icon(shut ? "expand_more" : "expand_less")}</button>` : ""}</div>` +
+        ${cs.length && !q ? `<button class="ib" data-bfold="${esc(b.id)}" title="${shut ? "Показать диалоги" : "Скрыть диалоги"}">${icon(shut ? "expand_more" : "expand_less")}</button>` : ""}</div>` +
         (shut && !q ? "" : cs.map(c => sessRow(c, true) + (kids[c.id] || []).map(k => sessRow(k, true)).join("")).join(""));
     }).join("") || `<div class="dim small" style="padding:4px 10px">Ботов пока нет</div>`;
   }
