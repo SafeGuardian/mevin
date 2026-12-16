@@ -200,7 +200,10 @@ async def ssh_connect(e: dict, known_hosts: Path, depth: int = 0):
     sec = e.get("secret") or ""
     kw = {"client_keys": [asyncssh.import_private_key(sec)]} if "PRIVATE KEY" in sec else {"password": sec, "client_keys": None}
     known = known_hosts.read_text().splitlines() if known_hosts.exists() else []
-    pinned = [ln.split(" ", 1)[1] for ln in known if ln.split(" ", 1)[0] == f"[{host}]:{port}"]
+    label, v = f"[{host}]:{port}", e.get("via")
+    while v:  # a private address behind a jump is a different machine than the same address elsewhere
+        label, v = label + f">{v.get('host')}:{v.get('port') or 22}", v.get("via")
+    pinned = [ln.split(" ", 1)[1] for ln in known if ln.split(" ", 1)[0] == label]
     # Trust on first use: the first host key is pinned, later connections must present it.
     trust = (lambda h, a, p: ([asyncssh.import_public_key(k) for k in pinned], [], [])) if pinned else None
     async with contextlib.AsyncExitStack() as st:
@@ -213,7 +216,7 @@ async def ssh_connect(e: dict, known_hosts: Path, depth: int = 0):
         conn = await st.enter_async_context(asyncssh.connect(host, port=port, username=user, known_hosts=trust, connect_timeout=20, tunnel=tunnel, **kw))
         if not pinned:
             with known_hosts.open("a") as f:
-                f.write(f"[{host}]:{port} {conn.get_server_host_key().export_public_key().decode().strip()}\n")
+                f.write(f"{label} {conn.get_server_host_key().export_public_key().decode().strip()}\n")
         yield conn
 
 
