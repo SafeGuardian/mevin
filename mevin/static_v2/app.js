@@ -981,7 +981,7 @@ function hostLine(h) {
 function infraMap(inf, box) {
   const m = inf.map, col = {ok: "var(--ok)", warn: "var(--warn)", bad: "var(--err)", idle: "var(--dim)"};
   let sel = S.infraSel || null, tSave;
-  const save = () => { clearTimeout(tSave); S.infraSaving = true; tSave = setTimeout(() => api("/api/infra/map", {method: "PUT", body: m}).catch(e => toast(e.message)).finally(() => { S.infraSaving = false; }), 400); };
+  const save = () => { clearTimeout(tSave); S.infraSaving = true; tSave = setTimeout(() => api("/api/infra/map", {method: "PUT", body: m}).then(r => { m.rev = r.rev; }).catch(e => { toast(e.message); if (e.status === 409) setTimeout(infraPage); }).finally(() => { S.infraSaving = false; }), 400); };
   const pick = id => { sel = S.infraSel = id; draw(); };
   const items = () => [...inf.hosts.map(h => ({id: h.id, host: h, label: h.name})), ...m.nodes.map(n => ({id: n.id, node: n, label: n.label || MAPK[n.kind][0], kind: n.kind}))];
   box.innerHTML = `<div class="wfbar">${Object.entries(MAPK).map(([k, [t, i]]) => `<button class="btn sm" data-madd="${k}">${icon(i)}${esc(t)}</button>`).join("")}</div>

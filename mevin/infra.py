@@ -308,7 +308,7 @@ def clean_map(m: dict) -> dict:
             links.append({"a": a, "b": b, "label": str(ln.get("label") or "")[:60]})
     pos = {str(k)[:40]: {"x": max(0, min(5000, int(v.get("x") or 0))), "y": max(0, min(5000, int(v.get("y") or 0)))}
            for k, v in list((m.get("pos") or {}).items())[:400] if isinstance(v, dict)}
-    return {"nodes": nodes, "links": links, "pos": pos}
+    return {"nodes": nodes, "links": links, "pos": pos, "rev": int(m.get("rev") or 0)}
 
 
 def map_text(s: dict, visible: list) -> str:
@@ -393,6 +393,7 @@ def infra_tools(mon, store, prof: dict | None) -> list:
             done = f"{'Связаны' if act == 'link' else 'Связь убрана'}: {a['a']} — {a['b']}"
         else:
             return "action: add_node, remove_node, link или unlink"
+        m["rev"] += 1
         store.save_settings({"infraMap": clean_map(m)})
         return done
 

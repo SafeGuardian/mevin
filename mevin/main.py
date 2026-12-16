@@ -986,7 +986,10 @@ def infra_get(who: str = Depends(auth)):
 def infra_map_put(body: dict = Body(...), who: str = Depends(auth)):
     from . import infra
     panel_only(who, "карту инфраструктуры")
-    m = infra.clean_map(body)
+    cur = infra.clean_map(store.settings().get("infraMap") or {})["rev"]
+    if body.get("rev") is not None and body.get("rev") != cur:
+        raise HTTPException(409, "Карту успели изменить, она перечитана")
+    m = infra.clean_map(body) | {"rev": cur + 1}
     store.save_settings({"infraMap": m})
     return m
 
