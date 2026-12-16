@@ -98,9 +98,9 @@ def test_api_hosts_local_check_and_alert_flow(client):
 
 def test_infra_status_tool(client):
     prof = {"bot": True, "infra": []}
-    t = infra.infra_tools(main.runner.infra, main.store, prof)[0]
+    t = next(x for x in infra.infra_tools(main.runner.infra, main.store, prof) if x.name == "infra_status")
     assert "Нет сервера" in asyncio.run(t.run({"server": "Сервер Mevin"}))
-    owner = infra.infra_tools(main.runner.infra, main.store, None)[0]
+    owner = next(x for x in infra.infra_tools(main.runner.infra, main.store, None) if x.name == "infra_status")
     assert "Сервер Mevin" in asyncio.run(owner.run({"fresh": True}))
 
 
@@ -129,3 +129,18 @@ def test_server_through_jump_server(client):
     s = main.store.settings()
     e = infra.ssh_entry(v, infra.find(s, "inner"), s)
     assert e["host"] == "10.0.0.5" and e["via"]["host"] == "1.2.3.4" and "via" not in e["via"]
+
+
+def test_bot_draws_map_only_around_its_servers(client):
+    main.store.save_settings({"infraHosts": [{"id": "h1", "name": "gpu", "host": "a"}, {"id": "h2", "name": "db", "host": "b"}],
+                              "agents": [{"id": "b1", "bot": True, "infra": ["h1"]}, {"id": "b2", "bot": True, "infra": []}]})
+    run = lambda prof, **a: asyncio.run(next(t for t in infra.infra_tools(main.runner.infra, main.store, prof) if t.name == "infra_map").run(a))
+    b1, b2 = {"id": "b1", "bot": True}, {"id": "b2", "bot": True}
+    assert "Добавлен" in run(b1, action="add_node", label="Роутер", kind="router")
+    assert "Связаны" in run(b1, action="link", a="Роутер", b="gpu", label="LAN")
+    assert "Нет узла" in run(b1, action="link", a="Роутер", b="db")
+    assert "не этот бот" in run(b2, action="remove_node", a="Роутер")
+    s = main.store.settings()
+    assert "Роутер — gpu (LAN)" in infra.map_text(s, infra.all_hosts(s))
+    assert "Удалён" in run(b1, action="remove_node", a="Роутер")
+    assert main.store.settings()["infraMap"]["links"] == []

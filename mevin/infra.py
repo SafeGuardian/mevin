@@ -5,6 +5,7 @@ import asyncio
 import json
 import logging
 import re
+import uuid
 
 from .store import new_id, now_ms
 from .tools import P, make_tool
@@ -297,7 +298,8 @@ def clean_map(m: dict) -> dict:
         nid = str(n.get("id") or "")[:40]
         if re.fullmatch(r"n[\w-]{1,39}", nid) and nid not in ids:
             ids.add(nid)
-            nodes.append({"id": nid, "label": str(n.get("label") or "")[:60], "kind": n.get("kind") if n.get("kind") in MAP_KINDS else "other"})
+            nodes.append({"id": nid, "label": str(n.get("label") or "")[:60], "kind": n.get("kind") if n.get("kind") in MAP_KINDS else "other",
+                          **({"by": str(n["by"])[:40]} if n.get("by") else {})})
     links, seen = [], set()
     for ln in (m.get("links") or [])[:500]:
         a, b = str(ln.get("a") or "")[:40], str(ln.get("b") or "")[:40]
@@ -337,7 +339,59 @@ def infra_tools(mon, store, prof: dict | None) -> list:
             out.append(links)
         return "\n".join(out)
 
-    return [make_tool("infra_status", "Состояние серверов из раздела «Инфраструктура»: нагрузка, память, диски, GPU (температура, частота), "
+    async def edit_map(a):
+        s, p = store.settings(), live(store, prof)
+        m = clean_map(s.get("infraMap") or {})
+        mine = (p or {}).get("id") if p and p.get("bot") else None
+
+        def node(name):
+            n = (name or "").strip().casefold()
+            h = find(s, name)
+            if h:
+                return h["id"] if allowed(p, h) else None
+            return next((x["id"] for x in m["nodes"] if n in (x["id"].casefold(), x["label"].casefold())), None)
+        act = a.get("action")
+        if act == "add_node":
+            if not (a.get("label") or "").strip():
+                return "Нужно label: название узла"
+            if node(a["label"]):
+                return f"Узел «{a['label']}» уже есть"
+            nid = "n" + uuid.uuid4().hex[:10]
+            m["nodes"].append({"id": nid, "label": a["label"].strip(), "kind": a.get("kind") or "other", **({"by": mine} if mine else {})})
+            done = f"Добавлен узел «{a['label'].strip()}»"
+        elif act == "remove_node":
+            nid = node(a.get("a"))
+            n = next((x for x in m["nodes"] if x["id"] == nid), None)
+            if not n:
+                return f"Нет своего узла «{a.get('a')}»: серверы удаляет пользователь"
+            if mine and n.get("by") != mine:
+                return f"Узел «{n['label']}» добавил не этот бот: удалить его может пользователь"
+            m["nodes"].remove(n)
+            m["links"] = [x for x in m["links"] if nid not in (x["a"], x["b"])]
+            m["pos"].pop(nid, None)
+            done = f"Удалён узел «{n['label']}»"
+        elif act in ("link", "unlink"):
+            x, y = node(a.get("a")), node(a.get("b"))
+            if not x or not y or x == y:
+                return f"Нет узла «{a.get('a') if not x else a.get('b')}». Узлы: серверы из infra_status и узлы карты"
+            m["links"] = [ln for ln in m["links"] if {ln["a"], ln["b"]} != {x, y}]
+            if act == "link":
+                m["links"].append({"a": x, "b": y, "label": (a.get("label") or "")[:60]})
+            done = f"{'Связаны' if act == 'link' else 'Связь убрана'}: {a['a']} — {a['b']}"
+        else:
+            return "action: add_node, remove_node, link или unlink"
+        store.save_settings({"infraMap": clean_map(m)})
+        return done
+
+    return [make_tool("infra_map", "Изменить карту в разделе «Инфраструктура»: добавить или удалить узел (Интернет, роутер, ПК, облако) "
+                      "и провести или убрать связь между узлами и серверами. Серверы добавляет пользователь.",
+                      {"action": P("string", "add_node, remove_node, link или unlink", enum=["add_node", "remove_node", "link", "unlink"]),
+                       "label": P("string", "add_node: название узла; link: подпись связи (VPN, SSH 2224, 1 Гбит/с)"),
+                       "kind": P("string", "add_node: тип узла", enum=list(MAP_KINDS)),
+                       "a": P("string", "Узел или сервер: имя или название (remove_node, link, unlink)"),
+                       "b": P("string", "Второй узел или сервер (link, unlink)")},
+                      ["action"], edit_map),
+            make_tool("infra_status", "Состояние серверов из раздела «Инфраструктура»: нагрузка, память, диски, GPU (температура, частота), "
                       "контейнеры, упавшие службы и активные тревоги. Команды на сервере: ssh_exec с server = имя сервера.",
                       {"server": P("string", "Имя сервера; без него все доступные"), "fresh": P("boolean", "Опросить сейчас, а не взять последний замер")},
                       [], status)]
