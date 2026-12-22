@@ -193,3 +193,26 @@ def test_adaptive_compress_trigger_counts_history_not_scaffolding():
     msgs = [{"role": "user", "content": "x" * 1600}, {"role": "assistant", "content": "y" * 1600}]
     hist_tok = context_size(msgs) / agent.CHARS_PER_TOKEN
     assert hist_tok < 22000  # small history stays small whatever the system prompt weighs
+
+
+def test_pin_task_copy_visible_after_compression(client, monkeypatch):  # noqa: F811
+    """pinTask: a verbatim copy of the original request sits right after the summary, where history() replays it."""
+    main.store.save_settings({**main.store.settings(), "model": "main", "autoMemory": False, "pinTask": True})
+
+    async def fake(settings, messages, tools, on_delta=None, reasoning_effort=None, temperature=None):
+        return {"content": "конспект", "reasoning": "", "tool_calls": [], "usage": {"in": 100, "out": 10}}
+
+    monkeypatch.setattr(llm, "chat", fake)
+    c = main.store.create_chat()
+    msgs = [{"id": f"m{i}", "role": ("user" if i % 2 == 0 else "assistant"), "content": ("ЗАДАЧИЕ исходное дословно" if i == 0 else f"сообщение {i} " + "x" * 1500), "at": i}
+            for i in range(20)]
+    main.runner.update(c["id"], lambda x: x.update(messages=msgs))
+    ok = asyncio.run(main.runner.compress(c["id"], 30000, "manual"))
+    assert ok
+    chat = main.store.chat(c["id"])
+    sa = max(i for i, m in enumerate(chat["messages"]) if m["role"] == "summary")
+    after = chat["messages"][sa + 1:]
+    assert any(m.get("pinnedCopy") and "ЗАДАЧИЕ исходное дословно" in (m.get("content") or "") for m in after)
+    # and history() really replays it for the model
+    hist = agent.history(chat["messages"], 30000)
+    assert any(isinstance(m.get("content"), str) and "ЗАДАЧИЕ исходное дословно" in m["content"] for m in hist)

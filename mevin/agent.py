@@ -373,6 +373,22 @@ def context_size(messages: list) -> int:
     return sum(len(m.get("content", "")) + len(m.get("toolArgs") or "") + len(m.get("stateNote") or "") for m in messages[sa:])
 
 
+def folded_context_size(messages: list, keep: int = 6) -> int:
+    """What the model actually reads: older tool results reach it as ~600-char stubs (smart.fold),
+    so a threshold measured in prompt tokens must count them folded, not in full."""
+    sa = max((i for i, m in enumerate(messages) if m["role"] == "summary"), default=0)
+    msgs = messages[sa:]
+    tool_idx = [i for i, m in enumerate(msgs) if m["role"] == "tool"]
+    fresh = set(tool_idx[-keep:])
+    total = 0
+    for i, m in enumerate(msgs):
+        c = len(m.get("content", "")) + len(m.get("toolArgs") or "") + len(m.get("stateNote") or "")
+        if m["role"] == "tool" and i not in fresh and c > 640:
+            c = 640
+        total += c
+    return total
+
+
 def add_chat_usage(c: dict, u: dict, perf: dict | None = None, change: dict | None = None):
     t = c.setdefault("usage", {"in": 0, "out": 0, "calls": 0})
     t["in"] = t.get("in", 0) + u.get("in", 0)
@@ -1017,6 +1033,15 @@ class Runner:
                 "nums": len(nums), "numsKept": kept}
         def done(c):
             c["messages"].insert(cut, sm)
+            if s.get("pinTask"):
+                orig = next((m for m in c["messages"][:cut] if m["role"] == "user" and not m.get("system") and not m.get("pinnedCopy")), None)
+                if orig is not None and not any(m.get("pinnedCopy") for m in c["messages"][cut:]):
+                    # history() replays only what follows the summary: the original request would drop out of the
+                    # model's context, so a verbatim copy goes right after the summary (the original stays for the record)
+                    pin = dict(orig)
+                    pin.update(id=orig["id"] + "-pin", pinnedCopy=True, midRun=False)
+                    pin["content"] = "[Исходное задание — дословно, всегда актуально]\n" + (orig.get("content") or "")
+                    c["messages"].insert(cut + 1, pin)
             c.update(usedTools=sorted(gone | set(c.get("usedTools") or [])), compressions=(c.get("compressions") or [])[-99:] + [stat], lastIn=0)
             u = c.setdefault("usage", {"in": 0, "out": 0, "calls": 0})
             u.setdefault("compress", {})[reason] = u.get("compress", {}).get(reason, 0) + 1
@@ -1286,7 +1311,7 @@ class Runner:
                 if s.get("adaptiveCompress"):
                     # thresholds count the conversation, not the fixed scaffolding: otherwise a big system prompt
                     # fires compression on a tiny history, where it only loses data and saves almost no window
-                    hist_tok = context_size(c["messages"]) / CHARS_PER_TOKEN
+                    hist_tok = folded_context_size(c["messages"]) / CHARS_PER_TOKEN
                     tok_hit = "force" if force_tok and hist_tok >= force_tok else "start" if start_tok and hist_tok >= start_tok else ""
                 else:
                     tok_hit = "force" if force_tok and last_in >= force_tok else "start" if start_tok and last_in >= start_tok else ""
@@ -1327,7 +1352,7 @@ class Runner:
                     cur = next((x.get("title") for x in c.get("plan") or [] if x.get("status") == "in_progress"), None)
                     if sel is None or (cur != stage and not notes):
                         stage = cur
-                        ptools = s.get("prefixTools") or (list(smart.SLIM_PREFIX_TOOLS) if s.get("slimPrefixTools") else None)
+                        ptools = s["prefixTools"] if "prefixTools" in s else (list(smart.SLIM_PREFIX_TOOLS) if s.get("slimPrefixTools") else None)
                         fresh, rest = (smart.stable_tools(tools, ptools) if notes else
                                        smart.select_tools(tools, c["messages"], c.get("plan"), earlier=c.get("usedTools") or ()))
                         sel = [t for t in sel or [] if t in fresh] + [t for t in fresh if t not in (sel or [])]
