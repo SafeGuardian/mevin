@@ -107,7 +107,7 @@ def system_prompt(store: Store, tool_names: set, mcp_names: list, task: str | No
             "Чтобы передать слово или задать вопрос другому участнику, упомяни его как @Имя — он ответит следующим. Если тебе нечего добавить, ответь коротко.", ""]
     if task:
         out += ["## Фоновая задача", f"Ты выполняешь фоновую задачу по расписанию: «{task}». Результат кратко изложи в финальном ответе — он придёт уведомлением на телефон.", ""]
-    rules = smart.relevant(store.read_kb("rules.md").strip(), focus, max(budget, 8000))
+    rules = smart.relevant(store.read_kb("rules.md").strip(), focus, 2500 if s.get("slimRules") else max(budget, 8000))
     if rules:
         out += [rules, ""]
     folders = store.folders()
@@ -126,7 +126,7 @@ def system_prompt(store: Store, tool_names: set, mcp_names: list, task: str | No
     if kb:
         out.append("## База знаний")
         for k in kb:
-            out += [f"### {k['name']}", smart.relevant(store.read_kb(k["name"]).strip(), focus, budget)] if k.get("inPrompt", True) else [f"- {k['name']}: {k.get('description', '')} (kb_read)"]
+            out += [f"### {k['name']}", smart.relevant(store.read_kb(k["name"]).strip(), focus, budget)] if k.get("inPrompt", True) and not s.get("kbIndexOnly") else [f"- {k['name']}: {k.get('description', '')} (kb_read)"]
         out.append("")
     team = [a for a in s.get("agents") or [] if not prof or a.get("id") != prof.get("id")]
     if team and "delegate_task" in tool_names:
@@ -142,7 +142,7 @@ def system_prompt(store: Store, tool_names: set, mcp_names: list, task: str | No
     les = smart.relevant(store.read_kb(LESSONS).strip(), focus, 2500) if focus else ""
     if les and les.count("\n") > 0:
         out += ["## Уроки прошлых задач (lessons.md — записаны после прошлых задач, учитывай их)", les, ""]
-    out += ["## Память о пользователе (memory.md, общая для всех агентов)", smart.relevant(store.read_kb("memory.md").strip(), focus, budget) or "(пока пусто)"]
+    out += ["## Память о пользователе (memory.md, общая для всех агентов)", smart.relevant(store.read_kb("memory.md").strip(), focus, 2000 if s.get("slimRules") else budget) or "(пока пусто)"]
     return "\n".join(out).strip()
 
 
@@ -914,6 +914,11 @@ class Runner:
         c = self.store.chat(chat_id)
         msgs = c["messages"]
         frm = max((i for i, m in enumerate(msgs) if m["role"] == "summary"), default=0)
+        if s.get("pinTask") and frm == 0:
+            # the original request stays in the active context verbatim: a compressed paraphrase loses exact numbers and constraints
+            first_user = next((i for i, m in enumerate(msgs) if m["role"] == "user" and not m.get("system")), None)
+            if first_user is not None:
+                frm = first_user + 1
         target_tok = int(s.get("compressTailTok") or 0)
         keep = int(target_tok * CHARS_PER_TOKEN) if target_tok else int(s["contextChars"] * 0.3)
         cut = compress_cut(msgs, frm, keep)
@@ -1278,7 +1283,13 @@ class Runner:
                 # Token-exact triggers (in real prompt tokens as the model server counted them) override nothing but add to the
                 # char-ratio budget: compressStartTok is the soft point, compressForceTok compresses even a small history.
                 start_tok, force_tok = int(s.get("compressStartTok") or 0), int(s.get("compressForceTok") or 0)
-                tok_hit = "force" if force_tok and last_in >= force_tok else "start" if start_tok and last_in >= start_tok else ""
+                if s.get("adaptiveCompress"):
+                    # thresholds count the conversation, not the fixed scaffolding: otherwise a big system prompt
+                    # fires compression on a tiny history, where it only loses data and saves almost no window
+                    hist_tok = context_size(c["messages"]) / CHARS_PER_TOKEN
+                    tok_hit = "force" if force_tok and hist_tok >= force_tok else "start" if start_tok and hist_tok >= start_tok else ""
+                else:
+                    tok_hit = "force" if force_tok and last_in >= force_tok else "start" if start_tok and last_in >= start_tok else ""
                 over_budget = context_size(c["messages"]) > s["contextChars"] * 0.85
                 if s.get("autoCompress", True) and (over_budget or tight or tok_hit):
                     reason = "tokens_" + tok_hit if tok_hit else "budget" if over_budget else "answer_room"
@@ -1316,7 +1327,8 @@ class Runner:
                     cur = next((x.get("title") for x in c.get("plan") or [] if x.get("status") == "in_progress"), None)
                     if sel is None or (cur != stage and not notes):
                         stage = cur
-                        fresh, rest = (smart.stable_tools(tools, s.get("prefixTools")) if notes else
+                        ptools = s.get("prefixTools") or (list(smart.SLIM_PREFIX_TOOLS) if s.get("slimPrefixTools") else None)
+                        fresh, rest = (smart.stable_tools(tools, ptools) if notes else
                                        smart.select_tools(tools, c["messages"], c.get("plan"), earlier=c.get("usedTools") or ()))
                         sel = [t for t in sel or [] if t in fresh] + [t for t in fresh if t not in (sel or [])]
                     used = smart.used_tools(c["messages"], c.get("usedTools"))

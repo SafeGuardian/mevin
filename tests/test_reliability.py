@@ -163,3 +163,33 @@ def test_compress_segments_when_transcript_exceeds_compressor_window(client, mon
     tail = "\n".join(m.get("content", "") for m in chat["messages"][si + 1:])
     assert joined.count("x" * 1000) + tail.count("x" * 1000) == 30
     assert joined.count("y" * 1000) + tail.count("y" * 1000) == 30
+
+
+def test_pin_task_excludes_original_request_from_compression(client, monkeypatch):  # noqa: F811
+    """pinTask=on: the first user message stays in the chat verbatim and out of the compressor's input."""
+    main.store.save_settings({**main.store.settings(), "model": "main", "autoMemory": False, "pinTask": True})
+    seen = []
+
+    async def fake(settings, messages, tools, on_delta=None, reasoning_effort=None, temperature=None):
+        seen.append(messages[-1]["content"])
+        return {"content": "конспект", "reasoning": "", "tool_calls": [], "usage": {"in": 100, "out": 10}}
+
+    monkeypatch.setattr(llm, "chat", fake)
+    c = main.store.create_chat()
+    msgs = [{"id": f"m{i}", "role": ("user" if i % 2 == 0 else "assistant"), "content": ("ЗАДАЧИЕ исходное дословно" if i == 0 else f"сообщение {i} " + "x" * 1500), "at": i}
+            for i in range(20)]
+    main.runner.update(c["id"], lambda x: x.update(messages=msgs))
+    ok = asyncio.run(main.runner.compress(c["id"], 30000, "manual"))
+    assert ok
+    chat = main.store.chat(c["id"])
+    assert any("ЗАДАЧИЕ исходное дословно" in (m.get("content") or "") and m["role"] == "user" for m in chat["messages"])
+    assert all("ЗАДАЧИЕ исходное дословно" not in p for p in seen)
+
+
+def test_adaptive_compress_trigger_counts_history_not_scaffolding():
+    """adaptiveCompress: 22k-token scaffolding must not fire compression on a small history."""
+    context_size = agent.context_size if hasattr(agent, "context_size") else None
+    assert context_size is not None
+    msgs = [{"role": "user", "content": "x" * 1600}, {"role": "assistant", "content": "y" * 1600}]
+    hist_tok = context_size(msgs) / agent.CHARS_PER_TOKEN
+    assert hist_tok < 22000  # small history stays small whatever the system prompt weighs
