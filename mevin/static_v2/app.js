@@ -503,7 +503,11 @@ function feedHtml(c) {
       else if (m.toolName === "ask_user") out.push(askHtml(m, ms.slice(i + 1).find(x => x.role === "user" && !x.system && !x.pinnedCopy)));
       else if (m.toolName === "delegate_task") { const sc = c.subchats?.[m.toolCallId];
         out.push(`<div class="a"><div style="width:26px"></div><div class="abody"><div class="subc" ${sc ? `data-go="s/${esc(sc.id)}"` : ""}>${icon("account_tree")}<div class="grow"><div class="ell">Дочерняя сессия · ${esc(a.title || sc?.title || "подзадача")}</div><div class="dim small">${sc?.running ? "работает" : m.toolStatus === "RUNNING" ? "запускается" : m.toolStatus === "ERROR" ? "ошибка" : "готово"}</div></div>${sc?.running ? '<span class="spin"></span>' : icon("chevron_right", "dim")}</div></div></div>`); }
-    } else if (m.role === "summary") out.push(`<div class="sysline"><span class="in">${icon("compress")}${m.streaming ? "Сжимаю контекст…" : "Контекст сжат"}</span></div>`);
+    } else if (m.role === "summary") {
+      const cs = (S.chat?.compressions || []).slice().reverse().find(x => x.at <= (m.createdAt || m.at || 0) + 5) || (S.chat?.compressions || []).slice(-1)[0];
+      const info = cs && !m.streaming ? ` · ${((cs.charsBefore || 0) / 1600).toFixed(1)}K → ${((cs.summaryChars || 0) / 1600).toFixed(1)}K | ${((cs.ms || 0) / 1000).toFixed(1)} с${cs.nums ? ` | числа ${cs.numsKept}/${cs.nums}` : ""}` : "";
+      out.push(`<div class="sysline"><span class="in" title="Сжатие контекста: размер истории до и после, длительность, сохранность чисел">${icon("compress")}${m.streaming ? "Сжимаю контекст…" : "Контекст сжат"}${info}</span></div>`);
+    }
     else if (m.role === "error") out.push(`<div class="msg errbox">${icon("error")}<div class="grow">${esc(m.content)}</div><button class="btn sm" data-retry>Продолжить</button></div>`);
   }
   flushSteps();
@@ -1229,24 +1233,41 @@ async function settingsPage() {
   const s = await api("/api/settings"), models = await api("/api/llm/models").catch(() => ({})), usage = await api("/api/usage").catch(() => ({}));
   const ml = (models.groups ? models.groups.flatMap(g => g.models || []) : (models.models || models.data || [])).map(m => m.id || m.name || m).filter(x => typeof x === "string");
   page("Настройки", `Основные параметры.${S.me?.classic ? ` Остальное (MCP, агенты) — в <a href="${esc(S.me.classic)}" target="_blank">классическом интерфейсе</a>; данные общие.` : ""} <a href="#welcome">Мастер первой настройки</a>`,
-    `${usageCard(usage)}<div class="card"><div class="grid2"><label class="field"><span>Модель</span><input id="sM" list="mlist" value="${esc(s.model)}"><datalist id="mlist">${ml.map(m => `<option value="${esc(m)}">`).join("")}</datalist></label>
+    `${usageCard(usage)}<div class="card"><h3 style="margin:0 0 8px;font-size:14px">Основная модель</h3><div class="grid2"><label class="field"><span>Модель</span><input id="sM" list="mlist" value="${esc(s.model)}"><datalist id="mlist">${ml.map(m => `<option value="${esc(m)}">`).join("")}</datalist></label>
       <label class="field"><span>Бюджет истории (символов, если окно модели неизвестно или авто выключено)</span><input id="sC" type="number" value="${s.contextChars}"></label>
       <label class="row small" style="margin:8px 0"><input type="checkbox" id="sCa" ${s.contextAuto !== false ? "checked" : ""}> Бюджет по модели: 85% её окна контекста</label>
       <label class="field"><span>Максимум шагов за ход</span><input id="sSt" type="number" value="${s.maxSteps}"></label><label class="field"><span>Имя агента</span><input id="sN" value="${esc(s.agentName)}"></label>
       <label class="field"><span>Машина: память на команду, МБ</span><input id="vM" type="number" value="${(s.vmLimits || {}).memMb || 3072}"></label><label class="field"><span>Машина: диск, ГБ</span><input id="vD" type="number" value="${(s.vmLimits || {}).diskGb || 6}"></label>
       <label class="field"><span>Машина: процессов</span><input id="vP" type="number" value="${(s.vmLimits || {}).procs || 1024}"></label></div>
-      <label class="row small" style="margin:8px 0"><input type="checkbox" id="sT" ${s.sessionTools !== false ? "checked" : ""}> Инструменты v2: ожидание, wait, план, терминалы, git, плейбуки</label>
-      <label class="row small" style="margin:8px 0"><input type="checkbox" id="sA" ${s.autoCompress ? "checked" : ""}> Авто-сжатие контекста</label>
+      <label class="row small" style="margin:8px 0"><input type="checkbox" id="sT" ${s.sessionTools !== false ? "checked" : ""}> Инструменты v2: ожидание, wait, план, терминалы, git, плейбуки</label></div>
+    <div class="card"><h3 style="margin:0 0 8px;font-size:14px">Интерфейс и разделы</h3>
       <label class="row small" style="margin:8px 0"><input type="checkbox" id="sBs" ${s.botsSection !== false ? "checked" : ""}> Раздел «Mevin Bots» в боковой панели: боты и их диалоги отдельно от сессий</label>
       <label class="row small" style="margin:8px 0"><input type="checkbox" id="sIs" ${s.infraSection !== false ? "checked" : ""}> Раздел «Инфраструктура»: серверы, их метрики и тревоги, доступ ботов к серверам</label>
-      <h3 style="margin:18px 0 4px;font-size:14px">Помощь слабой модели</h3>
+      <label class="field"><span>Публичный адрес для сайтов агента (site_publish)</span><input id="sPu" value="${esc(s.publicUrl || "")}" placeholder="https://devin.sf-family.ru"></label></div>
+    <div class="card"><h3 style="margin:0 0 8px;font-size:14px">Управление контекстом</h3>
+      <label class="row small" style="margin:8px 0"><input type="checkbox" id="sA" ${s.autoCompress ? "checked" : ""}> Авто-сжатие контекста</label>
+      <div class="grid2">
+      <label class="field"><span>Начало сжатия истории, токенов (0 — по бюджету)</span><input id="sCs" type="number" value="${s.compressStartTok || 0}"></label>
+      <label class="field"><span>Принудительное сжатие, токенов</span><input id="sCf" type="number" value="${s.compressForceTok || 0}"></label>
+      <label class="field"><span>Резерв под ответ, токенов</span><input id="sCr2" type="number" value="${s.answerReserveTok || 4096}"></label>
+      <label class="field"><span>Хвост без сжатия, токенов</span><input id="sCt" type="number" value="${s.compressTailTok || 6000}"></label>
+      <label class="field"><span>Сегмент иерархии, токенов</span><input id="sCg" type="number" value="${s.compressSegTok || 8000}"></label>
+      <label class="field"><span>Окно контекста модели, токенов (для строки метрик)</span><input id="sCw" type="number" value="${s.contextWindowTok || 32768}"></label></div>
+      <label class="row small" style="margin:8px 0"><input type="checkbox" id="sAc" ${s.adaptiveCompress ? "checked" : ""}> Адаптивные пороги: мерять по истории, а не по всему промпту</label>
+      <label class="row small" style="margin:8px 0"><input type="checkbox" id="sPt" ${s.pinTask ? "checked" : ""}> Закреплять исходное задание: дословная копия всегда в контексте после сжатия</label>
+      <label class="row small" style="margin:8px 0"><input type="checkbox" id="sSpt" ${s.slimPrefixTools ? "checked" : ""}> Компактный набор инструментов в префиксе (кэш модели)</label>
+      <label class="row small" style="margin:8px 0"><input type="checkbox" id="sSr" ${s.slimRules ? "checked" : ""}> Сокращённые правила и память в системном промпте</label>
+      <label class="row small" style="margin:8px 0"><input type="checkbox" id="sKb" ${s.kbIndexOnly ? "checked" : ""}> Знания — только индекс, содержимое по запросу (kb_read)</label>
+      <div class="dim small">Пороги в токенах меряются по истории (при адаптивных) или по полному промпту. При сжатии задание, решения, пути, ошибки и числа сохраняются в конспекте.</div></div>
+    <div class="card"><h3 style="margin:0 0 8px;font-size:14px">Помощь слабой модели</h3>
       <label class="field"><span>Модель-планировщик и критик (пусто — основная модель; например qwen3-coder:30b)</span><input id="sPl" list="mlist" value="${esc(s.plannerModel || "")}"></label>
       <label class="field"><span>Запасная модель, если основная недоступна (любой провайдер; пусто — без запасной)</span><input id="sFb" list="mlist" value="${esc(s.fallbackModel || "")}"></label>
       <label class="field"><span>Модель для изображений, если модель чата их не видит: она опишет картинку текстом (пусто — без описания)</span><input id="sVm" list="mlist" value="${esc(s.visionModel || "")}"></label>
       <label class="field"><span>Режим по умолчанию для новых чатов</span><select id="sDm">${Object.entries(MODES).map(([k, m]) => `<option value="${k}" ${(s.defaultMode || "normal") === k ? "selected" : ""}>${m[0]}</option>`).join("")}</select></label>
       <label class="field"><span>Модель для режима «Максимум» (пусто — текущая модель чата)</span><input id="sUl" list="mlist" value="${esc(s.ultraModel || "")}"></label>
       <label class="row small" style="margin:8px 0"><input type="checkbox" id="sDr" ${s.diffReview !== false ? "checked" : ""}> Ревью диффа планировщиком перед git commit</label>
-      <h3 style="margin:18px 0 4px;font-size:14px">Inference Controller (бета)</h3>
+    </div>
+    <div class="card"><h3 style="margin:0 0 8px;font-size:14px">Inference Controller (бета)</h3>
       <label class="row small" style="margin:8px 0"><input type="checkbox" id="sIc" ${s.inferenceController ? "checked" : ""}> Включить: размышления по сложности шага, быстрая модель для служебных задач, история по скорости модели</label>
       <label class="field"><span>Быстрая модель для сжатия истории, памяти и маршрутизации (пусто — основная)</span><input id="sFm" list="mlist" value="${esc(s.fastModel || "")}"></label>
       <div class="dim small">Progressive Adaptive Reasoning: новый запрос — стартовый бюджет; успешный рабочий шаг — уровнем ниже; повторная ошибка или шаги без прогресса — уровнем выше (архитектурная — на два); на потолке с повторными ошибками — более сильная модель.</div>
@@ -1263,7 +1284,8 @@ async function settingsPage() {
       </div>
       <label class="field"><span>Модель для эскалации (пусто — модель планировщика)</span><input id="sTem" list="mlist" value="${esc(s.escalateModel || "")}"></label>
       <label class="field"><span>Параметр бюджета в API модели (пусто — reasoning_budget_tokens, как у Strata; none — только reasoning_effort)</span><input id="sTbp" value="${esc(s.thinkBudgetParam || "")}"></label>
-      <label class="row small" style="margin:8px 0"><input type="checkbox" id="sSh" ${s.skillHints !== false ? "checked" : ""}> Подсказывать агенту подходящие навыки (только названия, загрузка через skill_load)</label>
+      <label class="row small" style="margin:8px 0"><input type="checkbox" id="sSh" ${s.skillHints !== false ? "checked" : ""}> Подсказывать агенту подходящие навыки (только названия, загрузка через skill_load)</label></div>
+    <div class="card"><h3 style="margin:0 0 8px;font-size:14px">Устройства</h3>
       <div class="field"><span>Компьютеры: агент выполняет команды на ваших ПК и серверах (mevin_pc.py, нужен Python 3), а их папка workspace синхронизируется с /workspace в машине Mevin в обе стороны</span><div id="pcList" class="dim small">Загружаю…</div>
         <div class="row" style="flex-wrap:wrap"><input id="pcN" placeholder="Имя компьютера" style="max-width:180px"><input id="pcF" placeholder="Папка в /workspace (пусто — вся)" style="max-width:240px"><label class="row small" style="gap:6px"><input type="checkbox" id="pcS" checked>синхронизировать</label><button class="btn" id="sPc" type="button">Подключить компьютер</button></div><pre id="sPcCmd" style="white-space:pre-wrap;font-size:12px"></pre></div>
       <div class="field"><span>Телефоны: приложение Mevin подключается по QR-коду, чаты, задачи и папки синхронизируются с панелью</span><div id="devList" class="dim small">Загружаю…</div>
@@ -1271,7 +1293,8 @@ async function settingsPage() {
       <label class="field"><span>Telegram: id пользователей, которым можно писать боту (через пробел). Токен бота — запись «telegram» в сейфе</span><input id="sTg" value="${esc(s.telegramAllowed || "")}"></label>
       <label class="field"><span>Команды «/» — по одной в строке: /имя = текст ({args} — что написано после команды)</span><textarea id="sMac" style="min-height:90px;font-family:var(--mono);font-size:12.5px">${esc((s.macros || []).map(m => `/${m.name.replace(/^\//, "")} = ${m.text.replace(/\n/g, "\\n")}`).join("\n"))}</textarea></label>
       <label class="field"><span>Возможности моделей вручную — по одной в строке: модель = thinking, tools, vision, search, audio</span><textarea id="sCaps" style="min-height:60px;font-family:var(--mono);font-size:12.5px">${esc(Object.entries(s.modelCaps || {}).map(([k, v]) => `${k} = ${v.join(", ")}`).join("\n"))}</textarea></label>
-      <label class="field"><span>Публичный адрес для сайтов агента (site_publish)</span><input id="sPu" value="${esc(s.publicUrl || "")}" placeholder="https://devin.sf-family.ru"></label>
+    </div>
+    <div class="card"><h3 style="margin:0 0 8px;font-size:14px">Кэширование и производительность</h3>
       <label class="field"><span>Бюджет памяти и знаний в промпте (символов на файл)</span><input id="sMem" type="number" value="${s.memoryChars || 6000}"></label>
       <label class="row small" style="margin:8px 0"><input type="checkbox" id="sTs" ${s.toolSelect !== false ? "checked" : ""}> Отбирать инструменты под шаг (меньше путаницы)</label>
       <label class="field"><span>Уровень безопасности</span><select id="sSec"><option value="standard">Обычный</option><option value="strict" ${s.securityLevel === "strict" ? "selected" : ""}>Усиленный: без команд вне VM, любая SSH-команда и чужие секреты только с подтверждением/по назначению, список сейфа только в панели</option><option value="maximum" ${s.securityLevel === "maximum" ? "selected" : ""}>Максимальный: как усиленный, плюс каждый вызов инструмента проверяет Policy Engine — установка навыков, запись по SSH и секреты в командах только с подтверждением, пароли только по HTTPS, модели, MCP и подтверждения только из панели, журнал решений</option></select></label>
@@ -1281,11 +1304,12 @@ async function settingsPage() {
       <label class="row small" style="margin:8px 0"><input type="checkbox" id="sAt" ${s.autoTest !== false ? "checked" : ""}> Автопроверка после правок: синтаксис и тесты проекта</label>
       <label class="row small" style="margin:8px 0"><input type="checkbox" id="sLe" ${s.lessons !== false ? "checked" : ""}> Уроки после задач (lessons.md) и подсказки из них в похожих задачах</label>
       <label class="field"><span>Максимум символов результата инструмента</span><input id="sTo" type="number" value="${s.toolOutputChars || 12000}"></label>
-      <h3 style="margin:18px 0 4px;font-size:14px">Провайдеры моделей</h3>
+    </div>
+    <div class="card"><h3 style="margin:0 0 8px;font-size:14px">Провайдеры моделей</h3>
       <div class="muted small">Основной сервер — поле «Модель» выше. Здесь можно добавить OpenAI, Gemini, Anthropic или любой OpenAI-совместимый сервер; их модели появятся в выборе модели в чате.</div>
       <label class="field"><span>Прокси для основного сервера (http://… или socks5://user:pass@host:port, пусто — напрямую)</span><input id="sPx" value="${esc(s.proxy || "")}"></label>
-      <div id="provList"></div><button class="btn ghost" id="pAdd">${icon("add")}Добавить провайдера</button>
-      <div style="margin-top:14px"><button class="btn primary" id="sS">Сохранить</button></div></div>`);
+      <div id="provList"></div><button class="btn ghost" id="pAdd">${icon("add")}Добавить провайдера</button></div>
+      <div style="margin-top:14px"><button class="btn primary" id="sS">Сохранить</button></div>`);
   const provs = (s.providers || []).map(p => ({...p})), TYPES = {openai: "OpenAI", gemini: "Google Gemini", anthropic: "Anthropic", compat: "OpenAI-совместимый", gigacode: "GigaCode CLI"};
   const URLS = {openai: "https://api.openai.com/v1", gemini: "https://generativelanguage.googleapis.com/v1beta/openai", anthropic: "https://api.anthropic.com/v1", compat: "https://…/v1", gigacode: "не нужен"};
   const pull = () => $$("#provList [data-pi]").forEach(r => { const p = provs[+r.dataset.pi], v = k => r.querySelector(`[data-k=${k}]`);
@@ -1333,6 +1357,8 @@ async function settingsPage() {
   $("#sS").onclick = async () => { await api("/api/settings/security", {method: "PUT", body: {level: $("#sSec").value, hostShell: $("#sHs").checked}}).catch(e => toast(e.message)); S.settings = await api("/api/settings", {method: "PUT", body: {...s, model: $("#sM").value.trim(), contextChars: +$("#sC").value || 60000, vmLimits: {...(s.vmLimits || {}), memMb: +$("#vM").value || 3072, diskGb: +$("#vD").value || 6, procs: +$("#vP").value || 1024}, maxSteps: +$("#sSt").value || 30, agentName: $("#sN").value.trim() || s.agentName, sessionTools: $("#sT").checked, contextAuto: $("#sCa").checked, autoCompress: $("#sA").checked,
     plannerModel: $("#sPl").value.trim(), fallbackModel: $("#sFb").value.trim(), visionModel: $("#sVm").value.trim(), ultraModel: $("#sUl").value.trim(), defaultMode: $("#sDm").value, diffReview: $("#sDr").checked, skillHints: $("#sSh").checked, inferenceController: $("#sIc").checked, botsSection: $("#sBs").checked, infraSection: $("#sIs").checked, fastModel: $("#sFm").value.trim(),
     thinkLevels: $("#sTl").value.split(/[\s,;]+/).map(Number).filter(x => x > 0), thinkStart: +$("#sTst").value || 1024, thinkMin: +$("#sTmn").value || 256, thinkMax: +$("#sTm").value || 4096,
+    compressStartTok: +$("#sCs").value || 0, compressForceTok: +$("#sCf").value || 0, answerReserveTok: +$("#sCr2").value || 4096, compressTailTok: +$("#sCt").value || 6000, compressSegTok: +$("#sCg").value || 8000, contextWindowTok: +$("#sCw").value || 32768,
+    adaptiveCompress: $("#sAc").checked, pinTask: $("#sPt").checked, slimPrefixTools: $("#sSpt").checked, slimRules: $("#sSr").checked, kbIndexOnly: $("#sKb").checked,
     thinkMaxSec: +$("#sTsec").value || 0, thinkHardSec: +$("#sThs").value || 0, thinkNoProgressSteps: +$("#sTnp").value || 5, thinkEscalateAfter: +$("#sTea").value || 2, thinkArchFiles: +$("#sTaf").value || 4,
     escalateModel: $("#sTem").value.trim(), thinkBudgetParam: $("#sTbp").value.trim(), publicUrl: $("#sPu").value.trim(),
     telegramAllowed: $("#sTg").value.trim(),
