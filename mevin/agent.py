@@ -992,7 +992,11 @@ class Runner:
                 if not merged_any:
                     break  # every partial alone already exceeds the window: joining verbatim beats hanging the loop forever
                 partials = nxt
-            r = {"content": "\n\n".join(partials) if len(partials) > 1 else partials[0]}
+            body = "\n\n".join(partials) if len(partials) > 1 else partials[0]
+            if len(body) > seg_cap:
+                # an oversized summary would overflow every later chat prompt and kill the chat: keep the recent end
+                body = "[старшая часть конспекта усечена — не вместилась в окно]\n\n" + body[-seg_cap:]
+            r = {"content": body}
         text = (r["content"].strip() + (f"\n\n**Текущий запрос пользователя (дословно):** {last_user['content']}" if carry else "")
                 + f"\n\n_Полная история до сжатия сохранена: chat_read(chat_id=\"{chat_id}\")._")
         sm = msg("summary", text, notice=f"Сжато сообщений: {len(part)}")
