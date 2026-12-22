@@ -937,13 +937,17 @@ class Runner:
         rendered = [f"[{m['role']}{(' ' + m.get('toolName', '')) if m['role'] == 'tool' else ''}] {m.get('content', '')[:4000]}" for m in part]
         seg_tok = int(s.get("compressSegTok") or 0)
         over = sum(len(x) + 2 for x in rendered)
-        if not seg_tok and over <= cap or seg_tok and over <= int(seg_tok * CHARS_PER_TOKEN):
+        auto_cap = max(4000, int(cap * 0.65))  # the rest of the window is for the instruction and the answer
+        want = int(seg_tok * CHARS_PER_TOKEN)
+        # an oversized compressSegTok must not abort the run: it is clamped to the probed compressor window
+        seg_cap = (min(want, auto_cap) if win else want) if want else auto_cap
+        one_pass = (over <= (seg_cap if seg_tok else cap))
+        if one_pass:
             r = await self._llm(s, [{"role": "system", "content": COMPRESS_SYSTEM}, {"role": "user", "content": "Сожми эту историю диалога в конспект:\n\n" + "\n\n".join(rendered)}], [], None, effort="none", service=True)
         else:
             # The transcript outgrows the compressor's window (e.g. a 22k-token compression point with a 16k compressor):
             # cutting it to size would silently drop the oldest messages from the summary. Instead the history is condensed
             # segment by segment — every message enters exactly one segment — and the partial summaries are merged in a final pass.
-            seg_cap = int(int(s.get("compressSegTok") or 0) * CHARS_PER_TOKEN) or max(4000, int(cap * 0.65))  # the rest of the window is for the instruction and the answer
             segments, cur, size = [], [], 0
             for x in rendered:
                 if cur and size + len(x) + 2 > seg_cap:
@@ -958,11 +962,33 @@ class Runner:
             for seg in segments:
                 pr = await self._llm(s, [{"role": "system", "content": COMPRESS_SYSTEM}, {"role": "user", "content": "Сожми эту часть истории диалога в конспект:\n\n" + "\n\n".join(seg)}], [], None, effort="none", service=True)
                 partials.append(pr["content"].strip())
-            if len(partials) == 1:
-                r = {"content": partials[0]}
-            else:
-                joined = "\n\n".join(f"[часть {i + 1} из {len(partials)}] {p}" for i, p in enumerate(partials))
-                r = await self._llm(s, [{"role": "system", "content": COMPRESS_SYSTEM}, {"role": "user", "content": "Объедини эти конспекты частей одного диалога в единый конспект, ничего не теряя:\n\n" + joined}], [], None, effort="none", service=True)
+            merge_cap = int(cap * 0.7) if win else 10**9
+            while len(partials) > 1:
+                # merge in batches small enough for the compressor's window; a long history iterates down to one summary
+                batches, cur_b, bs = [], [], 0
+                for p in partials:
+                    if cur_b and bs + len(p) + 40 > merge_cap:
+                        batches.append(cur_b)
+                        cur_b, bs = [], 0
+                    cur_b.append(p)
+                    bs += len(p) + 40
+                if cur_b:
+                    batches.append(cur_b)
+                if len(batches) == 1 and len(batches[0]) == len(partials) and bs <= merge_cap:
+                    joined = "\n\n".join(f"[часть {i + 1} из {len(partials)}] {p}" for i, p in enumerate(partials))
+                    r = await self._llm(s, [{"role": "system", "content": COMPRESS_SYSTEM}, {"role": "user", "content": "Объедини эти конспекты частей одного диалога в единый конспект, ничего не теряя:\n\n" + joined}], [], None, effort="none", service=True)
+                    partials = [r["content"].strip()]
+                    break
+                nxt = []
+                for b in batches:
+                    if len(b) == 1:
+                        nxt.append(b[0])
+                        continue
+                    joined = "\n\n".join(f"[часть {i + 1} из {len(b)}] {p}" for i, p in enumerate(b))
+                    mr = await self._llm(s, [{"role": "system", "content": COMPRESS_SYSTEM}, {"role": "user", "content": "Объедини эти конспекты частей одного диалога в единый конспект, ничего не теряя:\n\n" + joined}], [], None, effort="none", service=True)
+                    nxt.append(mr["content"].strip())
+                partials = nxt
+            r = {"content": partials[0]}
         text = (r["content"].strip() + (f"\n\n**Текущий запрос пользователя (дословно):** {last_user['content']}" if carry else "")
                 + f"\n\n_Полная история до сжатия сохранена: chat_read(chat_id=\"{chat_id}\")._")
         sm = msg("summary", text, notice=f"Сжато сообщений: {len(part)}")
@@ -1186,7 +1212,7 @@ class Runner:
             # nudges/empty/cut-off retries count failures in a row and reset after a successful tool call;
             # recoveries is the budget for the whole run, so a model that keeps stalling still stops.
             recoveries, cut_retries, unverified, plan_nudges = 0, 0, False, 0
-            last_in = 0  # prompt tokens of the last step, as the model server counted them
+            last_in = int((self.store.chat(chat_id) or {}).get("lastIn") or 0)  # prompt tokens of the last step as the model server counted them, kept across turns: a one-step turn never re-checks compression otherwise
             focus = smart.task_of((self.store.chat(chat_id) or {}).get("messages", []))
             sp, sel, rest, stage, sp_project = None, None, [], None, None
             # the prompt's inputs: a saved setting, persona or rule rebuilds the system prompt on the next run
@@ -1250,6 +1276,7 @@ class Runner:
                     reason = "tokens_" + tok_hit if tok_hit else "budget" if over_budget else "answer_room"
                     compressed = await self.compress(chat_id, s["contextChars"], reason, force=tok_hit == "force")
                     last_in = 0
+                    self.update(chat_id, lambda c: c.update(lastIn=0), touch=False)
                     c = self.store.chat(chat_id)
                 # The system prompt and tool list stay byte-identical between steps (the model server reuses its prompt cache);
                 # they are rebuilt only after compression or when the plan moves to another step. Volatile state goes to the tail.
@@ -1380,6 +1407,7 @@ class Runner:
                 r = smart.unwrap_raw_calls(recover_tool_calls(r, set(by)))
                 self.update(chat_id, lambda c, u=r.get("usage") or {}: add_chat_usage(c, u, r.get("perf"), change), touch=False)
                 last_in = 0 if (r.get("usage") or {}).get("est") else int((r.get("usage") or {}).get("in") or 0)
+                self.update(chat_id, lambda c: c.update(lastIn=last_in), touch=False)
                 cut = smart.cut_calls(r)
                 if cut and cut_retries < 2 and recoveries < 8:
                     # The call's arguments end mid-way at the generation limit: running it would write half a file.
