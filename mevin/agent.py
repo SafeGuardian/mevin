@@ -980,6 +980,7 @@ class Runner:
                     partials = [r["content"].strip()]
                     break
                 nxt = []
+                merged_any = False
                 for b in batches:
                     if len(b) == 1:
                         nxt.append(b[0])
@@ -987,8 +988,11 @@ class Runner:
                     joined = "\n\n".join(f"[часть {i + 1} из {len(b)}] {p}" for i, p in enumerate(b))
                     mr = await self._llm(s, [{"role": "system", "content": COMPRESS_SYSTEM}, {"role": "user", "content": "Объедини эти конспекты частей одного диалога в единый конспект, ничего не теряя:\n\n" + joined}], [], None, effort="none", service=True)
                     nxt.append(mr["content"].strip())
+                    merged_any = True
+                if not merged_any:
+                    break  # every partial alone already exceeds the window: joining verbatim beats hanging the loop forever
                 partials = nxt
-            r = {"content": partials[0]}
+            r = {"content": "\n\n".join(partials) if len(partials) > 1 else partials[0]}
         text = (r["content"].strip() + (f"\n\n**Текущий запрос пользователя (дословно):** {last_user['content']}" if carry else "")
                 + f"\n\n_Полная история до сжатия сохранена: chat_read(chat_id=\"{chat_id}\")._")
         sm = msg("summary", text, notice=f"Сжато сообщений: {len(part)}")
@@ -1004,7 +1008,7 @@ class Runner:
                 "nums": len(nums), "numsKept": kept}
         def done(c):
             c["messages"].insert(cut, sm)
-            c.update(usedTools=sorted(gone | set(c.get("usedTools") or [])), compressions=(c.get("compressions") or [])[-99:] + [stat])
+            c.update(usedTools=sorted(gone | set(c.get("usedTools") or [])), compressions=(c.get("compressions") or [])[-99:] + [stat], lastIn=0)
             u = c.setdefault("usage", {"in": 0, "out": 0, "calls": 0})
             u.setdefault("compress", {})[reason] = u.get("compress", {}).get(reason, 0) + 1
         self.update(chat_id, done)
