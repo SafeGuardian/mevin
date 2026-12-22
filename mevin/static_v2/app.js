@@ -1249,9 +1249,9 @@ async function settingsPage() {
       <div class="grid2">
       <label class="field"><span>Начало сжатия истории, токенов (0 — по бюджету)</span><input id="sCs" type="number" value="${s.compressStartTok || 0}"></label>
       <label class="field"><span>Принудительное сжатие, токенов</span><input id="sCf" type="number" value="${s.compressForceTok || 0}"></label>
-      <label class="field"><span>Резерв под ответ, токенов</span><input id="sCr2" type="number" value="${s.answerReserveTok || 4096}"></label>
-      <label class="field"><span>Хвост без сжатия, токенов</span><input id="sCt" type="number" value="${s.compressTailTok || 6000}"></label>
-      <label class="field"><span>Сегмент иерархии, токенов</span><input id="sCg" type="number" value="${s.compressSegTok || 8000}"></label>
+      <label class="field"><span>Резерв под ответ, токенов (0 — автоматически)</span><input id="sCr2" type="number" value="${s.answerReserveTok || 0}"></label>
+      <label class="field"><span>Хвост без сжатия, токенов (0 — автоматически)</span><input id="sCt" type="number" value="${s.compressTailTok || 0}"></label>
+      <label class="field"><span>Сегмент иерархии, токенов (0 — автоматически)</span><input id="sCg" type="number" value="${s.compressSegTok || 0}"></label>
       <label class="field"><span>Окно контекста модели, токенов (для строки метрик)</span><input id="sCw" type="number" value="${s.contextWindowTok || 32768}"></label></div>
       <label class="row small" style="margin:8px 0"><input type="checkbox" id="sAc" ${s.adaptiveCompress ? "checked" : ""}> Адаптивные пороги: мерять по истории, а не по всему промпту</label>
       <label class="row small" style="margin:8px 0"><input type="checkbox" id="sPt" ${s.pinTask ? "checked" : ""}> Закреплять исходное задание: дословная копия всегда в контексте после сжатия</label>
@@ -1357,7 +1357,7 @@ async function settingsPage() {
   $("#sS").onclick = async () => { await api("/api/settings/security", {method: "PUT", body: {level: $("#sSec").value, hostShell: $("#sHs").checked}}).catch(e => toast(e.message)); S.settings = await api("/api/settings", {method: "PUT", body: {...s, model: $("#sM").value.trim(), contextChars: +$("#sC").value || 60000, vmLimits: {...(s.vmLimits || {}), memMb: +$("#vM").value || 3072, diskGb: +$("#vD").value || 6, procs: +$("#vP").value || 1024}, maxSteps: +$("#sSt").value || 30, agentName: $("#sN").value.trim() || s.agentName, sessionTools: $("#sT").checked, contextAuto: $("#sCa").checked, autoCompress: $("#sA").checked,
     plannerModel: $("#sPl").value.trim(), fallbackModel: $("#sFb").value.trim(), visionModel: $("#sVm").value.trim(), ultraModel: $("#sUl").value.trim(), defaultMode: $("#sDm").value, diffReview: $("#sDr").checked, skillHints: $("#sSh").checked, inferenceController: $("#sIc").checked, botsSection: $("#sBs").checked, infraSection: $("#sIs").checked, fastModel: $("#sFm").value.trim(),
     thinkLevels: $("#sTl").value.split(/[\s,;]+/).map(Number).filter(x => x > 0), thinkStart: +$("#sTst").value || 1024, thinkMin: +$("#sTmn").value || 256, thinkMax: +$("#sTm").value || 4096,
-    compressStartTok: +$("#sCs").value || 0, compressForceTok: +$("#sCf").value || 0, answerReserveTok: +$("#sCr2").value || 4096, compressTailTok: +$("#sCt").value || 6000, compressSegTok: +$("#sCg").value || 8000, contextWindowTok: +$("#sCw").value || 32768,
+    compressStartTok: +$("#sCs").value || 0, compressForceTok: +$("#sCf").value || 0, answerReserveTok: +$("#sCr2").value || 0, compressTailTok: +$("#sCt").value || 0, compressSegTok: +$("#sCg").value || 0, contextWindowTok: +$("#sCw").value || 32768,
     adaptiveCompress: $("#sAc").checked, pinTask: $("#sPt").checked, slimPrefixTools: $("#sSpt").checked, slimRules: $("#sSr").checked, kbIndexOnly: $("#sKb").checked,
     thinkMaxSec: +$("#sTsec").value || 0, thinkHardSec: +$("#sThs").value || 0, thinkNoProgressSteps: +$("#sTnp").value || 5, thinkEscalateAfter: +$("#sTea").value || 2, thinkArchFiles: +$("#sTaf").value || 4,
     escalateModel: $("#sTem").value.trim(), thinkBudgetParam: $("#sTbp").value.trim(), publicUrl: $("#sPu").value.trim(),

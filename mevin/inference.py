@@ -212,10 +212,10 @@ def perf(t0: float, first: float | None, end: float, timings: dict | None, usage
         p["prompt_n"] = pt
         ttft_s = (p["ttft_ms"] or 0) / 1000
         if ttft_s > 0.05:
-            p |= {"prefill_n": pt, "prefill_tps": round(pt / ttft_s, 1), "prefill_est": True}
+            p |= {"prefill_n": pt, "prefill_tps": round(pt / ttft_s, 1), "prefill_ms": float(p["ttft_ms"] or 0), "prefill_est": True}
         dec_ms = p["total_ms"] - (p["ttft_ms"] or 0)
         if ct and dec_ms > 50:
-            p |= {"decode_n": ct, "decode_tps": round(ct / (dec_ms / 1000), 1), "decode_est": True}
+            p |= {"decode_n": ct, "decode_tps": round(ct / (dec_ms / 1000), 1), "decode_ms": float(dec_ms), "decode_est": True}
     elif u.get("prompt_tokens"):
         p["prompt_n"] = int(u["prompt_tokens"])
     rt = (u.get("completion_tokens_details") or {}).get("reasoning_tokens")
