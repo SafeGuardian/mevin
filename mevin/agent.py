@@ -27,12 +27,13 @@ from . import inference, smart
 log = logging.getLogger("mirage.agent")
 RETRY = [1, 3, 6, 12, 20, 30]
 COMPRESS_SYSTEM = ("Ты сжимаешь историю работы агента в конспект, по которому он продолжит работу без потерь. Пиши по-русски, Markdown, без вступлений, строго по разделам:\n"
-                   "## Задача — что просил пользователь (дословно ключевые требования)\n"
+                   "## Задача — что просил пользователь (исходное задание дословно; если оно длинное — дословно все требования, ограничения и критерии приёмки)\n"
                    "## Сделано — что уже сделано и проверено (команды, результаты тестов)\n"
-                   "## Файлы — пути файлов и папок, с которыми работали, и что в них\n"
-                   "## Решения и факты — принятые решения, найденные факты об окружении\n"
-                   "## Ошибки — какие ошибки были и как их исправили (или что не помогло)\n"
-                   "## Осталось — что ещё не сделано\n"
+                   "## Файлы — пути изменённых файлов и папок, и что в них изменено\n"
+                   "## Решения и факты — принятые архитектурные решения, найденные факты об окружении\n"
+                   "## Параметры — все численные параметры, ограничения и единицы измерения (передаточные числа, массы, мощности, размеры, пороги, адреса, порты) — переноси точно, без округления и без потери единиц\n"
+                   "## Ошибки — какие ошибки были, как их исправили, какие не решены\n"
+                   "## Осталось — текущий план и незавершённые задачи\n"
                    "## Сейчас — чем агент был занят в последний момент и какой следующий шаг")
 
 
@@ -906,38 +907,78 @@ class Runner:
                 notice_cb and notice_cb(f"Связь прервалась — переподключаюсь… ({attempt + 1}/{len(retry)})")
                 await asyncio.sleep(retry[attempt])
 
-    async def compress(self, chat_id: str, chars: int | None = None, reason: str = "manual") -> bool:
+    async def compress(self, chat_id: str, chars: int | None = None, reason: str = "manual", force: bool = False) -> bool:
         s = self.store.settings()
         if chars:
             s = {**s, "contextChars": chars}
         c = self.store.chat(chat_id)
         msgs = c["messages"]
         frm = max((i for i, m in enumerate(msgs) if m["role"] == "summary"), default=0)
-        cut = compress_cut(msgs, frm, int(s["contextChars"] * 0.3))
+        target_tok = int(s.get("compressTailTok") or 0)
+        keep = int(target_tok * CHARS_PER_TOKEN) if target_tok else int(s["contextChars"] * 0.3)
+        cut = compress_cut(msgs, frm, keep)
         if cut is None:
             return False
         part = [m for m in msgs[frm:cut] if m["role"] in ("summary", "user", "assistant", "tool")]
         if not any(m["role"] != "summary" for m in part):
             return False
-        if chars and sum(len(m.get("content") or "") + len(m.get("stateNote") or "") for m in part) < s["contextChars"] * 0.2:
+        if not force and chars and sum(len(m.get("content") or "") + len(m.get("stateNote") or "") for m in part) < s["contextChars"] * 0.2:
             return False  # a summary would be about as long as what it replaces
         last_user = next((m for m in reversed(msgs) if m["role"] == "user"), None)
         carry = msgs.index(last_user) < cut if last_user else False
-        transcript = "\n\n".join(f"[{m['role']}{(' ' + m.get('toolName', '')) if m['role'] == 'tool' else ''}] {m.get('content', '')[:4000]}" for m in part)
         rs = inference.route(s) if inference.enabled(s) else s  # the summarising model may have a smaller window
         if self.engines.on("data_policy"):
             self.engines.data_guard(llm.resolve(rs))  # the metadata request carries the key: same rule as the chat call
             rs = {**rs, "_ops_no_proxy": True}
+        comp_t0 = time.time()
+        nseg = 1
         win = await llm.model_ctx(rs)
-        transcript = transcript[-fit_context(max(s["contextChars"] * 2, 20000), win):]
-        r = await self._llm(s, [{"role": "system", "content": COMPRESS_SYSTEM}, {"role": "user", "content": "Сожми эту историю диалога в конспект:\n\n" + transcript}], [], None, effort="none", service=True)
+        cap = fit_context(max(s["contextChars"] * 2, 20000), win)
+        rendered = [f"[{m['role']}{(' ' + m.get('toolName', '')) if m['role'] == 'tool' else ''}] {m.get('content', '')[:4000]}" for m in part]
+        seg_tok = int(s.get("compressSegTok") or 0)
+        over = sum(len(x) + 2 for x in rendered)
+        if not seg_tok and over <= cap or seg_tok and over <= int(seg_tok * CHARS_PER_TOKEN):
+            r = await self._llm(s, [{"role": "system", "content": COMPRESS_SYSTEM}, {"role": "user", "content": "Сожми эту историю диалога в конспект:\n\n" + "\n\n".join(rendered)}], [], None, effort="none", service=True)
+        else:
+            # The transcript outgrows the compressor's window (e.g. a 22k-token compression point with a 16k compressor):
+            # cutting it to size would silently drop the oldest messages from the summary. Instead the history is condensed
+            # segment by segment — every message enters exactly one segment — and the partial summaries are merged in a final pass.
+            seg_cap = int(int(s.get("compressSegTok") or 0) * CHARS_PER_TOKEN) or max(4000, int(cap * 0.65))  # the rest of the window is for the instruction and the answer
+            segments, cur, size = [], [], 0
+            for x in rendered:
+                if cur and size + len(x) + 2 > seg_cap:
+                    segments.append(cur)
+                    cur, size = [], 0
+                cur.append(x)
+                size += len(x) + 2
+            if cur:
+                segments.append(cur)
+            nseg = len(segments)
+            partials = []
+            for seg in segments:
+                pr = await self._llm(s, [{"role": "system", "content": COMPRESS_SYSTEM}, {"role": "user", "content": "Сожми эту часть истории диалога в конспект:\n\n" + "\n\n".join(seg)}], [], None, effort="none", service=True)
+                partials.append(pr["content"].strip())
+            if len(partials) == 1:
+                r = {"content": partials[0]}
+            else:
+                joined = "\n\n".join(f"[часть {i + 1} из {len(partials)}] {p}" for i, p in enumerate(partials))
+                r = await self._llm(s, [{"role": "system", "content": COMPRESS_SYSTEM}, {"role": "user", "content": "Объедини эти конспекты частей одного диалога в единый конспект, ничего не теряя:\n\n" + joined}], [], None, effort="none", service=True)
         text = (r["content"].strip() + (f"\n\n**Текущий запрос пользователя (дословно):** {last_user['content']}" if carry else "")
                 + f"\n\n_Полная история до сжатия сохранена: chat_read(chat_id=\"{chat_id}\")._")
         sm = msg("summary", text, notice=f"Сжато сообщений: {len(part)}")
         gone = smart.used_tools(part)
+        before_chars = sum(len(m.get("content", "")) + len(m.get("stateNote") or "") for m in part)
+        # key-fact preservation, measurable part: significant numbers (3+ digits) from the compressed messages
+        norm = lambda t: re.sub(r"\s", "", t)
+        nums = {norm(n) for m in part for n in re.findall(r"\d[\d\s]*[.,]?\d+", m.get("content") or "") if len(norm(n)) >= 3}
+        ntext = norm(text)
+        kept = sum(1 for n in nums if n in ntext)
+        stat = {"at": int(time.time()), "reason": reason, "msgs": len(part), "charsBefore": before_chars,
+                "summaryChars": len(text), "ms": int((time.time() - comp_t0) * 1000), "segments": nseg,
+                "nums": len(nums), "numsKept": kept}
         def done(c):
             c["messages"].insert(cut, sm)
-            c.update(usedTools=sorted(gone | set(c.get("usedTools") or [])), compressions=(c.get("compressions") or [])[-99:] + [{"at": int(time.time()), "reason": reason, "msgs": len(part)}])
+            c.update(usedTools=sorted(gone | set(c.get("usedTools") or [])), compressions=(c.get("compressions") or [])[-99:] + [stat])
             u = c.setdefault("usage", {"in": 0, "out": 0, "calls": 0})
             u.setdefault("compress", {})[reason] = u.get("compress", {}).get(reason, 0) + 1
         self.update(chat_id, done)
@@ -1198,9 +1239,16 @@ class Runner:
                 compressed = False
                 win = llm.known_ctx(s)
                 # A small window also needs room for the answer: a file the model writes in a tool call is cut at the window's end.
-                tight = bool(win and last_in and last_in + min(6144, win // 6) > win and context_size(c["messages"]) > s["contextChars"] * 0.4)
-                if s.get("autoCompress", True) and (context_size(c["messages"]) > s["contextChars"] * 0.85 or tight):
-                    compressed = await self.compress(chat_id, s["contextChars"], "budget" if context_size(c["messages"]) > s["contextChars"] * 0.85 else "answer_room")
+                reserve = int(s.get("answerReserveTok") or 0) or min(6144, win // 6)
+                tight = bool(win and last_in and last_in + reserve > win and context_size(c["messages"]) > s["contextChars"] * 0.4)
+                # Token-exact triggers (in real prompt tokens as the model server counted them) override nothing but add to the
+                # char-ratio budget: compressStartTok is the soft point, compressForceTok compresses even a small history.
+                start_tok, force_tok = int(s.get("compressStartTok") or 0), int(s.get("compressForceTok") or 0)
+                tok_hit = "force" if force_tok and last_in >= force_tok else "start" if start_tok and last_in >= start_tok else ""
+                over_budget = context_size(c["messages"]) > s["contextChars"] * 0.85
+                if s.get("autoCompress", True) and (over_budget or tight or tok_hit):
+                    reason = "tokens_" + tok_hit if tok_hit else "budget" if over_budget else "answer_room"
+                    compressed = await self.compress(chat_id, s["contextChars"], reason, force=tok_hit == "force")
                     last_in = 0
                     c = self.store.chat(chat_id)
                 # The system prompt and tool list stay byte-identical between steps (the model server reuses its prompt cache);

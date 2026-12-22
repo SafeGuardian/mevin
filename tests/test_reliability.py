@@ -92,3 +92,74 @@ def test_history_budget_fits_model_window():
     assert llm.meta_ctx({"limit": {"context": 32768}}) == 32768 and llm.meta_ctx({"max_model_len": 8192}) == 8192 and llm.meta_ctx({}) == 0
     e = llm.LlmError("HTTP 400: request exceeds the context window: prompt (33009 tokens) leaves no room to answer", 400)
     assert agent.overflow(e) and not agent.overflow(llm.LlmError("HTTP 400: bad tool schema", 400))
+
+
+def _msgs(n, size):
+    out = []
+    for i in range(n):
+        out.append({"id": f"u{i}", "role": "user", "content": "x" * size})
+        out.append({"id": f"a{i}", "role": "assistant", "content": "y" * size})
+    return out
+
+
+def test_compress_target_tokens_sets_tail(client, monkeypatch):  # noqa: F811
+    main.store.save_settings({**main.store.settings(), "model": "main", "autoMemory": False, "compressTailTok": 5000})
+    seen = []
+
+    async def fake(settings, messages, tools, on_delta=None, reasoning_effort=None, temperature=None):
+        seen.append(messages)
+        return {"content": "конспект", "reasoning": "", "tool_calls": [], "usage": {"in": 100, "out": 10}}
+
+    monkeypatch.setattr(llm, "chat", fake)
+    c = main.store.create_chat()
+    main.runner.update(c["id"], lambda x: x.update(messages=_msgs(20, 1000)))  # 40000 chars of history
+    ok = asyncio.run(main.runner.compress(c["id"], 50000, "manual"))
+    assert ok
+    chat = main.store.chat(c["id"])
+    si = next(i for i, m in enumerate(chat["messages"]) if m["role"] == "summary")
+    tail = sum(len(m.get("content", "")) for m in chat["messages"][si + 1:])
+    assert tail <= 5000 * agent.CHARS_PER_TOKEN + 2000  # target in tokens, one message of slack
+    assert tail > 0
+
+
+def test_compress_force_bypasses_small_history_guard(client, monkeypatch):  # noqa: F811
+    main.store.save_settings({**main.store.settings(), "model": "main", "autoMemory": False})
+
+    async def fake(settings, messages, tools, on_delta=None, reasoning_effort=None, temperature=None):
+        return {"content": "конспект", "reasoning": "", "tool_calls": [], "usage": {"in": 100, "out": 10}}
+
+    monkeypatch.setattr(llm, "chat", fake)
+    c = main.store.create_chat()
+    main.runner.update(c["id"], lambda x: x.update(messages=_msgs(3, 300)))  # tiny history
+    assert asyncio.run(main.runner.compress(c["id"], 50000, "manual")) is False
+    assert asyncio.run(main.runner.compress(c["id"], 50000, "tokens_force", force=True)) is True
+
+
+def test_compress_segments_when_transcript_exceeds_compressor_window(client, monkeypatch):  # noqa: F811
+    main.store.save_settings({**main.store.settings(), "model": "main", "autoMemory": False})
+    prompts = []
+
+    async def fake(settings, messages, tools, on_delta=None, reasoning_effort=None, temperature=None):
+        prompts.append(messages[-1]["content"])
+        return {"content": "конспект части", "reasoning": "", "tool_calls": [], "usage": {"in": 100, "out": 10}}
+
+    monkeypatch.setattr(llm, "chat", fake)
+    async def fake_ctx(s):
+        return 16000
+    monkeypatch.setattr(llm, "model_ctx", fake_ctx)  # 16k-token compressor window
+    c = main.store.create_chat()
+    # 60 messages x 1000 chars: after the 15000-char keep-tail the compressed part still exceeds one 16k window
+    main.runner.update(c["id"], lambda x: x.update(messages=_msgs(30, 1000)))
+    ok = asyncio.run(main.runner.compress(c["id"], 50000, "manual"))
+    assert ok
+    seg_calls = [p for p in prompts if p.startswith("Сожми эту часть")]
+    merge_calls = [p for p in prompts if p.startswith("Объедини")]
+    assert len(seg_calls) >= 2 and len(merge_calls) == 1
+    joined = "\n".join(seg_calls)
+    # every one of the 40 messages entered exactly one segment: nothing dropped, nothing duplicated
+    # full coverage without loss: what is not in the segments stayed uncompressed in the tail after the summary
+    chat = main.store.chat(c["id"])
+    si = next(i for i, m in enumerate(chat["messages"]) if m["role"] == "summary")
+    tail = "\n".join(m.get("content", "") for m in chat["messages"][si + 1:])
+    assert joined.count("x" * 1000) + tail.count("x" * 1000) == 30
+    assert joined.count("y" * 1000) + tail.count("y" * 1000) == 30

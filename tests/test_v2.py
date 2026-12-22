@@ -1302,7 +1302,7 @@ def test_small_window_compresses_before_answer_room_runs_out(client, monkeypatch
             return {**call("fs_list", path=""), "usage": {"in": 30000, "out": 10}}
         return text("готово")
 
-    async def comp(chat_id, chars=None, reason=""):
+    async def comp(chat_id, chars=None, reason="", force=False):
         seen.append(chars)
         return False
     monkeypatch.setattr(llm, "chat", fake)
