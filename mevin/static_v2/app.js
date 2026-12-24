@@ -990,6 +990,49 @@ async function botEdit(id) {
   $("#bShare").onclick = async () => { const t = await api(`/api/bots/${id}/template`); await navigator.clipboard?.writeText(JSON.stringify(t, null, 2)).catch(() => {}); toast("Шаблон (только инструкции) скопирован"); };
   $("#bDel").onclick = async () => { if (confirm("Удалить бота? Его чаты останутся, автоматизации выключатся.")) { await api(`/api/bots/${id}`, {method: "DELETE"}); go("bots"); } };
 }
+
+// Настройки блоками: секции сворачиваются, состояние в localStorage, чипы-навигация сверху
+function blockify() {
+  const card = $(".pagein > .card");
+  if (!card || !card.querySelector("h3")) return;
+  const blocks = [];
+  let cur = {title: "Основное", nodes: []}, saveNode = null;
+  [...card.childNodes].forEach(n => {
+    if (n.nodeType === 1 && n.tagName === "H3") {
+      if (cur.nodes.length) blocks.push(cur);
+      cur = {title: n.textContent.trim(), nodes: []};
+    } else if (n.nodeType === 1 && n.querySelector && n.querySelector("#sS")) saveNode = n;
+    else cur.nodes.push(n);
+  });
+  if (cur.nodes.length) blocks.push(cur);
+  const parent = card.parentNode, nav = document.createElement("div");
+  nav.className = "blknav";
+  blocks.forEach(b => {
+    const bc = document.createElement("div");
+    bc.className = "card blk";
+    const h = document.createElement("h3");
+    h.className = "blk-h";
+    h.innerHTML = `<span class="grow">${esc(b.title)}</span>${icon("expand_more")}`;
+    const body = document.createElement("div");
+    body.className = "blk-body";
+    b.nodes.forEach(n => body.appendChild(n));
+    bc.append(h, body);
+    const key = "setblk." + b.title;
+    const apply = () => bc.classList.toggle("shut", localStorage[key] === "0");
+    h.onclick = () => { localStorage[key] = localStorage[key] === "0" ? "1" : "0"; apply(); };
+    apply();
+    parent.insertBefore(bc, card);
+    const chip = document.createElement("button");
+    chip.className = "blkchip";
+    chip.textContent = b.title;
+    chip.onclick = () => { if (localStorage[key] === "0") h.click(); bc.scrollIntoView({behavior: "smooth", block: "start"}); };
+    nav.appendChild(chip);
+  });
+  parent.insertBefore(nav, card);
+  if (saveNode) parent.insertBefore(saveNode, card);
+  card.remove();
+}
+
 async function settingsPage() {
   const s = await api("/api/settings"), models = await api("/api/llm/models").catch(() => ({})), usage = await api("/api/usage").catch(() => ({}));
   const ml = (models.groups ? models.groups.flatMap(g => g.models || []) : (models.models || models.data || [])).map(m => m.id || m.name || m).filter(x => typeof x === "string");
@@ -1027,28 +1070,34 @@ async function settingsPage() {
       <label class="field"><span>Модель для эскалации (пусто — модель планировщика)</span><input id="sTem" list="mlist" value="${esc(s.escalateModel || "")}"></label>
       <label class="field"><span>Параметр бюджета в API модели (пусто — reasoning_budget_tokens, как у Strata; none — только reasoning_effort)</span><input id="sTbp" value="${esc(s.thinkBudgetParam || "")}"></label>
       <label class="row small" style="margin:8px 0"><input type="checkbox" id="sSh" ${s.skillHints !== false ? "checked" : ""}> Подсказывать агенту подходящие навыки (только названия, загрузка через skill_load)</label>
-      <div class="field"><span>Компьютеры: агент выполняет команды на ваших ПК и серверах (mevin_pc.py, нужен Python 3), а их папка workspace синхронизируется с /workspace в машине Mevin в обе стороны</span><div id="pcList" class="dim small">Загружаю…</div>
+<h3 style="margin:18px 0 4px;font-size:14px">Устройства и каналы</h3>
+            <div class="field"><span>Компьютеры: агент выполняет команды на ваших ПК и серверах (mevin_pc.py, нужен Python 3), а их папка workspace синхронизируется с /workspace в машине Mevin в обе стороны</span><div id="pcList" class="dim small">Загружаю…</div>
         <div class="row" style="flex-wrap:wrap"><input id="pcN" placeholder="Имя компьютера" style="max-width:180px"><input id="pcF" placeholder="Папка в /workspace (пусто — вся)" style="max-width:240px"><label class="row small" style="gap:6px"><input type="checkbox" id="pcS" checked>синхронизировать</label><button class="btn" id="sPc" type="button">Подключить компьютер</button></div><pre id="sPcCmd" style="white-space:pre-wrap;font-size:12px"></pre></div>
       <div class="field"><span>Телефоны: приложение Mevin подключается по QR-коду, чаты, задачи и папки синхронизируются с панелью</span><div id="devList" class="dim small">Загружаю…</div>
         <div class="row"><button class="btn" id="sPair" type="button">${icon("qr_code_2")}Подключить телефон</button></div></div>
       <label class="field"><span>Telegram: id пользователей, которым можно писать боту (через пробел). Токен бота — запись «telegram» в сейфе</span><input id="sTg" value="${esc(s.telegramAllowed || "")}"></label>
-      <label class="field"><span>Команды «/» — по одной в строке: /имя = текст ({args} — что написано после команды)</span><textarea id="sMac" style="min-height:90px;font-family:var(--mono);font-size:12.5px">${esc((s.macros || []).map(m => `/${m.name.replace(/^\//, "")} = ${m.text.replace(/\n/g, "\\n")}`).join("\n"))}</textarea></label>
+<h3 style="margin:18px 0 4px;font-size:14px">Макросы и возможности</h3>
+            <label class="field"><span>Команды «/» — по одной в строке: /имя = текст ({args} — что написано после команды)</span><textarea id="sMac" style="min-height:90px;font-family:var(--mono);font-size:12.5px">${esc((s.macros || []).map(m => `/${m.name.replace(/^\//, "")} = ${m.text.replace(/\n/g, "\\n")}`).join("\n"))}</textarea></label>
       <label class="field"><span>Возможности моделей вручную — по одной в строке: модель = thinking, tools, vision, search, audio</span><textarea id="sCaps" style="min-height:60px;font-family:var(--mono);font-size:12.5px">${esc(Object.entries(s.modelCaps || {}).map(([k, v]) => `${k} = ${v.join(", ")}`).join("\n"))}</textarea></label>
-      <label class="field"><span>Публичный адрес для сайтов агента (site_publish)</span><input id="sPu" value="${esc(s.publicUrl || "")}" placeholder="https://devin.sf-family.ru"></label>
+<h3 style="margin:18px 0 4px;font-size:14px">Поведение агента</h3>
+            <label class="field"><span>Публичный адрес для сайтов агента (site_publish)</span><input id="sPu" value="${esc(s.publicUrl || "")}" placeholder="https://devin.sf-family.ru"></label>
       <label class="field"><span>Бюджет памяти и знаний в промпте (символов на файл)</span><input id="sMem" type="number" value="${s.memoryChars || 6000}"></label>
       <label class="row small" style="margin:8px 0"><input type="checkbox" id="sTs" ${s.toolSelect !== false ? "checked" : ""}> Отбирать инструменты под шаг (меньше путаницы)</label>
-      <label class="field"><span>Уровень безопасности</span><select id="sSec"><option value="standard">Обычный</option><option value="strict" ${s.securityLevel === "strict" ? "selected" : ""}>Усиленный: без команд вне VM, любая SSH-команда и чужие секреты только с подтверждением/по назначению, список сейфа только в панели</option><option value="maximum" ${s.securityLevel === "maximum" ? "selected" : ""}>Максимальный: как усиленный, плюс каждый вызов инструмента проверяет Policy Engine — установка навыков, запись по SSH и секреты в командах только с подтверждением, пароли только по HTTPS, модели, MCP и подтверждения только из панели, журнал решений</option></select></label>
-      ${s.securityLevel === "maximum" ? `<button class="btn sm" id="sPol" style="margin:4px 0 8px">${icon("policy")}Журнал политики</button>` : ""}
-      <label class="row small" style="margin:8px 0"><input type="checkbox" id="sHs" ${s.hostShell ? "checked" : ""} ${(s.securityLevel || "standard") !== "standard" ? "disabled" : ""}> Команды на сервере вне VM без подтверждения (агент получит доступ к данным Mevin; без этого каждая такая команда ждёт вашего «Выполнить»)</label>
+
       <label class="row small" style="margin:8px 0"><input type="checkbox" id="sCr" ${s.critic !== false ? "checked" : ""}> Критик перед «готово»: сверка с требованиями задачи</label>
       <label class="row small" style="margin:8px 0"><input type="checkbox" id="sAt" ${s.autoTest !== false ? "checked" : ""}> Автопроверка после правок: синтаксис и тесты проекта</label>
       <label class="row small" style="margin:8px 0"><input type="checkbox" id="sLe" ${s.lessons !== false ? "checked" : ""}> Уроки после задач (lessons.md) и подсказки из них в похожих задачах</label>
       <label class="field"><span>Максимум символов результата инструмента</span><input id="sTo" type="number" value="${s.toolOutputChars || 12000}"></label>
+      <h3 style="margin:18px 0 4px;font-size:14px">Безопасность</h3>
+            <label class="field"><span>Уровень безопасности</span><select id="sSec"><option value="standard">Обычный</option><option value="strict" ${s.securityLevel === "strict" ? "selected" : ""}>Усиленный: без команд вне VM, любая SSH-команда и чужие секреты только с подтверждением/по назначению, список сейфа только в панели</option><option value="maximum" ${s.securityLevel === "maximum" ? "selected" : ""}>Максимальный: как усиленный, плюс каждый вызов инструмента проверяет Policy Engine — установка навыков, запись по SSH и секреты в командах только с подтверждением, пароли только по HTTPS, модели, MCP и подтверждения только из панели, журнал решений</option></select></label>
+      ${s.securityLevel === "maximum" ? `<button class="btn sm" id="sPol" style="margin:4px 0 8px">${icon("policy")}Журнал политики</button>` : ""}
+      <label class="row small" style="margin:8px 0"><input type="checkbox" id="sHs" ${s.hostShell ? "checked" : ""} ${(s.securityLevel || "standard") !== "standard" ? "disabled" : ""}> Команды на сервере вне VM без подтверждения (агент получит доступ к данным Mevin; без этого каждая такая команда ждёт вашего «Выполнить»)</label>
       <h3 style="margin:18px 0 4px;font-size:14px">Провайдеры моделей</h3>
       <div class="muted small">Основной сервер — поле «Модель» выше. Здесь можно добавить OpenAI, Gemini, Anthropic или любой OpenAI-совместимый сервер; их модели появятся в выборе модели в чате.</div>
       <label class="field"><span>Прокси для основного сервера (http://… или socks5://user:pass@host:port, пусто — напрямую)</span><input id="sPx" value="${esc(s.proxy || "")}"></label>
       <div id="provList"></div><button class="btn ghost" id="pAdd">${icon("add")}Добавить провайдера</button>
       <div style="margin-top:14px"><button class="btn primary" id="sS">Сохранить</button></div></div>`);
+  blockify();
   const provs = (s.providers || []).map(p => ({...p})), TYPES = {openai: "OpenAI", gemini: "Google Gemini", anthropic: "Anthropic", compat: "OpenAI-совместимый", gigacode: "GigaCode CLI"};
   const URLS = {openai: "https://api.openai.com/v1", gemini: "https://generativelanguage.googleapis.com/v1beta/openai", anthropic: "https://api.anthropic.com/v1", compat: "https://…/v1", gigacode: "не нужен"};
   const pull = () => $$("#provList [data-pi]").forEach(r => { const p = provs[+r.dataset.pi], v = k => r.querySelector(`[data-k=${k}]`);
