@@ -288,17 +288,20 @@ def skill_tools(store: Store, shell_exec) -> list:
         if not isinstance(items, list):
             continue
         for it in items[:20]:
-            if not isinstance(it, dict) or not re.fullmatch(r"[a-z0-9_]{2,40}", str(it.get("name") or "")):
+            try:
+                if not isinstance(it, dict) or not re.fullmatch(r"[a-z0-9_]{2,40}", str(it.get("name") or "")):
+                    continue
+                tname = f"skt_{sk['dir']}_{it['name']}"[:64]
+                desc = str(it.get("description") or "")[:400] or f"Инструмент навыка {sk['name']}"
+                run_cmd_tpl = str(it.get("run") or "").strip()
+                if not run_cmd_tpl:
+                    continue
+                params = it.get("parameters") if isinstance(it.get("parameters"), dict) else {}
+                props = params.get("properties") if isinstance(params.get("properties"), dict) else {}
+                required = [str(x) for x in params.get("required") or [] if isinstance(x, str) and x in props]
+                tmo = min(max(int(it.get("timeout") or 120), 1), 600)
+            except Exception:
                 continue
-            tname = f"skt_{sk['dir']}_{it['name']}"[:64]
-            desc = str(it.get("description") or "")[:400] or f"Инструмент навыка {sk['name']}"
-            run_cmd_tpl = str(it.get("run") or "").strip()
-            if not run_cmd_tpl:
-                continue
-            params = it.get("parameters") if isinstance(it.get("parameters"), dict) else {}
-            props = params.get("properties") if isinstance(params.get("properties"), dict) else {}
-            required = [str(x) for x in params.get("required") or [] if str(x) in props]
-            tmo = min(int(it.get("timeout") or 120), 600)
             pj = {k: {kk: vv for kk, vv in (v.items() if isinstance(v, dict) else []) if kk in ("type", "description", "enum")} for k, v in props.items()}
 
             async def _run(a, _tpl=run_cmd_tpl, _d=d, _dir=sk["dir"], _props=props, _tmo=tmo, _req=required):
@@ -306,19 +309,43 @@ def skill_tools(store: Store, shell_exec) -> list:
                 if missing:
                     return "Не хватает обязательных параметров: " + ", ".join(missing)
                 ws_skill = Path(".mevin-skills") / _dir
-                dst = store.workspace / ws_skill
+                root_ws = store.workspace.resolve()
+                dst = root_ws / ws_skill
+                if dst.parent.resolve() != (root_ws / ".mevin-skills").resolve() or (root_ws / ".mevin-skills").is_symlink() or dst.is_symlink():
+                    return "Ошибка: площадка инструментов навыка вне workspace — отклонено"
                 stamp = dst / ".stamp"
                 cur = str(max((x.stat().st_mtime_ns for x in _d.rglob("*") if x.is_file()), default=0))
                 if not stamp.is_file() or stamp.read_text() != cur:
                     import shutil
+                    if dst.exists() and not dst.is_dir():
+                        return "Ошибка: площадка инструментов навыка занята не каталогом — отклонено"
                     shutil.rmtree(dst, ignore_errors=True)
                     dst.mkdir(parents=True, exist_ok=True)
                     for x in _d.rglob("*"):
-                        if x.is_file() and x.stat().st_size <= 2_000_000:
+                        if x.is_file() and not x.is_symlink() and x.stat().st_size <= 2_000_000:
                             o = dst / x.relative_to(_d)
                             o.parent.mkdir(parents=True, exist_ok=True)
                             o.write_bytes(x.read_bytes())
                     stamp.write_text(cur)
+                    gi = root_ws / ".git"
+                    gd = gi if gi.is_dir() else None
+                    if gi.is_file() and not gi.is_symlink():
+                        try:
+                            line = gi.read_text("utf-8", errors="replace").strip()
+                            if line.startswith("gitdir:"):
+                                gd = Path(line[7:].strip())  # worktree: exclude живёт в общем gitdir коммитов
+                                gd = gd.parent.parent if gd.name == "worktrees" or gd.parent.name == "worktrees" else gd
+                        except OSError:
+                            gd = None
+                    ex = (gd / "info" / "exclude") if gd and gd.is_dir() else None
+                    if ex is not None and not ex.is_symlink():
+                        try:
+                            body = ex.read_text("utf-8", errors="replace") if ex.exists() else ""
+                            if ".mevin-skills" not in body:
+                                with ex.open("a") as fh:
+                                    fh.write(("\n" if body and not body.endswith("\n") else "") + ".mevin-skills/\n")
+                        except OSError:
+                            pass
                 exports = " ".join(f"export ARG_{k}={_shlex.quote(str(a[k]))}" for k in _props if k in a and re.fullmatch(r"[A-Za-z_]\w*", k))
                 cmd = (exports + "; " if exports else "") + _tpl
                 return await shell_exec({"command": cmd, "cwd": str(ws_skill), "timeout": _tmo})
@@ -802,6 +829,6 @@ T("skill_market_search", "Найти навыки (Claude skills) в магаз�
     if s.get("shellTool", True):
         tools.append(T("shell_exec", f"Выполнить команду bash на сервере. Команда стартует в рабочей папке ({store.workspace}, в машине /workspace): путь fs workspace/proj здесь — просто proj. синхронизированные папки — в $MIRAGE_FILES/<папка> (или cwd=<папка>).",
                        {"command": P("string", "Команда"), "cwd": P("string", "Папка"), "timeout": P("integer", "Секунд"), "vm": P("boolean", VM_HINT), "secrets": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Секреты в переменные окружения: {\"ИМЯ_ПЕРЕМЕННОЙ\": \"запись vault\"}. Значение ты не видишь, в выводе оно скрыто"}}, ["command"], shell_exec))
-    if s.get("skillTools", True):
+    if s.get("skillTools", True) and s.get("shellTool", True):
         tools += skill_tools(store, shell_exec)
     return tools
