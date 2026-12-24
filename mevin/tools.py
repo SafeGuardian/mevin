@@ -267,6 +267,66 @@ HOST_DENIED = ("Ошибка: команды на сервере вне VM бе�
                "Выполни в VM (vm=true) или попроси пользователя включить.")
 
 
+def skill_tools(store: Store, shell_exec) -> list:
+    """Инструменты из навыков: tools.json в папке навыка — {"tools": [{name, description, parameters, run, timeout}]}.
+    Команда run выполняется в машине (VM) в папке навыка, аргументы — в переменных ARG_<параметр>."""
+    import json as _json
+    import shlex as _shlex
+    out = []
+    for sk in store.skills():
+        if not sk.get("enabled", True):
+            continue
+        d = store.skills_dir / sk["dir"]
+        mf = d / "tools.json"
+        if not mf.is_file():
+            continue
+        try:
+            spec = _json.loads(mf.read_text("utf-8", errors="replace"))
+        except Exception:
+            continue
+        items = spec.get("tools") if isinstance(spec, dict) else None
+        if not isinstance(items, list):
+            continue
+        for it in items[:20]:
+            if not isinstance(it, dict) or not re.fullmatch(r"[a-z0-9_]{2,40}", str(it.get("name") or "")):
+                continue
+            tname = f"skt_{sk['dir']}_{it['name']}"[:64]
+            desc = str(it.get("description") or "")[:400] or f"Инструмент навыка {sk['name']}"
+            run_cmd_tpl = str(it.get("run") or "").strip()
+            if not run_cmd_tpl:
+                continue
+            params = it.get("parameters") if isinstance(it.get("parameters"), dict) else {}
+            props = params.get("properties") if isinstance(params.get("properties"), dict) else {}
+            required = [str(x) for x in params.get("required") or [] if str(x) in props]
+            tmo = min(int(it.get("timeout") or 120), 600)
+            pj = {k: {kk: vv for kk, vv in (v.items() if isinstance(v, dict) else []) if kk in ("type", "description", "enum")} for k, v in props.items()}
+
+            async def _run(a, _tpl=run_cmd_tpl, _d=d, _dir=sk["dir"], _props=props, _tmo=tmo, _req=required):
+                missing = [k for k in _req if a.get(k) in (None, "")]
+                if missing:
+                    return "Не хватает обязательных параметров: " + ", ".join(missing)
+                ws_skill = Path(".mevin-skills") / _dir
+                dst = store.workspace / ws_skill
+                stamp = dst / ".stamp"
+                cur = str(max((x.stat().st_mtime_ns for x in _d.rglob("*") if x.is_file()), default=0))
+                if not stamp.is_file() or stamp.read_text() != cur:
+                    import shutil
+                    shutil.rmtree(dst, ignore_errors=True)
+                    dst.mkdir(parents=True, exist_ok=True)
+                    for x in _d.rglob("*"):
+                        if x.is_file() and x.stat().st_size <= 2_000_000:
+                            o = dst / x.relative_to(_d)
+                            o.parent.mkdir(parents=True, exist_ok=True)
+                            o.write_bytes(x.read_bytes())
+                    stamp.write_text(cur)
+                exports = " ".join(f"export ARG_{k}={_shlex.quote(str(a[k]))}" for k in _props if k in a and re.fullmatch(r"[A-Za-z_]\w*", k))
+                cmd = (exports + "; " if exports else "") + _tpl
+                return await shell_exec({"command": cmd, "cwd": str(ws_skill), "timeout": _tmo})
+
+            out.append(make_tool(tname, desc + f" (навык {sk['name']})", pj, required, _run))
+    return out
+
+
 def build_tools(store: Store, vault=None, confirm=None) -> list:
     """vault: what this agent may use (a bot's ScopedVault); confirm(kind, target, command, cwd): ask the user before a command outside the VM."""
     s = store.settings()
@@ -376,7 +436,9 @@ def build_tools(store: Store, vault=None, confirm=None) -> list:
             if sk["name"] == a["name"] or sk["dir"] == a["name"]:
                 d = store.skills_dir / sk["dir"]
                 extra = [str(p.relative_to(d)) for p in d.rglob("*") if p.is_file() and p.name != "SKILL.md"]
-                return sk["body"] + (("\n\nФайлы навыка (читай через skill_load с file): " + ", ".join(extra)) if extra else "") if not a.get("file") else (d / safe_rel(a["file"])).read_text("utf-8", errors="replace")[:60000]
+                has_t = (d / "tools.json").is_file()
+                note = "\n\nУ навыка есть инструменты (tools.json): они уже доступны как инструменты skt_" + sk["dir"] + "_*." if has_t else ""
+                return sk["body"] + note + (("\n\nФайлы навыка (читай через skill_load с file): " + ", ".join(extra)) if extra else "") if not a.get("file") else (d / safe_rel(a["file"])).read_text("utf-8", errors="replace")[:60000]
         return "Навык не найден"
 
     async def skill_search(a):
@@ -740,4 +802,6 @@ T("skill_market_search", "Найти навыки (Claude skills) в магаз�
     if s.get("shellTool", True):
         tools.append(T("shell_exec", f"Выполнить команду bash на сервере. Команда стартует в рабочей папке ({store.workspace}, в машине /workspace): путь fs workspace/proj здесь — просто proj. синхронизированные папки — в $MIRAGE_FILES/<папка> (или cwd=<папка>).",
                        {"command": P("string", "Команда"), "cwd": P("string", "Папка"), "timeout": P("integer", "Секунд"), "vm": P("boolean", VM_HINT), "secrets": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Секреты в переменные окружения: {\"ИМЯ_ПЕРЕМЕННОЙ\": \"запись vault\"}. Значение ты не видишь, в выводе оно скрыто"}}, ["command"], shell_exec))
+    if s.get("skillTools", True):
+        tools += skill_tools(store, shell_exec)
     return tools

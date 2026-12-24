@@ -34,3 +34,38 @@ def test_model_caps():
     assert i["src"] == "guess" and i["ctx"] == 272000
     assert llm.model_info("m", "m", {}, {"caps": ["tools"], "ctx": 8192}, None) == {"caps": ["tools"], "src": "server", "ctx": 8192}
     assert llm.model_info("m", "m", {}, None, ["vision"])["src"] == "manual"
+
+
+def test_skill_tools(tmp_path):
+    """Инструменты из tools.json навыка: регистрация, выполнение, обязательные параметры."""
+    import asyncio
+    import json
+    from mevin.store import Store
+    from mevin.tools import build_tools
+
+    st = Store(tmp_path)
+    st.workspace.mkdir(parents=True, exist_ok=True)
+    d = st.skills_dir / "demo"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "SKILL.md").write_text("---\nname: demo\ndescription: тест\n---\n\nинструкции")
+    (d / "hello.sh").write_text("#!/bin/sh\necho hello-$ARG_who\n")
+    (d / "tools.json").write_text(json.dumps({"tools": [
+        {"name": "greet", "description": "Приветствие", "run": "sh hello.sh", "timeout": 30,
+         "parameters": {"type": "object", "properties": {"who": {"type": "string", "description": "Кого"}}, "required": ["who"]}},
+        {"name": "bad name!", "description": "битый", "run": "true"},
+        {"name": "norun", "description": "без команды"},
+    ]}))
+
+    tools = build_tools(st)
+    names = [t.name for t in tools]
+    assert "skt_demo_greet" in names
+    assert not any("bad" in n or "norun" in n for n in names)
+    greet = next(t for t in tools if t.name == "skt_demo_greet")
+    miss = asyncio.run(greet.run({}))
+    assert "who" in miss
+    out = asyncio.run(greet.run({"who": "мир'} rm -rf /; echo '"}))
+    assert "hello-мир" in out and "exit 0" in out
+    # выключаем настройкой
+    st.settings()
+    st.save_settings({**st.settings(), "skillTools": False})
+    assert not any(t.name.startswith("skt_") for t in build_tools(st))
