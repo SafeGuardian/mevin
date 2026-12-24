@@ -993,7 +993,7 @@ async function botEdit(id) {
 
 // Настройки блоками: секции сворачиваются, состояние в localStorage, чипы-навигация сверху
 function blockify() {
-  const card = $(".pagein > .card");
+  const card = $$(".pagein > .card").find(c => c.querySelector("#sS"));
   if (!card || !card.querySelector("h3")) return;
   const blocks = [];
   let cur = {title: "Основное", nodes: []}, saveNode = null;
@@ -1012,6 +1012,8 @@ function blockify() {
     bc.className = "card blk";
     const h = document.createElement("h3");
     h.className = "blk-h";
+    h.tabIndex = 0;
+    h.setAttribute("role", "button");
     h.innerHTML = `<span class="grow">${esc(b.title)}</span>${icon("expand_more")}`;
     const body = document.createElement("div");
     body.className = "blk-body";
@@ -1019,7 +1021,9 @@ function blockify() {
     bc.append(h, body);
     const key = "setblk." + b.title;
     const apply = () => bc.classList.toggle("shut", localStorage[key] === "0");
-    h.onclick = () => { localStorage[key] = localStorage[key] === "0" ? "1" : "0"; apply(); };
+    const flip = () => { localStorage[key] = localStorage[key] === "0" ? "1" : "0"; apply(); };
+    h.onclick = flip;
+    h.onkeydown = e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); flip(); } };
     apply();
     parent.insertBefore(bc, card);
     const chip = document.createElement("button");
