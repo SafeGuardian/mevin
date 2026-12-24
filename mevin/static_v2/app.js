@@ -1020,7 +1020,7 @@ function blockify() {
     b.nodes.forEach(n => body.appendChild(n));
     bc.append(h, body);
     const key = "setblk." + b.title;
-    const apply = () => bc.classList.toggle("shut", localStorage[key] === "0");
+    const apply = () => { const shut = localStorage[key] === "0"; bc.classList.toggle("shut", shut); h.setAttribute("aria-expanded", shut ? "false" : "true"); };
     const flip = () => { localStorage[key] = localStorage[key] === "0" ? "1" : "0"; apply(); };
     h.onclick = flip;
     h.onkeydown = e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); flip(); } };
