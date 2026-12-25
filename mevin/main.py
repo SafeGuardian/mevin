@@ -119,6 +119,10 @@ def protected_control_plane():
     return maximum(store) or any(runner.engines.on(m) for m in ("permissions","data_policy","providers","workflows"))
 
 
+def sync_providers_to_devices() -> bool:
+    return bool(store.settings().get("syncProvidersToDevices"))
+
+
 def panel_only(who: str, what: str):
     """Sensitive configuration is panel-only when a security/automation engine relies on it."""
     if who != "admin" and protected_control_plane():
@@ -238,6 +242,7 @@ def _keep_server_settings(cur: dict, pushed: dict) -> dict:
 @app.post("/api/sync")
 def sync(body: dict = Body(...), who: str = Depends(auth)):
     locked = who != "admin" and protected_control_plane()
+    hide_settings = locked and not sync_providers_to_devices()
     since = int(body.get("since", 0))
     pushed = set()
     for c in body.get("chats", []):
@@ -270,7 +275,7 @@ def sync(body: dict = Body(...), who: str = Depends(auth)):
         with store.lock:  # a panel save between the read and the write must not be undone
             cur = store.settings()
             kept = _keep_server_settings(cur, body["settings"]["value"])
-            if locked:
+            if hide_settings:
                 kept = {**{k: v for k, v in kept.items() if k not in SENSITIVE_SETTINGS}, **{k: cur[k] for k in SENSITIVE_SETTINGS if k in cur}}
             store.save_settings(kept, body["settings"]["updatedAt"])
         if kept == body["settings"]["value"]:  # otherwise the device gets the merged copy back
@@ -311,7 +316,7 @@ def sync(body: dict = Body(...), who: str = Depends(auth)):
             out["skills"].append({"dir": row["key"], "deleted": True, "updatedAt": row["updated_at"]} if row["deleted"] or not sk else
                                  {"dir": row["key"], "files": store.skill_files(row["key"]), "enabled": sk["enabled"], "updatedAt": row["updated_at"]})
         elif row["kind"] == "settings":
-            out["settings"] = {"value": {k: v for k, v in store.settings().items() if k not in ("optionalEngines", "skillGitRepos") and not (locked and k in SENSITIVE_SETTINGS)}, "updatedAt": row["updated_at"]}
+            out["settings"] = {"value": {k: v for k, v in store.settings().items() if k not in ("optionalEngines", "skillGitRepos") and not (hide_settings and k in SENSITIVE_SETTINGS)}, "updatedAt": row["updated_at"]}
         elif row["kind"] == "mcp" and not locked:
             out["mcp"] = {"value": store.mcp(), "updatedAt": row["updated_at"]}
         if budget:
@@ -379,8 +384,13 @@ def security(body: dict = Body(...), _: str = Depends(admin)):
     store.set_protected("securityLevel", level)
     if "hostShell" in body or level != "standard":
         store.set_protected("hostShell", bool(body.get("hostShell")) and level == "standard")
+    if "syncProvidersToDevices" in body:
+        store.set_protected("syncProvidersToDevices", bool(body.get("syncProvidersToDevices")))
     s = store.settings()
-    return {"securityLevel": s.get("securityLevel"), "hostShell": bool(s.get("hostShell"))}
+    out = {"securityLevel": s.get("securityLevel"), "hostShell": bool(s.get("hostShell"))}
+    if "syncProvidersToDevices" in body or s.get("syncProvidersToDevices"):
+        out["syncProvidersToDevices"] = bool(s.get("syncProvidersToDevices"))
+    return out
 
 
 @app.put("/api/vault/{eid}")
@@ -1289,13 +1299,13 @@ def usage_get(_: str = Depends(auth)):
 @app.get("/api/settings")
 def settings_get(who: str = Depends(auth)):
     s = store.settings()
-    hide = ("skillGitRepos", "optionalEngines", *(SENSITIVE_SETTINGS if protected_control_plane() else ()))
+    hide = ("skillGitRepos", "optionalEngines", *(SENSITIVE_SETTINGS if protected_control_plane() and not sync_providers_to_devices() else ()))
     return s if who == "admin" else {k: v for k, v in s.items() if k not in hide}  # vault entry names (and at maximum, model keys) stay in the panel
 
 
 @app.put("/api/settings")
 def settings_put(body: dict = Body(...), who: str = Depends(auth)):
-    if who != "admin" and protected_control_plane():
+    if who != "admin" and protected_control_plane() and not sync_providers_to_devices():
         cur = store.settings()
         if any(k in body and body[k] != cur.get(k) for k in SENSITIVE_SETTINGS):
             panel_only(who, "модели, их ключи и профили агентов")

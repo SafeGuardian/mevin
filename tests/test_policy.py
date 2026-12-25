@@ -110,6 +110,43 @@ def test_device_token_at_maximum(client):  # noqa: F811
     assert client.post(f"/api/inbox/{it['id']}/answer", json={"answer": "Разрешить"}, headers=h).status_code == 403
 
 
+def test_sync_providers_to_devices_toggle(client):  # noqa: F811
+    h = pair(client)
+    client.cookies.clear()
+    assert client.post("/api/login", json={"password": "pw"}).status_code == 200
+    prov = [{"id": "p1", "name": "OpenAI", "type": "openai", "baseUrl": "https://api.openai.com/v1", "apiKey": "sk-test-prov", "models": ["gpt-4o"], "enabled": True}]
+    assert client.put("/api/settings", json={"apiKey": "sk-test-main", "providers": prov}).status_code == 200
+    assert client.put("/api/settings/security", json={"level": "maximum"}).status_code == 200
+    client.cookies.clear()
+
+    # Paired device cannot enable the protected toggle itself.
+    assert client.put("/api/settings/security", json={"syncProvidersToDevices": True}, headers=h).status_code == 403
+    assert client.put("/api/settings", json={"syncProvidersToDevices": True}, headers=h).status_code == 200
+    assert not main.store.settings().get("syncProvidersToDevices")
+    assert "providers" not in client.get("/api/settings", headers=h).json()
+
+    # Admin enables provider/key sync to paired devices while keeping maximum protection on MCP/audit.
+    assert client.post("/api/login", json={"password": "pw"}).status_code == 200
+    res = client.put("/api/settings/security", json={"level": "maximum", "syncProvidersToDevices": True}).json()
+    assert res == {"securityLevel": "maximum", "hostShell": False, "syncProvidersToDevices": True}
+    client.cookies.clear()
+
+    got = client.get("/api/settings", headers=h).json()
+    assert got["apiKey"] == "sk-test-main"
+    assert got["providers"][0]["apiKey"] == "sk-test-prov"
+
+    synced = client.post("/api/sync", json={"since": 0}, headers=h).json()
+    assert synced["settings"]["value"]["providers"][0]["apiKey"] == "sk-test-prov"
+    assert synced["mcp"] is None
+    assert client.get("/api/policy/audit", headers=h).status_code == 403
+
+    # Device can also push a provider update via /api/sync when toggle is enabled.
+    p2 = {"id": "p2", "name": "Anthropic", "type": "anthropic", "apiKey": "sk-ant-test", "models": [], "enabled": True}
+    client.post("/api/sync", json={"since": 0, "settings": {"value": {"providers": [p2]}, "updatedAt": 2**41}}, headers=h)
+    ids = {p["id"]: p["apiKey"] for p in main.store.settings()["providers"]}
+    assert ids["p1"] == "sk-test-prov" and ids["p2"] == "sk-ant-test"
+
+
 def test_default_deny_and_registry(tmp_path):
     from mevin.agent import AskUser, Delegate, agent_memory_tool
     from mevin.bots import bot_tools
