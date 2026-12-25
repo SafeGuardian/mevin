@@ -14,7 +14,7 @@ from pathlib import Path
 
 from . import config
 
-PROTECTED = ("avatarPath", "onboarded", "hostShell", "securityLevel", "skillGitRepos", "optionalEngines")
+PROTECTED = ("avatarPath", "onboarded", "hostShell", "securityLevel", "skillGitRepos", "optionalEngines", "syncProvidersToDevices")
 DEFAULT_SETTINGS = {
     "baseUrl": "", "apiKey": "", "model": "", "temperature": None,
     "reasoningEffort": "auto", "maxSteps": 30, "maxRunMinutes": 120, "contextChars": 60000, "contextAuto": True, "autoCompress": True,
