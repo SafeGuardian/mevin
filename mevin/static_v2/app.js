@@ -478,7 +478,7 @@ function feedHtml(c) {
       else if (m.streaming && !r) h += `<div class="row dim small"><span class="spin"></span><span class="shimmer">${esc(m.notice || "Думает…")}</span></div>`;
       if (m.truncated && !m.streaming) h += `<div class="row dim small">Ответ оборван на лимите длины генерации</div>`;
       if (m.verification === "UNVERIFIED" && !m.streaming) h += `<div class="row dim small">Итог не проверен автоматически${m.verifyNote ? ": " + esc(m.verifyNote) : ""}</div>`;
-      if (m.perf && !m.streaming && S.settings.inferenceController) h += `<div class="row dim small" title="Время до первого токена, скорость чтения промпта и генерации, токены из кеша">${perfLine(m)}</div>`;
+      if (m.perf && !m.streaming && (S.settings.inferenceController || S.settings.prefixPin)) h += `<div class="row dim small" title="Время до первого токена, скорость чтения промпта и генерации, токены из кеша">${perfLine(m)}</div>`;
       if (m.escalated) h = `<div class="qtag">${icon("upgrade")}Шаг выполнила ${esc(m.escalated)}: агент застрял</div>` + h;
       out.push(`<div class="msg a"><div class="av">${esc((m.author || agentName())[0])}</div><div class="abody">${agentHead(m)}${h}</div></div>`);
     } else if (m.role === "tool") {
@@ -510,6 +510,7 @@ function perfLine(m) {
   if (p.prefill_tps) x.push(`чтение ${Math.round(p.prefill_tps)} ток/с (${p.prefill_n})`);
   if (p.decode_tps) x.push(`генерация ${Math.round(p.decode_tps)} ток/с`);
   if (p.cached != null) x.push(`кеш ${p.cached}`);
+  if (p.pin) x.push(`pin ${p.pin_hit ? "hit" : "miss"}`);
   if (m.effort) x.push(`размышления: ${m.effort}${m.thinkBudget ? " ≤" + m.thinkBudget : ""}${m.thinkWhy ? " — " + esc(m.thinkWhy) : ""}`);
   if (p.think_n != null || p.think_ms != null) x.push(`думал ${p.think_n != null ? (p.think_est ? "≈" : "") + p.think_n + " ток" : ""}${p.think_ms != null ? " за " + (p.think_ms / 1000).toFixed(1) + " с" : ""}${p.think_cut ? " (остановлены по времени)" : ""}${m.thinkBudget && !p.think_cut && p.think_n > m.thinkBudget * 1.5 + 256 ? " (API не соблюдает бюджет)" : ""}`);
   return x.join(" · ");
@@ -517,8 +518,8 @@ function perfLine(m) {
 function usageCard(u) {
   const days = Object.keys(u || {}).sort().reverse().slice(0, 14);
   if (!days.length) return "";
-  const tot = {}; days.forEach(d => Object.entries(u[d]).forEach(([m, r]) => { const t = tot[m] = tot[m] || {in: 0, out: 0, calls: 0, est: 0}; ["in", "out", "calls", "est", "perf_n", "ttft_ms", "cached", "pf_tok", "pf_ms", "dec_tok", "dec_ms"].forEach(k => t[k] = (t[k] || 0) + (r[k] || 0)); }));
-  const sp = r => r.perf_n ? `${(r.ttft_ms / r.perf_n / 1000).toFixed(1)} с · ${r.pf_ms ? Math.round(r.pf_tok / r.pf_ms * 1000) : "—"} / ${r.dec_ms ? Math.round(r.dec_tok / r.dec_ms * 1000) : "—"} ток/с · кеш ${r.in ? Math.round(r.cached / r.in * 100) : 0}%` : "";
+  const tot = {}; days.forEach(d => Object.entries(u[d]).forEach(([m, r]) => { const t = tot[m] = tot[m] || {in: 0, out: 0, calls: 0, est: 0}; ["in", "out", "calls", "est", "perf_n", "ttft_ms", "cached", "pf_tok", "pf_ms", "dec_tok", "dec_ms", "pin_requests", "pin_hits", "pin_cached"].forEach(k => t[k] = (t[k] || 0) + (r[k] || 0)); }));
+  const sp = r => (r.perf_n ? `${(r.ttft_ms / r.perf_n / 1000).toFixed(1)} с · ${r.pf_ms ? Math.round(r.pf_tok / r.pf_ms * 1000) : "—"} / ${r.dec_ms ? Math.round(r.dec_tok / r.dec_ms * 1000) : "—"} ток/с · кеш ${r.in ? Math.round(r.cached / r.in * 100) : 0}%` : "") + (r.pin_requests ? ` · pin ${Math.round(r.pin_hits / r.pin_requests * 100)}% (${tk(r.pin_cached)})` : "");
   const rows = Object.entries(tot).sort((a, b) => (b[1].in + b[1].out) - (a[1].in + a[1].out)).map(([m, r]) => `<tr><td>${esc(m)}</td><td>${tk(r.in)}</td><td>${tk(r.out)}</td><td>${r.calls}${r.est ? ` <span class="dim" title="Провайдер не прислал счётчик: ${r.est} запросов оценены по длине текста">~</span>` : ""}</td><td class="dim" title="TTFT в среднем · чтение / генерация · доля входа из кеша">${sp(r)}</td></tr>`).join("");
   const byDay = days.map(d => { const v = Object.values(u[d]).reduce((s, r) => s + r.in + r.out, 0); return `<span class="small dim">${d.slice(5)}: ${tk(v)}</span>`; }).join(" · ");
   return `<div class="card"><h3 style="margin:0 0 6px;font-size:14px">Расход токенов за ${days.length} дн.</h3><table class="small" style="width:100%"><tr class="dim"><td>Модель</td><td>Вход</td><td>Выход</td><td>Запросов</td><td>Скорость</td></tr>${rows}</table><div style="margin-top:6px">${byDay}</div></div>`;
@@ -1050,6 +1051,7 @@ async function settingsPage() {
       <label class="row small" style="margin:8px 0"><input type="checkbox" id="sT" ${s.sessionTools !== false ? "checked" : ""}> Инструменты v2: ожидание, wait, план, терминалы, git, плейбуки</label>
       <label class="row small" style="margin:8px 0"><input type="checkbox" id="sSkt" ${s.skillTools !== false ? "checked" : ""}> Инструменты из навыков: если у навыка есть tools.json, его функции становятся инструментами агента</label>
       <label class="row small" style="margin:8px 0"><input type="checkbox" id="sA" ${s.autoCompress ? "checked" : ""}> Авто-сжатие контекста</label>
+      <label class="row small" style="margin:8px 0"><input type="checkbox" id="sPp" ${s.prefixPin ? "checked" : ""}> Strata prefix pin: закреплять общий системный префикс для модели с возможностью <span class="mono">prefix</span> (KV reuse между чатами)</label>
       <h3 style="margin:18px 0 4px;font-size:14px">Помощь слабой модели</h3>
       <label class="field"><span>Модель-планировщик и критик (пусто — основная модель; например qwen3-coder:30b)</span><input id="sPl" list="mlist" value="${esc(s.plannerModel || "")}"></label>
       <label class="field"><span>Запасная модель, если основная недоступна (любой провайдер; пусто — без запасной)</span><input id="sFb" list="mlist" value="${esc(s.fallbackModel || "")}"></label>
@@ -1083,7 +1085,7 @@ async function settingsPage() {
       <label class="field"><span>Telegram: id пользователей, которым можно писать боту (через пробел). Токен бота — запись «telegram» в сейфе</span><input id="sTg" value="${esc(s.telegramAllowed || "")}"></label>
 <h3 style="margin:18px 0 4px;font-size:14px">Макросы и возможности</h3>
             <label class="field"><span>Команды «/» — по одной в строке: /имя = текст ({args} — что написано после команды)</span><textarea id="sMac" style="min-height:90px;font-family:var(--mono);font-size:12.5px">${esc((s.macros || []).map(m => `/${m.name.replace(/^\//, "")} = ${m.text.replace(/\n/g, "\\n")}`).join("\n"))}</textarea></label>
-      <label class="field"><span>Возможности моделей вручную — по одной в строке: модель = thinking, tools, vision, search, audio</span><textarea id="sCaps" style="min-height:60px;font-family:var(--mono);font-size:12.5px">${esc(Object.entries(s.modelCaps || {}).map(([k, v]) => `${k} = ${v.join(", ")}`).join("\n"))}</textarea></label>
+      <label class="field"><span>Возможности моделей вручную — по одной в строке: модель = thinking, tools, vision, search, audio, prefix</span><textarea id="sCaps" style="min-height:60px;font-family:var(--mono);font-size:12.5px">${esc(Object.entries(s.modelCaps || {}).map(([k, v]) => `${k} = ${v.join(", ")}`).join("\n"))}</textarea></label>
 <h3 style="margin:18px 0 4px;font-size:14px">Поведение агента</h3>
             <label class="field"><span>Публичный адрес для сайтов агента (site_publish)</span><input id="sPu" value="${esc(s.publicUrl || "")}" placeholder="https://devin.sf-family.ru"></label>
       <label class="field"><span>Бюджет памяти и знаний в промпте (символов на файл)</span><input id="sMem" type="number" value="${s.memoryChars || 6000}"></label>
@@ -1148,7 +1150,7 @@ async function settingsPage() {
     dialog(`<h3>Журнал политики</h3>${chain}<div style="max-height:60vh;overflow:auto">${log.map(r => `<div class="small" style="padding:4px 0;border-bottom:1px solid var(--line)"><b>${esc(EF[r.effect] || r.effect)}</b> · ${esc(r.tool)} · ${new Date(r.t).toLocaleString("ru-RU")}${r.rule ? ` · ${esc(r.rule)}` : ""}<div class="dim ell">${esc(JSON.stringify(r.args))}</div></div>`).join("") || '<div class="dim">Пока пусто</div>'}</div><div class="row" style="justify-content:flex-end;margin-top:10px"><button class="btn" onclick="closeDialog()">Закрыть</button></div>`);
   };
   $("#sS").onclick = async () => { await api("/api/settings/security", {method: "PUT", body: {level: $("#sSec").value, hostShell: $("#sHs").checked}}).catch(e => toast(e.message)); S.settings = await api("/api/settings", {method: "PUT", body: {...s, model: $("#sM").value.trim(), contextChars: +$("#sC").value || 60000, vmLimits: {...(s.vmLimits || {}), memMb: +$("#vM").value || 3072, diskGb: +$("#vD").value || 6, procs: +$("#vP").value || 1024}, maxSteps: +$("#sSt").value || 30, agentName: $("#sN").value.trim() || s.agentName, sessionTools: $("#sT").checked, skillTools: $("#sSkt").checked, contextAuto: $("#sCa").checked, autoCompress: $("#sA").checked,
-    plannerModel: $("#sPl").value.trim(), fallbackModel: $("#sFb").value.trim(), visionModel: $("#sVm").value.trim(), ultraModel: $("#sUl").value.trim(), defaultMode: $("#sDm").value, diffReview: $("#sDr").checked, skillHints: $("#sSh").checked, inferenceController: $("#sIc").checked, fastModel: $("#sFm").value.trim(),
+    plannerModel: $("#sPl").value.trim(), fallbackModel: $("#sFb").value.trim(), visionModel: $("#sVm").value.trim(), ultraModel: $("#sUl").value.trim(), defaultMode: $("#sDm").value, diffReview: $("#sDr").checked, skillHints: $("#sSh").checked, inferenceController: $("#sIc").checked, fastModel: $("#sFm").value.trim(), prefixPin: $("#sPp").checked,
     thinkLevels: $("#sTl").value.split(/[\s,;]+/).map(Number).filter(x => x > 0), thinkStart: +$("#sTst").value || 1024, thinkMin: +$("#sTmn").value || 256, thinkMax: +$("#sTm").value || 4096,
     thinkMaxSec: +$("#sTsec").value || 0, thinkHardSec: +$("#sThs").value || 0, thinkNoProgressSteps: +$("#sTnp").value || 5, thinkEscalateAfter: +$("#sTea").value || 2, thinkArchFiles: +$("#sTaf").value || 4,
     escalateModel: $("#sTem").value.trim(), thinkBudgetParam: $("#sTbp").value.trim(), publicUrl: $("#sPu").value.trim(),

@@ -23,7 +23,8 @@ DEFAULT_SETTINGS = {
     "llmConcurrency": 2, "autoMemory": True, "agents": [], "groupTurns": 6, "browserTool": True, "sshTool": True,
     "scheduleTool": True, "fallbackModel": "", "fallbackBaseUrl": "", "fallbackApiKey": "",
     "plannerModel": "", "toolSelect": True, "critic": True, "autoTest": True, "memoryChars": 6000, "lessons": True, "toolOutputChars": 12000,
-    "proxy": "", "providers": [], "inferenceController": False, "fastModel": "", "skillSources": ["anthropics/skills", "anthropics/claude-plugins-official"],
+    "proxy": "", "providers": [], "inferenceController": False, "fastModel": "", "prefixPin": False,
+    "skillSources": ["anthropics/skills", "anthropics/claude-plugins-official"],
 }
 BUILTIN_KB = [
     {"name": "persona.md", "description": "Роль, стиль общения, тон", "inPrompt": True, "builtin": True},
@@ -262,6 +263,10 @@ class Store:
                 r["ttft_ms"] = r.get("ttft_ms", 0) + pf["ttft_ms"]
             if pf.get("cached") is not None:
                 r["cached"] = r.get("cached", 0) + pf["cached"]
+            if pf.get("pin"):
+                r["pin_requests"] = r.get("pin_requests", 0) + 1
+                r["pin_hits"] = r.get("pin_hits", 0) + (1 if pf.get("pin_hit") else 0)
+                r["pin_cached"] = r.get("pin_cached", 0) + int(pf.get("pin_cached") or 0)
             if pf.get("prefill_n", 0) >= 256:  # short prompts say little about prefill speed
                 r["pf_tok"] = r.get("pf_tok", 0) + pf["prefill_n"]; r["pf_ms"] = r.get("pf_ms", 0) + pf["prefill_ms"]
                 e = r.setdefault("pf", {}).setdefault(endpoint, [0, 0])
