@@ -187,3 +187,67 @@ def test_ttft_skips_role_chunk(monkeypatch):
     monkeypatch.setattr(llm, "client", lambda s, t: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
     r = asyncio.run(llm.chat({"baseUrl": "http://x/v1", "model": "m"}, [{"role": "user", "content": "q"}], [], None, None))
     assert r["perf"]["ttft_ms"] is None
+
+
+def test_prefix_pin_spec_is_opt_in_and_model_scoped():
+    s = {"model": "p|m", "prefixPin": True, "modelCaps": {"p|m": ["tools", "prefix"]}}
+    assert llm.prefix_pin_spec(s) == {"messages": 1}
+    assert llm.with_prefix_pin(s)["_strataPrefix"] == {"messages": 1}
+    assert llm.with_prefix_pin(s, service=True)["_strataPrefix"] is None
+    assert llm.prefix_pin_spec({**s, "prefixPin": False}) is None
+    assert llm.prefix_pin_spec({**s, "model": "p|other"}) is None
+    assert llm.prefix_pin_spec({**s, "modelCaps": {"p|m": ["tools"]}}) is None
+
+
+def test_prefix_pin_body_and_cache_telemetry(monkeypatch):
+    bodies = []
+
+    def handler(req):
+        bodies.append(json.loads(req.content))
+        chunks = [
+            {"choices": [{"delta": {"content": "ok"}}]},
+            {"choices": [{"delta": {}, "finish_reason": "stop"}]},
+            {"choices": [], "usage": {"prompt_tokens": 1000, "completion_tokens": 2,
+                                      "prompt_tokens_details": {"cached_tokens": 640}},
+             "timings": {"prompt_n": 360, "prompt_ms": 900.0, "predicted_n": 2, "predicted_ms": 80.0}},
+        ]
+        body = "".join(f"data: {json.dumps(c)}\n\n" for c in chunks) + "data: [DONE]\n\n"
+        return httpx.Response(200, text=body, headers={"content-type": "text/event-stream"})
+
+    monkeypatch.setattr(llm, "client", lambda s, t: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    base = {"baseUrl": "http://x/v1", "model": "p|m", "prefixPin": True, "modelCaps": {"p|m": ["prefix"]},
+            "providers": [{"id": "p", "type": "compat", "baseUrl": "http://x/v1"}]}
+    r = asyncio.run(llm.chat(llm.with_prefix_pin(base), [{"role": "system", "content": "S"}, {"role": "user", "content": "q"}], []))
+    assert bodies[-1]["strata_prefix"] == {"messages": 1}
+    assert r["perf"]["cached"] == 640 and r["perf"]["pin"] is True and r["perf"]["pin_hit"] is True and r["perf"]["pin_cached"] == 640
+    assert r["perf"]["prefill_n"] == 360 and r["perf"]["ttft_ms"] is not None
+    asyncio.run(llm.chat(base, [{"role": "user", "content": "q"}], []))
+    assert "strata_prefix" not in bodies[-1]
+
+
+def test_pin_usage_aggregates(tmp_path):
+    st = Store(tmp_path)
+    perf = {"pin": True, "pin_hit": True, "pin_cached": 640, "cached": 640}
+    st.add_usage("m", {"in": 1000, "out": 2}, perf, "m@http://x/v1")
+    row = next(iter(st.usage().values()))["m"]
+    assert (row["pin_requests"], row["pin_hits"], row["pin_cached"]) == (1, 1, 640)
+    from mevin import agent
+    c = {}
+    agent.add_chat_usage(c, {"in": 1000, "out": 2}, perf)
+    assert (c["usage"]["pin_requests"], c["usage"]["pin_hits"], c["usage"]["pin_cached"]) == (1, 1, 640)
+
+
+def test_runner_marks_only_agent_steps_for_prefix_pin(tmp_path, monkeypatch):
+    from mevin.agent import Runner
+    seen = []
+
+    async def fake(self, s, messages, specs, on_delta, notice_cb, effort, retry):
+        seen.append(s.get("_strataPrefix"))
+        return {"content": "ok"}
+
+    monkeypatch.setattr(Runner, "_llm_try", fake)
+    r = Runner(Store(tmp_path / "store"))
+    s = {"model": "p|m", "prefixPin": True, "modelCaps": {"p|m": ["prefix"]}}
+    asyncio.run(r._llm(dict(s), [], [], None, service=False))
+    asyncio.run(r._llm(dict(s), [], [], None, service=True))
+    assert seen == [{"messages": 1}, None]

@@ -68,6 +68,7 @@ How a run recovers and stops:
 | `llmConcurrency` (2) | Shared model-call concurrency |
 | `subagents` (off by default) | Enable task delegation |
 | `inferenceController` (off by default) | Adaptive inference and optional model routing |
+| `prefixPin` (off by default) | Send Strata's shared-prefix pin marker for models manually marked `prefix`; agent chat calls only |
 | `fastModel` | Optional model for service jobs, not the primary task |
 | `thinkStart` / `thinkMin` / `thinkMax` | Default reasoning budgets: 1024 / 256 / 4096 tokens |
 | `thinkMaxSec` / `thinkHardSec` | Default reasoning target / streaming cutoff: 60 / 90 seconds |

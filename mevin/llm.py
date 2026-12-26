@@ -181,6 +181,19 @@ def has_cap(s: dict, cap: str) -> bool:
     return isinstance(over, list) and cap in over
 
 
+def prefix_pin_spec(s: dict) -> dict | None:
+    """Strata's shared-prefix marker for an agent step: the stable leading system message.
+    Opt-in (settings.prefixPin) and only for a model explicitly marked "prefix" in modelCaps."""
+    if s.get("prefixPin") is not True or not has_cap(s, "prefix"):
+        return None
+    return {"messages": 1}
+
+
+def with_prefix_pin(s: dict, service: bool = False) -> dict:
+    """Attach the internal request marker; service jobs never pin their own one-off prompts."""
+    return {**s, "_strataPrefix": None if service else prefix_pin_spec(s)}
+
+
 def has_vision(s: dict) -> bool:
     """Whether the chat's model takes images: manual modelCaps, then Ollama's /api/show, then a guess by name."""
     full = s.get("model") or ""
@@ -231,6 +244,9 @@ async def chat(settings: dict, messages: list, tools: list, on_delta=None, reaso
         body["stream_options"] = {"include_usage": True}
     if settings.get("_json") and not tools:
         body["response_format"] = {"type": "json_object"}
+    pin = settings.get("_strataPrefix")
+    if native and isinstance(pin, dict) and pin:
+        body["strata_prefix"] = pin
     headers = {"Accept": "text/event-stream", **headers_for(settings)}
     content, reasoning, calls, finish, done, usage = [], [], {}, None, False, None
     in_think, timings, t0, first, th, cut = False, None, time.time(), None, [None, None], False
@@ -331,6 +347,9 @@ async def chat(settings: dict, messages: list, tools: list, on_delta=None, reaso
     out["usage"] = token_usage(usage, messages, out)
     from .inference import perf
     out["perf"] = perf(t0, first, time.time(), timings, usage, (th[1] - th[0]) * 1000 if th[0] else None, len(out["reasoning"]))
+    if "strata_prefix" in body:
+        cached = out["perf"].get("cached")
+        out["perf"] |= {"pin": True, "pin_hit": bool(cached), "pin_cached": int(cached or 0)}
     return out
 
 
