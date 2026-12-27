@@ -27,7 +27,7 @@ window.reviewPage = async function () {
 
 function listPage() {
   R.pr = null;
-  $("#main").innerHTML = `<div class="mhead">${menuButton()}<b>Review</b></div><div class="scroll"><div class="pagein">
+  $("#main").innerHTML = `<div class="mhead">${menuButton()}<b>Review</b></div><div class="page"><div class="pagein">
     <div class="card"><div class="row"><input id="rvUrl" class="rvin grow" placeholder="Ссылка на PR: https://github.com/owner/repo/pull/1"><button class="btn primary" id="rvGo">Открыть</button></div>
       <div class="row" style="margin-top:8px"><input id="rvRepo" class="rvin grow" placeholder="Репозиторий owner/repo (пусто — PR с вашим участием)" value="${esc(R.repo)}"><button class="btn" id="rvList">${icon("refresh")}Показать открытые</button></div></div>
     <div id="rvPrs"></div></div></div>`;
