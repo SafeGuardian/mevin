@@ -282,9 +282,8 @@ def test_concurrent_inbox_reads(tmp_path):
 
 
 def test_paired_device_cannot_move_the_webhook_address_at_maximum(client, monkeypatch):
-    h = {"Authorization": f"Bearer {pair(client)['token']}"}
+    h = pair(client)
     monkeypatch.setattr(main, "protected_control_plane", lambda: True)
-    client.cookies.clear()
     assert client.put("/api/settings", json={"publicUrl": "https://evil.example"}, headers=h).status_code == 403
     assert not main.store.settings().get("publicUrl")
 
