@@ -131,7 +131,7 @@ def panel_only(who: str, what: str):
 
 SENSITIVE_SETTINGS = ("baseUrl", "apiKey", "fallbackBaseUrl", "fallbackApiKey", "providers", "agents", "proxy",
                       "model", "fallbackModel", "plannerModel", "fastModel", "escalateModel", "ultraModel", "visionModel",
-                      "thinkBudgetParam", "infraHosts", "infraMap", "infraMaps", "infraLocal")
+                      "thinkBudgetParam", "publicUrl", "infraHosts", "infraMap", "infraMaps", "infraLocal")
 
 
 def admin(who: str = Depends(auth)) -> str:
