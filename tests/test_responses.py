@@ -18,7 +18,7 @@ def serve(monkeypatch, replies):
         seen.append((request.url.path, json.loads(request.content)))
         reply = replies.pop(0)
         if isinstance(reply, tuple):
-            return llm.httpx.Response(reply[0], json={"error": {"message": reply[1]}})
+            return llm.httpx.Response(reply[0], json={"error": {"message": reply[1], "param": reply[2] if len(reply) > 2 else None}})
         return llm.httpx.Response(200, text="".join(f"data: {json.dumps(e)}\n\n" for e in reply))
 
     monkeypatch.setattr(llm, "client", lambda s, timeout: llm.httpx.AsyncClient(transport=llm.httpx.MockTransport(handle)))
@@ -102,3 +102,9 @@ def test_errors_and_length_limit(monkeypatch):
     assert ask(q)["finish"] == "length" and seen[2][0] == "/v1/chat/completions"
     with pytest.raises(llm.LlmError, match="bad request"):
         ask(q)
+
+
+def test_effort_rejected_only_in_error_param(monkeypatch):
+    seen = serve(monkeypatch, [(400, CONFLICT), (400, "Unsupported value.", "reasoning.effort"), TEXT])
+    assert ask([{"role": "user", "content": "q"}])["content"] == "готово"
+    assert seen[-1][1]["reasoning"] == {"summary": "auto"}
