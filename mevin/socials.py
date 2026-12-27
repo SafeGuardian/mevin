@@ -5,13 +5,16 @@ Telegram needs only the core packages; Slack (Socket Mode) needs the extra: pip 
 import asyncio
 import collections
 import hashlib
+import hmac
 import importlib.util
 import json
 import logging
 import re
+import time
 
 import httpx
 
+from . import config
 from .tools import P, make_tool
 from .vault import Vault
 
@@ -73,6 +76,76 @@ async def tg_call(token: str, method: str, tries: int = 4, **kw) -> dict:
             if i == tries - 1:
                 raise
             await asyncio.sleep(2 * (i + 1))
+
+
+WEBHOOKS = {}  # url key -> (secret token, update handler, lock that keeps the updates in order) of the Telegram bots that receive by webhook
+_UPDATES = set()
+
+
+def webhook_base(settings: dict) -> str:
+    """The public https address Telegram can post to; empty: the bots poll."""
+    for u in (config.PUBLIC_URL, str(settings.get("publicUrl") or "")):
+        if u.startswith("https://"):
+            return u.rstrip("/")
+    return ""
+
+
+async def _handle_update(handle, u: dict, lock):
+    async with lock:
+        await _handle(handle, u)
+
+
+async def _handle(handle, u: dict):
+    try:
+        await handle(u)
+    except Exception as e:
+        log.warning("telegram: update %s from %s not handled: %s", u.get("update_id"), ((u.get("message") or {}).get("from") or {}).get("id"), e)
+
+
+def webhook_update(key: str, secret: str, u: dict) -> bool:
+    hook = WEBHOOKS.get(key)
+    if not hook or not hmac.compare_digest(hook[0].encode(), secret.encode()):
+        return False
+    task = asyncio.get_running_loop().create_task(_handle_update(hook[1], u, hook[2]))
+    _UPDATES.add(task)
+    task.add_done_callback(_UPDATES.discard)
+    return True
+
+
+async def tg_listen(key: str, token: str, base: str, call, handle, on_mode, alive=lambda: True, every: float = 60, state: dict | None = None):
+    """Receives a bot's updates while alive(): by webhook when there is a public address, by long polling when there is
+    none or Telegram cannot deliver to it. call(method, **kw) returns the result and raises RuntimeError on a refusal."""
+    why = ""
+    if base:
+        secret = hmac.new(config.SECRET.encode(), token.encode(), hashlib.sha256).hexdigest()
+        WEBHOOKS[key] = (secret, handle, asyncio.Lock())
+        try:
+            since, failed = int(time.time()), 0
+            await call("setWebhook", url=f"{base}/api/telegram/{key}", secret_token=secret, allowed_updates=["message"])
+            on_mode("webhook")
+            while alive():
+                await asyncio.sleep(every)
+                info = await call("getWebhookInfo")
+                stuck = info.get("pending_update_count") and info.get("last_error_date", 0) >= since
+                failed = failed + 1 if stuck else 0
+                if failed >= 2:
+                    why = str(info.get("last_error_message") or "")
+                    break
+            else:
+                await call("deleteWebhook")
+                return
+        except RuntimeError as e:
+            why = str(e)
+        finally:
+            WEBHOOKS.pop(key, None)
+        log.warning("telegram %s: webhook does not work, polling instead: %s", key, why)
+    await call("deleteWebhook")
+    on_mode("опрос")
+    state = {} if state is None else state  # the offset outlives a reconnect, so handled updates do not come again
+    while alive():
+        for u in await call("getUpdates", offset=state.get("offset", 0), timeout=50, allowed_updates=["message"]):
+            state["offset"] = u["update_id"] + 1
+            await _handle(handle, u)
 
 
 class Conn:
@@ -144,7 +217,8 @@ class TelegramConn(Conn):
 
     def __init__(self, hub, bot):
         super().__init__(hub, bot)
-        self.offset, self.username, self.me = 0, "", None
+        self.username, self.me, self.token, self.webhook = "", None, None, False
+        self.poll = {}
 
     async def call(self, method, **kw):
         r = await tg_call(self.secret("token"), method, **kw)
@@ -153,22 +227,16 @@ class TelegramConn(Conn):
         return r.get("result")
 
     async def run(self):
-        if not self.secret("token"):
+        self.token = self.secret("token")
+        if not self.token:
             self.status = "нет токена в сейфе"
             return
         me = await self.call("getMe")
         self.username, self.me = me.get("username") or "", me.get("id")
-        self.ready, self.status = True, "работает: @" + self.username
-        while True:
-            for u in await self.call("getUpdates", offset=self.offset, timeout=50, allowed_updates=["message"]):
-                self.offset = u["update_id"] + 1
-                m = u.get("message") or {}
-                log.info("telegram %s: update %s from %s in %s %s", self.bot.get("name"), u["update_id"],
-                         (m.get("from") or {}).get("id"), (m.get("chat") or {}).get("type"), (m.get("chat") or {}).get("id"))
-                try:
-                    await self.handle(u)
-                except Exception as e:
-                    log.warning("telegram %s: message from %s not handled: %s", self.bot.get("name"), ((u.get("message") or {}).get("from") or {}).get("id"), e)
+
+        def on_mode(mode):
+            self.ready, self.webhook, self.status = True, mode == "webhook", f"работает: @{self.username} · {mode}"
+        await tg_listen(self.bot["id"], self.token, webhook_base(self.hub.store.settings()), self.call, self.handle, on_mode, state=self.poll)
 
     async def say(self, conv, text, reply=None):
         text = (text or "").strip() or "Готово."
@@ -279,13 +347,17 @@ class Hub:
 
     def _sig(self, bot, p) -> str:
         cfg = bot["socials"][p]
-        return hashlib.sha256(json.dumps([cfg, [self.secret(cfg.get(k)) for k in TOKENS[p]]]).encode()).hexdigest()
+        base = webhook_base(self.store.settings()) if p == "telegram" else ""
+        return hashlib.sha256(json.dumps([cfg, [self.secret(cfg.get(k)) for k in TOKENS[p]], base]).encode()).hexdigest()
 
     def sync(self):
         want = {(b["id"], p): b for b in self.bots() for p in TITLE if b["socials"].get(p)}
         for k in list(self.conns):
             if k not in want or self.conns[k][0] != self._sig(want[k], k[1]):
-                self.conns.pop(k)[1].stop()
+                c = self.conns.pop(k)[1]
+                c.stop()
+                if getattr(c, "webhook", False) and (k not in want or self.secret(want[k]["socials"][k[1]].get("token")) != c.token):
+                    asyncio.get_running_loop().create_task(self._unhook(c.token))
         for k, b in want.items():
             if k in self.conns:
                 self.conns[k][1].bot = b
@@ -296,6 +368,12 @@ class Hub:
             else:
                 c.start()
             self.conns[k] = (self._sig(b, k[1]), c)
+
+    async def _unhook(self, token):
+        try:
+            await tg_call(token, "deleteWebhook")
+        except Exception as e:
+            log.warning("telegram: webhook not removed: %s", type(e).__name__)
 
     async def loop(self):
         while True:

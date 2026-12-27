@@ -904,6 +904,14 @@ def bot_create(body: dict = Body(...), who: str = Depends(auth)):
     return b
 
 
+@app.post("/api/telegram/{key}")
+async def telegram_webhook(key: str, request: Request):
+    """Updates from Telegram; the secret token header given to setWebhook is the authentication."""
+    if not socials.webhook_update(key, request.headers.get("x-telegram-bot-api-secret-token", ""), await request.json()):
+        raise HTTPException(404, "Нет такого webhook")
+    return {"ok": True}
+
+
 @app.get("/api/socials")
 def socials_status(_: str = Depends(auth)):
     return {"slack": socials.slack_available(), "status": runner.socials.status() if getattr(runner, "socials", None) else {}}
