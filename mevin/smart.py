@@ -26,6 +26,10 @@ HINTS = {  # Russian task words → tool name fragments they usually need
     "ветк": "workspace_", "слей": "workspace_", "слия": "workspace_", "worktree": "workspace_", "мерж": "workspace_", "merge": "workspace_",
 }
 
+# slimPrefixTools: the lean stable set — coding and running essentials keep schemas, everything else is one tool_search away
+SLIM_PREFIX_TOOLS = ("shell_start", "shell_output", "shell_input", "shell_kill", "git", "web_fetch", "web_search",
+                     "fs_search", "fs_mkdir", "fs_delete", "fs_rename", "apply_patch", "run_checks")
+
 PC_WORDS = re.compile(r"(?<![\wа-яё])(пк|pc|компьютер\w*|ноутбук\w*|ноут\w*|десктоп\w*|ai-agent-server)(?![\wа-яё])", re.I)
 
 

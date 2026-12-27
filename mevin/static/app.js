@@ -280,7 +280,7 @@ async function send() {
 function sendText(t) { const inp = $("#inp"); if (!inp || S.isRunning) return; inp.value = S.input = t; send(); }
 function askArgs(m) { try { return JSON.parse(m.toolArgs || "{}"); } catch { return {}; } }
 function askHtml(m) {
-  const a = askArgs(m), i = S.msgs.indexOf(m), ans = S.msgs.slice(i + 1).find(x => x.role === "user");
+  const a = askArgs(m), i = S.msgs.indexOf(m), ans = S.msgs.slice(i + 1).find(x => x.role === "user" && !x.pinnedCopy);
   const prev = S.msgs.slice(0, i).reverse().find(x => x.role === "assistant");
   const opts = (a.options || []).map(String), fields = (a.fields || []).map(String);
   const kind = ["choice", "multi", "text", "form"].includes(a.kind) ? a.kind : fields.length ? "form" : opts.length ? "choice" : "text";

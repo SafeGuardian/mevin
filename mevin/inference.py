@@ -206,6 +206,20 @@ def perf(t0: float, first: float | None, end: float, timings: dict | None, usage
         p |= {"prefill_n": int(t["prompt_n"]), "prefill_ms": float(t.get("prompt_ms") or 0), "prefill_tps": t.get("prompt_per_second")}
     if t.get("predicted_n") is not None:
         p |= {"decode_n": int(t["predicted_n"]), "decode_ms": float(t.get("predicted_ms") or 0), "decode_tps": t.get("predicted_per_second")}
+    if not t.get("prompt_n") and u.get("prompt_tokens"):
+        # servers without a timings block (Strata): estimate from wall time — prefill dominates the wait for the first token
+        ct = int(u.get("completion_tokens") or 0)
+        p["prompt_n"] = int(u["prompt_tokens"])
+        # only the uncached part is fresh prefill work — cached tokens are served from the prompt cache
+        pt = max(0, int(u["prompt_tokens"]) - int(cached or 0))
+        ttft_s = (p["ttft_ms"] or 0) / 1000
+        if ttft_s > 0.05 and pt:
+            p |= {"prefill_n": pt, "prefill_tps": round(pt / ttft_s, 1), "prefill_ms": float(p["ttft_ms"] or 0), "prefill_est": True}
+        dec_ms = p["total_ms"] - (p["ttft_ms"] or 0)
+        if ct and dec_ms > 50:
+            p |= {"decode_n": ct, "decode_tps": round(ct / (dec_ms / 1000), 1), "decode_ms": float(dec_ms), "decode_est": True}
+    elif u.get("prompt_tokens"):
+        p["prompt_n"] = int(u["prompt_tokens"])
     rt = (u.get("completion_tokens_details") or {}).get("reasoning_tokens")
     if rt is not None:
         p["think_n"] = int(rt)
