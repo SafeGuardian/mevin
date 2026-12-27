@@ -196,3 +196,24 @@ def test_chats_mark_social_and_bots_section_default(client):
     assert row["agentId"] == "botX" and row["social"] == "telegram"
     client.put("/api/settings", json={"botsSection": False})
     assert client.get("/api/settings").json()["botsSection"] is False
+
+
+def test_brief_skills_and_cached_chat_list(client):
+    assert client.post("/api/login", json={"password": "pw"}).status_code == 200
+    d = client.put("/api/skills/demo", json={"text": "---\nname: Demo\ndescription: one\n---\nlong body"}).json()["dir"]
+    brief = client.get("/api/skills?brief=1").json()
+    assert brief[0]["description"] == "one" and "body" not in brief[0]
+    assert client.get("/api/skills").json()[0]["body"] == "long body"
+    client.put(f"/api/skills/{d}", json={"text": "---\nname: Demo\ndescription: two\n---\nnew body"})
+    assert client.get("/api/skills?brief=1").json()[0]["description"] == "two"
+    client.put(f"/api/skills/{d}/enabled", json={"enabled": False})
+    assert client.get("/api/skills").json()[0]["enabled"] is False
+
+    cid = client.post("/api/chats").json()["id"]
+    row = next(c for c in client.get("/api/chats").json() if c["id"] == cid)
+    assert row["count"] == 0 and row["status"] == "done"
+    main.runner.update(cid, lambda c: c["messages"].append({"id": "m1", "role": "error", "content": "boom", "createdAt": 1}))
+    row = next(c for c in client.get("/api/chats").json() if c["id"] == cid)
+    assert row["count"] == 1 and row["status"] == "error"
+    client.delete(f"/api/chats/{cid}")
+    assert all(c["id"] != cid for c in client.get("/api/chats").json())
