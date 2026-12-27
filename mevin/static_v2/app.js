@@ -110,7 +110,7 @@ function sessRow(c, child) {
   const st = c.status || "done";
   return `<div class="sess ${child ? "child" : ""} ${c.id === S.chatId ? "on" : ""}" data-go="s/${esc(c.id)}"><span class="dot ${st}" title="${STATUS[st] || ""}"></span>
     <div class="grow"><div class="t ell">${esc((c.title || "Сессия").replace(/^↳ /, ""))}</div><div class="sub ell ${st}">${st === "done" ? ago(c.updatedAt) : STATUS[st] + " · " + ago(c.updatedAt)}</div></div>
-    <button class="ib x" data-del="${esc(c.id)}" title="Удалить">${icon("delete")}</button></div>`;
+    ${(S.bots || []).some(b => b.chatId === c.id) ? "" : `<button class="ib x" data-del="${esc(c.id)}" title="Удалить">${icon("delete")}</button>`}</div>`;
 }
 function renderSide(force) {
   const q = S.q.trim().toLowerCase();
