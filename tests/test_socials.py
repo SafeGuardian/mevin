@@ -235,8 +235,8 @@ def test_telegram_webhook_receives_and_falls_back_to_polling(monkeypatch):
     async def call(method, **kw):
         calls.append((method, kw))
         if method == "setWebhook":
-            assert not socials.webhook_update("b1", "wrong", {"update_id": 1})
-            assert socials.webhook_update("b1", kw["secret_token"], {"update_id": 2})
+            assert not socials.webhook_hook("b1", "wrong")
+            socials.webhook_update(socials.webhook_hook("b1", kw["secret_token"]), {"update_id": 2})
         if method == "getWebhookInfo":
             return {"pending_update_count": 1, "last_error_date": 2**40, "last_error_message": "timeout"}
         if method == "getUpdates":

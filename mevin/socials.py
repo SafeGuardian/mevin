@@ -102,14 +102,16 @@ async def _handle(handle, u: dict):
         log.warning("telegram: update %s from %s not handled: %s", u.get("update_id"), ((u.get("message") or {}).get("from") or {}).get("id"), e)
 
 
-def webhook_update(key: str, secret: str, u: dict) -> bool:
+def webhook_hook(key: str, secret: str):
+    """The bot behind a webhook address, only for the caller that knows its secret token."""
     hook = WEBHOOKS.get(key)
-    if not hook or not hmac.compare_digest(hook[0].encode(), secret.encode()):
-        return False
+    return hook if hook and hmac.compare_digest(hook[0].encode(), secret.encode()) else None
+
+
+def webhook_update(hook, u: dict):
     task = asyncio.get_running_loop().create_task(_handle_update(hook[1], u, hook[2]))
     _UPDATES.add(task)
     task.add_done_callback(_UPDATES.discard)
-    return True
 
 
 async def tg_listen(key: str, token: str, base: str, call, handle, on_mode, alive=lambda: True, every: float = 60, state: dict | None = None):

@@ -252,6 +252,8 @@ def test_telegram_webhook_rejects_an_unknown_caller(client):
     try:
         r = client.post("/api/telegram/b9", json={"update_id": 7}, headers={"X-Telegram-Bot-Api-Secret-Token": "s3cret"})
         assert r.status_code == 200 and client.post("/api/telegram/b9", json={}).status_code == 404
+        assert client.post("/api/telegram/b9", content=b"{").status_code == 404
+        assert client.post("/api/telegram/b9", content=b"{", headers={"X-Telegram-Bot-Api-Secret-Token": "s3cret"}).status_code == 400
         client.get("/api/me")
     finally:
         del socials.WEBHOOKS["b9"]

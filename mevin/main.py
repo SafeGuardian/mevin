@@ -907,8 +907,16 @@ def bot_create(body: dict = Body(...), who: str = Depends(auth)):
 @app.post("/api/telegram/{key}")
 async def telegram_webhook(key: str, request: Request):
     """Updates from Telegram; the secret token header given to setWebhook is the authentication."""
-    if not socials.webhook_update(key, request.headers.get("x-telegram-bot-api-secret-token", ""), await request.json()):
+    hook = socials.webhook_hook(key, request.headers.get("x-telegram-bot-api-secret-token", ""))
+    if not hook:
         raise HTTPException(404, "Нет такого webhook")
+    try:
+        u = await request.json()
+    except ValueError:
+        u = None
+    if not isinstance(u, dict):
+        raise HTTPException(400, "Ожидается JSON-объект")
+    socials.webhook_update(hook, u)
     return {"ok": True}
 
 
