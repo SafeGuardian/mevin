@@ -1288,7 +1288,6 @@ async function settingsPage() {
       <label class="field"><span>Машина: процессов</span><input id="vP" type="number" value="${(s.vmLimits || {}).procs || 1024}"></label></div>
       <label class="row small" style="margin:8px 0"><input type="checkbox" id="sT" ${s.sessionTools !== false ? "checked" : ""}> Инструменты v2: ожидание, wait, план, терминалы, git, плейбуки</label>
       <label class="row small" style="margin:8px 0"><input type="checkbox" id="sSkt" ${s.skillTools !== false ? "checked" : ""}> Инструменты из навыков: если у навыка есть tools.json, его функции становятся инструментами агента</label>
-      <label class="row small" style="margin:8px 0"><input type="checkbox" id="sA" ${s.autoCompress ? "checked" : ""}> Авто-сжатие контекста</label>
 
       <label class="row small" style="margin:8px 0"><input type="checkbox" id="sBs" ${s.botsSection !== false ? "checked" : ""}> Раздел «Mevin Bots» в боковой панели: боты и их диалоги отдельно от сессий</label>
       <label class="row small" style="margin:8px 0"><input type="checkbox" id="sIs" ${s.infraSection !== false ? "checked" : ""}> Раздел «Инфраструктура»: серверы, их метрики и тревоги, доступ ботов к серверам</label>
