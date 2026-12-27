@@ -137,7 +137,7 @@ async def tg_listen(key: str, token: str, base: str, call, handle, on_mode, aliv
         WEBHOOKS[key] = (secret, handle, asyncio.Lock())
         try:
             since, failed = int(time.time()), 0
-            await call("setWebhook", url=f"{base}/api/telegram/{key}", secret_token=secret, allowed_updates=["message"])
+            await call("setWebhook", url=f"{base}/api/telegram/{key}", secret_token=secret, allowed_updates=["message"], max_connections=1)
             on_mode("webhook")
             while alive():
                 await asyncio.sleep(every)

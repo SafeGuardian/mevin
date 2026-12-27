@@ -250,7 +250,7 @@ def test_telegram_webhook_receives_and_falls_back_to_polling(monkeypatch):
         monkeypatch.setattr(socials.asyncio, "sleep", lambda s: real_sleep(0))
         await socials.tg_listen("b1", "123:abc", "https://x.example", call, handle, modes.append, alive=lambda: 3 not in got)
     asyncio.run(go())
-    assert calls[0][1]["url"] == "https://x.example/api/telegram/b1"
+    assert calls[0][1]["url"] == "https://x.example/api/telegram/b1" and calls[0][1]["max_connections"] == 1
     assert [m for m, _ in calls] == ["setWebhook", "getWebhookInfo", "getWebhookInfo", "deleteWebhook", "getUpdates"]
     assert got == [2, 3] and modes == ["webhook", "опрос"] and "b1" not in socials.WEBHOOKS
 
