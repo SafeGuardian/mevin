@@ -128,8 +128,9 @@ def test_review_uses_its_own_model_or_the_main_one(client, gh, monkeypatch):  # 
 
     monkeypatch.setattr(llm, "chat", chat)
     ref = {"repo": "o/r", "number": 7}
-    for review_model in ("p1|reviewer", ""):
-        main.store.save_settings({"model": "main-m", "plannerModel": "planner-m", "reviewModel": review_model})
+    for review_model in ("p1|reviewer", "", "gone|reviewer"):
+        main.store.save_settings({"model": "main-m", "plannerModel": "planner-m", "reviewModel": review_model,
+                                  "providers": [{"id": "p1", "baseUrl": "http://p1/v1"}]})
         assert client.post("/api/review/run", json=ref).status_code == 200
         assert client.post("/api/review/chat", json={**ref, "messages": [{"role": "user", "content": "q"}]}).status_code == 200
-    assert seen == ["p1|reviewer", "p1|reviewer", "main-m", "main-m"]
+    assert seen == ["p1|reviewer", "p1|reviewer", "main-m", "main-m", "main-m", "main-m"]
