@@ -144,7 +144,13 @@ from .ops_api import router_for, ingress_for
 app.include_router(router_for(lambda: (runner.engines, sched), admin))
 app.include_router(ingress_for(lambda: (runner.engines, sched)))
 from .review import router_for as review_router
-app.include_router(review_router(lambda: store, lambda: runner.vault, lambda: runner.engines, admin))
+
+def review_access(who: str = Depends(auth)) -> str:
+    panel_only(who, "ревью и мерж PR")
+    return who
+
+
+app.include_router(review_router(lambda: store, lambda: runner.vault, lambda: runner.engines, review_access))
 
 
 @app.post("/mcp")

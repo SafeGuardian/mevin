@@ -41,10 +41,16 @@ def login(c):
     assert c.post("/api/login", json={"password": "pw"}).status_code == 200
 
 
-def test_review_is_panel_only(client, gh):  # noqa: F811
+def test_review_from_phone_follows_the_protection_level(client, gh, monkeypatch):  # noqa: F811
     h = pair(client)
+    merge = {"repo": "o/r", "number": 7, "sha": "abc", "base": "main"}
+    assert client.get("/api/review/pr?url=o/r%237", headers=h).status_code == 200
+    assert client.post("/api/review/merge", headers=h, json=merge).status_code == 200
+    gh.clear()
+    monkeypatch.setattr(main.runner.engines, "on", lambda name: name == "data_policy")
     assert client.get("/api/review/pr?url=o/r%237", headers=h).status_code == 403
-    assert client.post("/api/review/merge", headers=h, json={"repo": "o/r", "number": 7, "sha": "abc"}).status_code == 403
+    assert client.post("/api/review/merge", headers=h, json=merge).status_code == 403
+    assert client.get("/api/review/pr?url=o/r%237").status_code == 401
     assert not gh
 
 
