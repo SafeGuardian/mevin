@@ -354,3 +354,4 @@ iframe.pv{width:100%;height:280px;border:1px solid var(--line);border-radius:8px
 .home .brand{margin-bottom:14px;width:100%;max-width:720px}
 .yourbots{width:100%;max-width:720px;margin-top:22px}.yourbots .sidehd{padding:0 0 6px 10px;color:var(--muted);font-size:13px}
 .loader{flex:1;display:flex;align-items:center;justify-content:center;gap:10px;padding:40px;color:var(--muted);font-size:13px}
+.sess.resolved .t{text-decoration:line-through;color:var(--muted)}

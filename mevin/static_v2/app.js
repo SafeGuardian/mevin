@@ -88,7 +88,7 @@ function route() {
   const h = decodeURIComponent(location.hash.slice(1));
   S.term = null; S.lastFeed = ""; S.nav = (S.nav || 0) + 1;
   const cid = h.startsWith("s/") ? h.slice(2) : null;
-  S.botMode = botsOn() && (h === "bots" || h.startsWith("bot/") || (!!cid && (S.botMode || !!botOfChat(S.chats.find(c => c.id === cid)))));
+  S.botMode = botsOn() && (h === "bots" || h.startsWith("bot/") || (!!cid && inBots(cid)));
   $("#app").classList.toggle("botmode", S.botMode);
   if (h.startsWith("s/")) { S.chatId = h.slice(2); S.chat = null; sessionView(); }
   else { S.chatId = null; S.chat = null; $("#panel").classList.add("hidden");
@@ -103,9 +103,24 @@ function route() {
 const NAV = [["inbox", "Нужно вам", "inbox"], ["bots", "Боты", "smart_toy"], ["infra", "Инфраструктура", "dns"], ["playbooks", "Плейбуки", "menu_book"], ["schedule", "Расписание", "schedule"], ["tasks", "Мои задачи", "task_alt"], ["engines", "Движки", "manufacturing"], ["knowledge", "Знания", "psychology"], ["skills", "Навыки", "bolt"], ["vault", "Сейф", "key"], ["settings", "Настройки", "settings"]];
 const botsOn = () => S.settings.botsSection !== false, infraOn = () => S.settings.infraSection !== false;
 async function refreshChats() {
-  await Promise.all([api("/api/chats").then(r => S.chats = r), api("/api/inbox").then(r => S.inboxN = r.length), botsOn() && api("/api/bots").then(r => S.bots = r.bots)]).catch(() => {});
+  await Promise.all([api("/api/chats").then(r => S.chats = r), api(S.botMode ? "/api/inbox?all=1" : "/api/inbox").then(r => { S.inbox = r; S.inboxN = r.filter(i => i.status === "open").length; }), botsOn() && api("/api/bots").then(r => S.bots = r.bots)]).catch(() => {});
 }
-const botOfChat = c => c && (S.bots || []).find(b => b.id === c.agentId || b.chatId === c.id);
+function botOfChat(c) {
+  const seen = new Set();
+  for (; c && !seen.has(c.id); c = S.chats.find(x => x.id === c.parentId)) {
+    seen.add(c.id);
+    const b = (S.bots || []).find(b => b.id === c.agentId || b.chatId === c.id);
+    if (b) return b;
+  }
+}
+const inBots = id => { const c = S.chats.find(x => x.id === id); return c ? !!botOfChat(c) : S.botMode; };
+function needsYou(bots) {
+  const items = (S.inbox || []).filter(i => bots.some(b => b.id === i.bot)), day = new Date().toDateString();
+  const open = items.filter(i => i.status === "open"), done = items.filter(i => i.status === "done" && new Date(i.updated_at).toDateString() === day);
+  const row = (i, cls) => `<div class="sess ${cls}" data-go="${i.chat_id ? "s/" + esc(i.chat_id) : "inbox"}"><span class="dot ${cls ? "" : "waiting"}"></span><div class="grow"><div class="t ell">${esc(i.title)}</div><div class="sub ell">${esc(bots.find(b => b.id === i.bot).name)}</div></div></div>`;
+  return `<div class="sidehd sess-hd"><b class="grow">Нужно вам</b></div>${open.map(i => row(i, "")).join("") || '<div class="dim small" style="padding:4px 10px">Ничего не ждёт</div>'}
+    ${done.length ? `<div class="sgroup">Решено сегодня ${done.length}</div>${done.map(i => row(i, "resolved")).join("")}` : ""}`;
+}
 function botCard(b, h) {
   const c = S.chats.find(x => x.id === b.chatId), on = S.chatId === b.chatId || h === "bot/" + b.id;
   const sub = b.inbox ? "Ждут вас: " + b.inbox : c?.status === "working" ? "Работает…" : (c?.last?.content || b.description || "Диалогов пока нет").split("\n")[0];
@@ -120,20 +135,21 @@ function sessRow(c, child) {
   const st = c.status || "done";
   return `<div class="sess ${child ? "child" : ""} ${c.id === S.chatId ? "on" : ""}" data-go="s/${esc(c.id)}"><span class="dot ${st}" title="${STATUS[st] || ""}"></span>
     <div class="grow"><div class="t ell">${esc((c.title || "Сессия").replace(/^↳ /, ""))}</div><div class="sub ell ${st}">${st === "done" ? ago(c.updatedAt) : STATUS[st] + " · " + ago(c.updatedAt)}</div></div>
-    ${(S.bots || []).some(b => b.chatId === c.id) ? "" : `<button class="ib x" data-del="${esc(c.id)}" title="Удалить">${icon("delete")}</button>`}</div>`;
+    <button class="ib x" data-del="${esc(c.id)}" title="Удалить">${icon("delete")}</button></div>`;
 }
 function renderSide(force) {
   const q = S.q.trim().toLowerCase();
   const bots = botsOn() ? S.bots || [] : [], main = new Set(bots.map(b => b.chatId));
-  const all = S.chats.filter(c => (q || !main.has(c.id)) && (!q || (c.title || "").toLowerCase().includes(q) || (c.last?.content || "").toLowerCase().includes(q)));
+  const found = c => !q || (c.title || "").toLowerCase().includes(q) || (c.last?.content || "").toLowerCase().includes(q);
+  const all = S.chats.filter(c => !main.has(c.id) && !!botOfChat(c) === !!S.botMode && found(c));
   const roots = all.filter(c => !c.parentId || !all.some(p => p.id === c.parentId));
   const tree = (c, child) => sessRow(c, child) + all.filter(k => k.parentId === c.id).map(k => tree(k, true)).join("");
   const list = roots.map(c => tree(c)).join("") || '<div class="dim small" style="padding:4px 10px">Сессий пока нет</div>';
   const h = location.hash.slice(1);
   const search = `<div class="search">${icon("search", "dim")}<input id="q" placeholder="Поиск сессий" value="${esc(S.q)}"></div>`;
   const column = S.botMode ? `<div class="sidehd"><b class="grow">Боты</b><button class="ib" id="botAdd" title="Новый бот">${icon("add")}</button><button class="ib" data-go="bots" title="Все боты">${icon("tune")}</button></div>${search}
-      <div class="slist">${bots.filter(b => !q || b.name.toLowerCase().includes(q)).map(b => botCard(b, h)).join("") || '<div class="dim small" style="padding:4px 10px">Ботов пока нет</div>'}
-      <div class="sidehd sess-hd"><b class="grow">Сессии</b><button class="ib" data-go="" title="Новая сессия">${icon("add")}</button></div>${list}</div>`
+      <div class="slist">${bots.filter(b => !q || b.name.toLowerCase().includes(q) || S.chats.some(c => c.id === b.chatId && found(c))).map(b => botCard(b, h)).join("") || '<div class="dim small" style="padding:4px 10px">Ботов пока нет</div>'}
+      ${needsYou(bots)}<div class="sidehd sess-hd"><b class="grow">Сессии</b></div>${list}</div>`
     : `<div class="sidehd"><b class="grow">Сессии</b></div>
       <button class="newbtn" data-go="">${icon("add")}Новая сессия<kbd>Ctrl K</kbd></button>${search}
       <div class="slist"><div class="sgroup">${icon("schedule")}Недавние ${all.length}</div>${list}</div>`;
