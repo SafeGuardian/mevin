@@ -117,7 +117,7 @@ const inBots = id => { const c = S.chats.find(x => x.id === id); return c ? !!bo
 function needsYou(bots) {
   const items = (S.inbox || []).filter(i => bots.some(b => b.id === i.bot)), day = new Date().toDateString();
   const open = items.filter(i => i.status === "open"), done = items.filter(i => i.status === "done" && new Date(i.updated_at).toDateString() === day);
-  const row = (i, cls) => `<div class="sess ${cls}" data-go="${i.chat_id ? "s/" + esc(i.chat_id) : "inbox"}"><span class="dot ${cls ? "" : "waiting"}"></span><div class="grow"><div class="t ell">${esc(i.title)}</div><div class="sub ell">${esc(bots.find(b => b.id === i.bot).name)}</div></div></div>`;
+  const row = (i, cls) => `<div class="sess ${cls}" data-go="${cls && i.chat_id ? "s/" + esc(i.chat_id) : "inbox"}"><span class="dot ${cls ? "" : "waiting"}"></span><div class="grow"><div class="t ell">${esc(i.title)}</div><div class="sub ell">${esc(bots.find(b => b.id === i.bot).name)}</div></div></div>`;
   return `<div class="sidehd sess-hd"><b class="grow">Нужно вам</b></div>${open.map(i => row(i, "")).join("") || '<div class="dim small" style="padding:4px 10px">Ничего не ждёт</div>'}
     ${done.length ? `<div class="sgroup">Решено сегодня ${done.length}</div>${done.map(i => row(i, "resolved")).join("")}` : ""}`;
 }
