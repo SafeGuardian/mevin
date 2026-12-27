@@ -105,7 +105,8 @@ async def load_pr(tok: str, repo: str, number: int) -> dict:
         "files": [{"path": f["filename"], "status": f["status"], "additions": f["additions"], "deletions": f["deletions"], "patch": f.get("patch") or ""} for f in files],
         "checks": checks, "checksUnavailable": runs is None and statuses is None,
         "reviews": [{"author": user(r), "state": r["state"], "body": r.get("body") or ""} for r in reviews or []],
-        "comments": [{"author": user(c), "body": c.get("body") or "", "path": c.get("path"), "line": c.get("line") or c.get("original_line")}
+        "comments": [{"author": user(c), "body": c.get("body") or "", "path": c.get("path"), "line": c.get("line"),
+                      "side": c.get("side") or "RIGHT", "outdated": bool(c.get("path")) and not c.get("line") and c.get("subject_type") != "file"}
                      for c in (notes or []) + (comments or [])],
     }
 

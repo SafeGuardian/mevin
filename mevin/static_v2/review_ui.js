@@ -76,13 +76,13 @@ function rows(patch) {
 
 function fileBox(f) {
   const rv = R.pr.review, found = rv?.sha === R.pr.sha ? rv.findings.filter(x => x.path === f.path) : [];
-  const notes = R.pr.comments.filter(c => c.path === f.path);
+  const notes = R.pr.comments.filter(c => c.path === f.path && c.line);
   const body = !f.patch ? `<div class="dim small" style="padding:10px">Текстового диффа нет (бинарный или слишком большой файл).</div>` :
     `<table class="rvdiff"><colgroup><col class="n"><col><col class="n"><col></colgroup>${rows(f.patch).map(r => {
       if (typeof r === "string") return `<tr class="hunk"><td colspan="4">${esc(r)}</td></tr>`;
       const [a, at, ac, b, bt, bc] = r;
       const extra = found.filter(x => x.line === b).map(x => `<div class="rvnote ${x.severity}">${icon(KIND[x.kind])}<div><b>${esc(x.title)}</b><div class="small">${esc(x.detail)}</div></div></div>`)
-        .concat(notes.filter(c => c.line === b).map(c => `<div class="rvnote">${icon("chat_bubble")}<div><b>${esc(c.author)}</b><div class="small">${md(c.body)}</div></div></div>`)).join("");
+        .concat(notes.filter(c => c.line === (c.side === "LEFT" ? a : b)).map(c => `<div class="rvnote">${icon("chat_bubble")}<div><b>${esc(c.author)}</b><div class="small">${md(c.body)}</div></div></div>`)).join("");
       return `<tr><td class="n ${ac}">${a}</td><td class="c ${ac}">${esc(at)}</td><td class="n ${bc} ${b ? "pick" : ""}" ${b ? `data-line="${b}" title="Комментировать строку"` : ""}>${b}</td><td class="c ${bc}">${esc(bt)}</td></tr>`
         + (extra ? `<tr><td colspan="4">${extra}</td></tr>` : "");
     }).join("")}</table>`;
@@ -115,7 +115,7 @@ function infoTab() {
   return `<div class="rvsec"><b>Проверки</b>${checks || `<div class="dim small">${pr.checksUnavailable ? "Нет доступа к проверкам" : "Проверок нет"}</div>`}</div>
     <div class="rvsec"><b>Ревью людей</b>${pr.reviews.map(r => `<div class="small"><b>${esc(r.author)}</b> <span class="dim">${esc(r.state)}</span>${md(r.body)}</div>`).join("") || `<div class="dim small">Пока нет</div>`}</div>
     <div class="rvsec"><b>Описание</b><div class="small">${md(pr.body) || `<span class="dim">Пусто</span>`}</div></div>
-    <div class="rvsec"><b>Обсуждение</b>${pr.comments.filter(c => !c.path).map(c => `<div class="small"><b>${esc(c.author)}</b>${md(c.body)}</div>`).join("") || `<div class="dim small">Комментариев нет</div>`}
+    <div class="rvsec"><b>Обсуждение</b>${pr.comments.filter(c => !c.path || !c.line).map(c => `<div class="small"><b>${esc(c.author)}</b>${c.path ? ` <span class="dim">${esc(c.path)}${c.outdated ? " · устарел" : ""}</span>` : ""}${md(c.body)}</div>`).join("") || `<div class="dim small">Комментариев нет</div>`}
       <textarea id="rvCom" class="rvin" rows="2" placeholder="Комментарий в PR"></textarea><button class="btn sm" id="rvSend">Отправить</button></div>`;
 }
 
