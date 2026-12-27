@@ -141,7 +141,7 @@ function renderSide(force) {
   const q = S.q.trim().toLowerCase();
   const bots = botsOn() ? S.bots || [] : [], main = new Set(bots.map(b => b.chatId));
   const found = c => !q || (c.title || "").toLowerCase().includes(q) || (c.last?.content || "").toLowerCase().includes(q);
-  const all = S.chats.filter(c => !main.has(c.id) && !!botOfChat(c) === !!S.botMode && found(c));
+  const all = S.chats.filter(c => !main.has(c.id) && (!botsOn() || !!botOfChat(c) === !!S.botMode) && found(c));
   const roots = all.filter(c => !c.parentId || !all.some(p => p.id === c.parentId));
   const tree = (c, child) => sessRow(c, child) + all.filter(k => k.parentId === c.id).map(k => tree(k, true)).join("");
   const list = roots.map(c => tree(c)).join("") || '<div class="dim small" style="padding:4px 10px">Сессий пока нет</div>';
