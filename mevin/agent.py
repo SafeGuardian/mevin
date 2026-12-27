@@ -380,6 +380,10 @@ def add_chat_usage(c: dict, u: dict, perf: dict | None = None, change: dict | No
     for k in ("cached", "prefill_n", "prefill_ms", "decode_n", "decode_ms"):
         if (perf or {}).get(k):
             t[k] = round(t.get(k, 0) + perf[k], 1)
+    if (perf or {}).get("pin"):
+        t["pin_requests"] = t.get("pin_requests", 0) + 1
+        t["pin_hits"] = t.get("pin_hits", 0) + (1 if perf.get("pin_hit") else 0)
+        t["pin_cached"] = t.get("pin_cached", 0) + int(perf.get("pin_cached") or 0)
     if change:
         t.setdefault("prompt", {})[change["why"]] = t.get("prompt", {}).get(change["why"], 0) + 1
 
@@ -866,6 +870,7 @@ class Runner:
         """service: a side job (memory, compression, routing), never the user's task, even when thinking is off."""
         if service and inference.enabled(s):
             s = inference.route(s)
+        s = llm.with_prefix_pin(s, service)
         try:
             return await self._llm_try(s, messages, specs, on_delta, notice_cb, effort, RETRY)
         except (httpx.TransportError, llm.LlmError) as e:
@@ -877,7 +882,7 @@ class Runner:
                 fs = {**s, "model": fb}  # another provider: llm.resolve picks its URL, key and proxy
             else:
                 fs = {**s, "model": fb, "baseUrl": (s.get("fallbackBaseUrl") or "").strip() or s["baseUrl"], "apiKey": (s.get("fallbackApiKey") or "").strip() or s.get("apiKey", "")}
-            return await self._llm_try(fs, messages, specs, on_delta, notice_cb, effort, RETRY[:2])
+            return await self._llm_try(llm.with_prefix_pin(fs, service), messages, specs, on_delta, notice_cb, effort, RETRY[:2])
 
     def gate(self, s) -> asyncio.Semaphore:
         n = max(1, int(s.get("llmConcurrency") or 2))

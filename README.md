@@ -116,7 +116,7 @@ Mevin automatically derives a history budget from the model's reported context w
 
 - **Discover tools on demand:** `tool_search` exposes descriptions and parameter schemas when needed, instead of requiring every tool schema in every initial request.
 - **Retain task state:** goals, confirmed results, project location, recent failures and check status survive history compression; project instructions can be loaded from `AGENTS.md` or `CLAUDE.md`.
-- **Reuse prompt prefixes:** models marked `prefix` in `modelCaps` preserve state notes and stable tool selection to improve cache reuse where supported.
+- **Reuse prompt prefixes:** models marked `prefix` in `modelCaps` preserve state notes and stable tool selection to improve cache reuse where supported. The optional `prefixPin` setting also sends Strata's `strata_prefix` marker for the stable system prefix.
 - **Recover from mistakes:** validate and repair common argument errors, detect repetitive actions and add situational hints or escalate to a configured stronger model.
 
 The harness is intended to improve reliability and context efficiency, but does not guarantee a particular token saving or model success rate.
