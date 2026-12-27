@@ -22,7 +22,7 @@ DEFAULT_SETTINGS = {
     "webTools": True, "shellTool": True,
     "llmConcurrency": 2, "autoMemory": True, "agents": [], "groupTurns": 6, "browserTool": True, "sshTool": True,
     "scheduleTool": True, "fallbackModel": "", "fallbackBaseUrl": "", "fallbackApiKey": "",
-    "plannerModel": "", "toolSelect": True, "critic": True, "autoTest": True, "memoryChars": 6000, "lessons": True, "toolOutputChars": 12000,
+    "plannerModel": "", "reviewModel": "", "toolSelect": True, "critic": True, "autoTest": True, "memoryChars": 6000, "lessons": True, "toolOutputChars": 12000,
     "proxy": "", "providers": [], "inferenceController": False, "botsSection": True, "infraSection": True, "infraLocal": True, "infraInterval": 60, "infraHosts": [], "infraAlerts": {}, "infraMap": {}, "fastModel": "", "skillSources": ["anthropics/skills", "anthropics/claude-plugins-official"],
 }
 BUILTIN_KB = [

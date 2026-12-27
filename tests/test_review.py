@@ -116,3 +116,20 @@ def test_review_keeps_comment_side_and_marks_outdated(client, gh):  # noqa: F811
     login(client)
     got = client.get("/api/review/pr?repo=o/r&number=7").json()["comments"]
     assert [(c["line"], c["side"], c["outdated"]) for c in got] == [(2, "LEFT", False), (None, "RIGHT", True)]
+
+
+def test_review_uses_its_own_model_or_the_main_one(client, gh, monkeypatch):  # noqa: F811
+    login(client)
+    seen = []
+
+    async def chat(settings, messages, tools, *a, **k):
+        seen.append(settings["model"])
+        return {"content": '{"summary": "s", "parts": [], "findings": []}'}
+
+    monkeypatch.setattr(llm, "chat", chat)
+    ref = {"repo": "o/r", "number": 7}
+    for review_model in ("p1|reviewer", ""):
+        main.store.save_settings({"model": "main-m", "plannerModel": "planner-m", "reviewModel": review_model})
+        assert client.post("/api/review/run", json=ref).status_code == 200
+        assert client.post("/api/review/chat", json={**ref, "messages": [{"role": "user", "content": "q"}]}).status_code == 200
+    assert seen == ["p1|reviewer", "p1|reviewer", "main-m", "main-m"]
