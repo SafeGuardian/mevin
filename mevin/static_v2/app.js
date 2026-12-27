@@ -4,7 +4,7 @@ const $$ = s => [...document.querySelectorAll(s)];
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
 const icon = (n, cls = "") => `<span class="ms ${cls}">${n}</span>`;
 const hm = ms => ms ? new Date(ms).toLocaleTimeString("ru-RU", {hour: "2-digit", minute: "2-digit"}) : "";
-const S = {chats: [], chatId: null, chat: null, settings: {}, panel: localStorage.panel !== "0", tab: localStorage.tab || "shell",
+const S = {chats: [], chatId: null, chat: null, settings: {}, panel: innerWidth > 1100 && localStorage.panel !== "0", tab: localStorage.tab || "shell",
   open: new Set(), term: null, termSel: "agent", fileSel: null, filePath: "", lastFeed: "", lastSide: "", tick: 0, q: ""};
 const STATUS = {working: "Работает", waiting: "Ждёт ответа", sleeping: "Спит", done: "Готово", error: "Ошибка"};
 
