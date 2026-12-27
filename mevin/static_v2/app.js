@@ -1229,11 +1229,39 @@ async function botEdit(id) {
   $("#bShare").onclick = async () => { const t = await api(`/api/bots/${id}/template`); await navigator.clipboard?.writeText(JSON.stringify(t, null, 2)).catch(() => {}); toast("Шаблон (только инструкции) скопирован"); };
   $("#bDel").onclick = async () => { if (confirm("Удалить бота? Его чаты останутся, автоматизации выключатся.")) { await api(`/api/bots/${id}`, {method: "DELETE"}); go("bots"); } };
 }
+const SET_ICONS = {"Основная модель": "tune", "Интерфейс и разделы": "dashboard", "Управление контекстом": "compress", "Помощь слабой модели": "support", "Inference Controller (бета)": "speed", "Устройства": "devices", "Кэширование и производительность": "bolt", "Безопасность": "shield", "Проверки и уроки": "fact_check", "Провайдеры моделей": "dns", "Расход токенов": "bar_chart"};
+// Плитки разделов сверху: открыт только выбранный, выбор запоминается в localStorage
+function settingsBlocks() {
+  const cards = $$(".pagein > .card").filter(c => c.querySelector(":scope > h3"));
+  if (!cards.length) return;
+  const nav = document.createElement("div");
+  nav.className = "blknav";
+  const blocks = cards.map(card => {
+    const title = card.querySelector(":scope > h3").textContent.replace(/ за \d+ дн\.$/, "").trim(), tile = document.createElement("button");
+    tile.type = "button";
+    tile.className = "blktile";
+    tile.innerHTML = `${icon(SET_ICONS[title] || "settings")}<span>${esc(title)}</span>`;
+    tile.onclick = () => { show(localStorage.setSec = title); card.scrollIntoView({behavior: "smooth", block: "nearest"}); };
+    nav.appendChild(tile);
+    return {title, card, tile};
+  });
+  const show = title => {
+    const open = blocks.find(b => b.title === title) || blocks[0];
+    blocks.forEach(b => {
+      b.card.classList.toggle("hidden", b !== open);
+      b.tile.classList.toggle("on", b === open);
+      b.tile.setAttribute("aria-pressed", b === open);
+    });
+  };
+  cards[0].before(nav);
+  show(localStorage.setSec);
+}
+
 async function settingsPage() {
   const s = await api("/api/settings"), models = await api("/api/llm/models").catch(() => ({})), usage = await api("/api/usage").catch(() => ({}));
   const ml = (models.groups ? models.groups.flatMap(g => g.models || []) : (models.models || models.data || [])).map(m => m.id || m.name || m).filter(x => typeof x === "string");
   page("Настройки", `Основные параметры.${S.me?.classic ? ` Остальное (MCP, агенты) — в <a href="${esc(S.me.classic)}" target="_blank">классическом интерфейсе</a>; данные общие.` : ""} <a href="#welcome">Мастер первой настройки</a>`,
-    `${usageCard(usage)}<div class="card"><h3 style="margin:0 0 8px;font-size:14px">Основная модель</h3><div class="grid2"><label class="field"><span>Модель</span><input id="sM" list="mlist" value="${esc(s.model)}"><datalist id="mlist">${ml.map(m => `<option value="${esc(m)}">`).join("")}</datalist></label>
+    `<div class="card"><h3 style="margin:0 0 8px;font-size:14px">Основная модель</h3><div class="grid2"><label class="field"><span>Модель</span><input id="sM" list="mlist" value="${esc(s.model)}"><datalist id="mlist">${ml.map(m => `<option value="${esc(m)}">`).join("")}</datalist></label>
       <label class="field"><span>Бюджет истории (символов, если окно модели неизвестно или авто выключено)</span><input id="sC" type="number" value="${s.contextChars}"></label>
       <label class="row small" style="margin:8px 0"><input type="checkbox" id="sCa" ${s.contextAuto !== false ? "checked" : ""}> Бюджет по модели: 85% её окна контекста</label>
       <label class="field"><span>Максимум шагов за ход</span><input id="sSt" type="number" value="${s.maxSteps}"></label><label class="field"><span>Имя агента</span><input id="sN" value="${esc(s.agentName)}"></label>
@@ -1297,19 +1325,25 @@ async function settingsPage() {
     <div class="card"><h3 style="margin:0 0 8px;font-size:14px">Кэширование и производительность</h3>
       <label class="field"><span>Бюджет памяти и знаний в промпте (символов на файл)</span><input id="sMem" type="number" value="${s.memoryChars || 6000}"></label>
       <label class="row small" style="margin:8px 0"><input type="checkbox" id="sTs" ${s.toolSelect !== false ? "checked" : ""}> Отбирать инструменты под шаг (меньше путаницы)</label>
+    </div>
+    <div class="card"><h3 style="margin:0 0 8px;font-size:14px">Безопасность</h3>
       <label class="field"><span>Уровень безопасности</span><select id="sSec"><option value="standard">Обычный</option><option value="strict" ${s.securityLevel === "strict" ? "selected" : ""}>Усиленный: без команд вне VM, любая SSH-команда и чужие секреты только с подтверждением/по назначению, список сейфа только в панели</option><option value="maximum" ${s.securityLevel === "maximum" ? "selected" : ""}>Максимальный: как усиленный, плюс каждый вызов инструмента проверяет Policy Engine — установка навыков, запись по SSH и секреты в командах только с подтверждением, пароли только по HTTPS, модели, MCP и подтверждения только из панели, журнал решений</option></select></label>
       ${s.securityLevel === "maximum" ? `<button class="btn sm" id="sPol" style="margin:4px 0 8px">${icon("policy")}Журнал политики</button>` : ""}
       <label class="row small" style="margin:8px 0"><input type="checkbox" id="sHs" ${s.hostShell ? "checked" : ""} ${(s.securityLevel || "standard") !== "standard" ? "disabled" : ""}> Команды на сервере вне VM без подтверждения (агент получит доступ к данным Mevin; без этого каждая такая команда ждёт вашего «Выполнить»)</label>
+    </div>
+    <div class="card"><h3 style="margin:0 0 8px;font-size:14px">Проверки и уроки</h3>
       <label class="row small" style="margin:8px 0"><input type="checkbox" id="sCr" ${s.critic !== false ? "checked" : ""}> Критик перед «готово»: сверка с требованиями задачи</label>
       <label class="row small" style="margin:8px 0"><input type="checkbox" id="sAt" ${s.autoTest !== false ? "checked" : ""}> Автопроверка после правок: синтаксис и тесты проекта</label>
       <label class="row small" style="margin:8px 0"><input type="checkbox" id="sLe" ${s.lessons !== false ? "checked" : ""}> Уроки после задач (lessons.md) и подсказки из них в похожих задачах</label>
       <label class="field"><span>Максимум символов результата инструмента</span><input id="sTo" type="number" value="${s.toolOutputChars || 12000}"></label>
     </div>
     <div class="card"><h3 style="margin:0 0 8px;font-size:14px">Провайдеры моделей</h3>
-      <div class="muted small">Основной сервер — поле «Модель» выше. Здесь можно добавить OpenAI, Gemini, Anthropic или любой OpenAI-совместимый сервер; их модели появятся в выборе модели в чате.</div>
+      <div class="muted small">Основной сервер — поле «Модель» в разделе «Основная модель». Здесь можно добавить OpenAI, Gemini, Anthropic или любой OpenAI-совместимый сервер; их модели появятся в выборе модели в чате.</div>
       <label class="field"><span>Прокси для основного сервера (http://… или socks5://user:pass@host:port, пусто — напрямую)</span><input id="sPx" value="${esc(s.proxy || "")}"></label>
       <div id="provList"></div><button class="btn ghost" id="pAdd">${icon("add")}Добавить провайдера</button></div>
+    ${usageCard(usage)}
       <div style="margin-top:14px"><button class="btn primary" id="sS">Сохранить</button></div>`);
+  settingsBlocks();
   const provs = (s.providers || []).map(p => ({...p})), TYPES = {openai: "OpenAI", gemini: "Google Gemini", anthropic: "Anthropic", compat: "OpenAI-совместимый", gigacode: "GigaCode CLI"};
   const URLS = {openai: "https://api.openai.com/v1", gemini: "https://generativelanguage.googleapis.com/v1beta/openai", anthropic: "https://api.anthropic.com/v1", compat: "https://…/v1", gigacode: "не нужен"};
   const pull = () => $$("#provList [data-pi]").forEach(r => { const p = provs[+r.dataset.pi], v = k => r.querySelector(`[data-k=${k}]`);

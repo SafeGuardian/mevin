@@ -331,3 +331,11 @@ iframe.pv{width:100%;height:280px;border:1px solid var(--line);border-radius:8px
 .mmap .wfhit:hover{stroke:color-mix(in srgb,var(--accent) 30%,transparent)}.mmap .wfe{stroke-width:2.5}.mmap .wfe.on{stroke:var(--accent)}
 .mlbl{font-size:11px;fill:var(--muted);paint-order:stroke;stroke:var(--bg);stroke-width:4px}
 .mmap .wfnode .idot{flex:none}
+
+/* Плитки разделов настроек */
+.blknav{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:8px;margin:10px 0}
+.blktile{display:flex;flex-direction:column;align-items:flex-start;gap:8px;border:1px solid var(--line);background:var(--card);color:var(--text);border-radius:12px;padding:12px 8px;font-size:12px;font-weight:600;text-align:left;cursor:pointer}
+.blktile .ms{font-size:22px;color:var(--dim)}
+.blktile:hover{border-color:var(--line2)}
+.blktile.on{border-color:var(--accent);background:color-mix(in srgb,var(--accent) 10%,var(--card))}
+.blktile.on .ms{color:var(--accent)}
