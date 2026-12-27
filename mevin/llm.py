@@ -225,7 +225,7 @@ async def chat(settings: dict, messages: list, tools: list, on_delta=None, reaso
         raise LlmError("Модель не настроена: откройте «Настройки» и укажите адрес API, ключ и модель")
     native = settings.get("providerType") in (None, "openai", "compat")
     key = (settings["baseUrl"].rstrip("/"), settings["model"])
-    use_responses = native and key in RESPONSES
+    use_responses = native and (key in RESPONSES or bool(settings.get("_responses")))
     off = RESPONSES_OFF.get(key, ())
     body = {"model": settings["model"], "messages": responses.chat_messages(messages), "stream": True}
     if tools:
@@ -267,8 +267,7 @@ async def chat(settings: dict, messages: list, tools: list, on_delta=None, reaso
                     if name:
                         RESPONSES_OFF[key], retry = (*off, name), True
                 elif native and r.status_code in (400, 404) and "v1/responses" in text:
-                    RESPONSES.add(key)
-                    retry = True
+                    settings, retry = {**settings, "_responses": True}, True
                 elif r.status_code == 400 and param in body and param in text:
                     NO_BUDGET.add((*key, param))
                     retry = True
@@ -357,6 +356,8 @@ async def chat(settings: dict, messages: list, tools: list, on_delta=None, reaso
         finish = "think_timeout"
     elif not done and finish is None:
         raise httpx.ReadError("поток ответа оборвался до завершения")
+    if use_responses:
+        RESPONSES.add(key)  # only after it has answered: a failed attempt leaves the model on /chat/completions
     if stream and stream.reasoning and calls:
         calls[min(calls)]["extra"] = {responses.KEY: {"model": settings["model"], "items": stream.reasoning}}
     tcs = [{"id": v["id"] or f"call_{k}_{id(v)}", "name": v["name"], "arguments": v["arguments"] or "{}", **({"extra": v["extra"]} if v.get("extra") else {})} for k, v in sorted(calls.items()) if v["name"]]

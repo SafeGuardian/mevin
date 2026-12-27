@@ -92,12 +92,13 @@ def test_rejected_optional_parameters_are_dropped(monkeypatch):
 
 
 def test_errors_and_length_limit(monkeypatch):
-    serve(monkeypatch, [(400, CONFLICT), [{"type": "response.failed", "response": {"error": {"message": "context window exceeded"}}}],
-                        [{"type": "response.output_text.delta", "delta": "a"}, {"type": "response.incomplete", "response": {"incomplete_details": {"reason": "max_output_tokens"}}}],
+    seen = serve(monkeypatch, [(400, CONFLICT), [{"type": "response.failed", "response": {"error": {"message": "context window exceeded"}}}],
+                        (400, CONFLICT), [{"type": "response.output_text.delta", "delta": "a"}, {"type": "response.incomplete", "response": {"incomplete_details": {"reason": "max_output_tokens"}}}],
                         (400, "bad request")])
     q = [{"role": "user", "content": "q"}]
     with pytest.raises(llm.LlmError, match="context window exceeded"):
         ask(q)
-    assert ask(q)["finish"] == "length"
+    assert not llm.RESPONSES
+    assert ask(q)["finish"] == "length" and seen[2][0] == "/v1/chat/completions"
     with pytest.raises(llm.LlmError, match="bad request"):
         ask(q)
