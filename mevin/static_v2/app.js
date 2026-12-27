@@ -80,6 +80,9 @@ $("#scrim").onclick = () => { closeSide(); if (innerWidth <= 1100 && S.panel) to
 function route() {
   const h = decodeURIComponent(location.hash.slice(1));
   S.term = null; S.lastFeed = "";
+  const cid = h.startsWith("s/") ? h.slice(2) : null;
+  S.botMode = botsOn() && (h === "bots" || h.startsWith("bot/") || (!!cid && (S.botMode || !!botOfChat(S.chats.find(c => c.id === cid)))));
+  $("#app").classList.toggle("botmode", S.botMode);
   if (h.startsWith("s/")) { S.chatId = h.slice(2); S.chat = null; sessionView(); }
   else { S.chatId = null; S.chat = null; $("#panel").classList.add("hidden");
     if (h === "inbox") inboxPage(); else if (h === "infra") infraPage(); else if (h === "bots") botsPage(); else if (h.startsWith("bot/")) botEdit(h.slice(4)); else if (h === "playbooks") playbooksPage(); else if (h.startsWith("pb/")) playbookEdit(h.slice(3)); else if (h === "schedule") schedulePage(); else if (h === "engines") enginesPage(); else if (h === "tasks") userTasksPage();
@@ -89,45 +92,42 @@ function route() {
 }
 
 // ---------- sidebar ----------
-const NAV = [["inbox", "Нужно вам", "inbox"], ["bots", "Боты", "smart_toy"], ["infra", "Инфраструктура", "dns"], ["playbooks", "Плейбуки", "menu_book"], ["schedule", "Расписание", "schedule"], ["tasks", "Мои задачи", "task_alt"], ["engines", "Движки", "settings"], ["knowledge", "Знания", "psychology"], ["skills", "Навыки", "bolt"], ["vault", "Сейф", "key"], ["settings", "Настройки", "settings"]];
+const NAV = [["inbox", "Нужно вам", "inbox"], ["bots", "Боты", "smart_toy"], ["infra", "Инфраструктура", "dns"], ["playbooks", "Плейбуки", "menu_book"], ["schedule", "Расписание", "schedule"], ["tasks", "Мои задачи", "task_alt"], ["engines", "Движки", "manufacturing"], ["knowledge", "Знания", "psychology"], ["skills", "Навыки", "bolt"], ["vault", "Сейф", "key"], ["settings", "Настройки", "settings"]];
 const botsOn = () => S.settings.botsSection !== false, infraOn = () => S.settings.infraSection !== false;
 async function refreshChats() { try { S.chats = await api("/api/chats"); S.inboxN = (await api("/api/inbox")).length; if (botsOn()) S.bots = (await api("/api/bots")).bots; } catch {} }
+const botOfChat = c => c && (S.bots || []).find(b => b.id === c.agentId || b.chatId === c.id);
+function botCard(b, h) {
+  const c = S.chats.find(x => x.id === b.chatId), on = S.chatId === b.chatId || h === "bot/" + b.id;
+  const sub = b.inbox ? "Ждут вас: " + b.inbox : c?.status === "working" ? "Работает…" : (c?.last?.content || b.description || "Диалогов пока нет").split("\n")[0];
+  return `<div class="botcard ${on ? "on" : ""}" data-go="s/${esc(b.chatId)}"><span class="bav">${icon(esc(b.avatar || "smart_toy"))}</span><div class="grow"><div class="t ell">${esc(b.name)}</div><div class="sub ell">${esc(sub)}</div></div><button class="ib" data-go="bot/${esc(b.id)}" title="Настройки бота">${icon("tune")}</button></div>`;
+}
+function railHtml(active) {
+  const items = [["", "Сессии", "home"], ...NAV.filter(([k]) => !(!botsOn() && k === "bots") && !(!infraOn() && k === "infra"))];
+  return `<nav class="rail"><span class="logo"></span>${items.map(([k, t, i]) => `<button class="ib ${active === k ? "on" : ""}" data-go="${k}" title="${t}">${icon(i)}${k === "inbox" && S.inboxN ? `<span class="cnt">${S.inboxN}</span>` : ""}</button>`).join("")}<span class="grow"></span>
+    <button class="ib" id="theme" title="Тема">${icon(document.documentElement.dataset.theme === "dark" ? "light_mode" : "dark_mode")}</button>${S.me?.classic ? `<a class="ib" href="${esc(S.me.classic)}" target="_blank" title="Классический интерфейс">${icon("open_in_new")}</a>` : ""}<button class="ib" id="logout" title="Выйти (${esc(agentName())})">${icon("logout")}</button></nav>`;
+}
 function sessRow(c, child) {
   const st = c.status || "done";
   return `<div class="sess ${child ? "child" : ""} ${c.id === S.chatId ? "on" : ""}" data-go="s/${esc(c.id)}"><span class="dot ${st}" title="${STATUS[st] || ""}"></span>
-    <div class="grow"><div class="t ell">${esc((c.title || "Сессия").replace(/^↳ /, ""))}</div><div class="sub ell">${st === "done" ? ago(c.updatedAt) : STATUS[st] + " · " + ago(c.updatedAt)}</div></div>
+    <div class="grow"><div class="t ell">${esc((c.title || "Сессия").replace(/^↳ /, ""))}</div><div class="sub ell ${st}">${st === "done" ? ago(c.updatedAt) : STATUS[st] + " · " + ago(c.updatedAt)}</div></div>
     <button class="ib x" data-del="${esc(c.id)}" title="Удалить">${icon("delete")}</button></div>`;
 }
 function renderSide(force) {
   const q = S.q.trim().toLowerCase();
-  const all = S.chats.filter(c => !q || (c.title || "").toLowerCase().includes(q) || (c.last?.content || "").toLowerCase().includes(q));
-  const kids = {}; all.filter(c => c.parentId).forEach(c => (kids[c.parentId] ||= []).push(c));
-  const bots = botsOn() ? S.bots || [] : [], ofBot = c => bots.some(b => b.id === c.agentId);
-  const roots = all.filter(c => !c.parentId || !all.some(p => p.id === c.parentId)), botRoots = roots.filter(ofBot);
+  const bots = botsOn() ? S.bots || [] : [], main = new Set(bots.map(b => b.chatId));
+  const all = S.chats.filter(c => !main.has(c.id) && (!q || (c.title || "").toLowerCase().includes(q) || (c.last?.content || "").toLowerCase().includes(q)));
+  const roots = all.filter(c => !c.parentId || !all.some(p => p.id === c.parentId));
+  const tree = (c, child) => sessRow(c, child) + all.filter(k => k.parentId === c.id).map(k => tree(k, true)).join("");
+  const list = roots.map(c => tree(c)).join("") || '<div class="dim small" style="padding:4px 10px">Сессий пока нет</div>';
   const h = location.hash.slice(1);
-  let botList = "";
-  if (botsOn()) {
-    botList = `<div class="sgroup bothead" data-go="bots">Mevin Bots</div>` + bots.map(b => {
-      const cs = botRoots.filter(c => c.agentId === b.id).sort((x, y) => y.updatedAt - x.updatedAt), shut = localStorage["bf_" + b.id] === "1";
-      return `<div class="sess botrow ${h === "bot/" + b.id ? "on" : ""}" data-go="bot/${esc(b.id)}">${icon(esc(b.avatar || "smart_toy"))}<div class="grow"><div class="t ell">${esc(b.name)}</div><div class="sub ell">${cs.length ? cs.length + " " + plural(cs.length, "диалог", "диалога", "диалогов") : "Диалогов пока нет"}${b.inbox ? " · ждут вас: " + b.inbox : ""}</div></div>
-        ${cs.length && !q ? `<button class="ib" data-bfold="${esc(b.id)}" title="${shut ? "Показать диалоги" : "Скрыть диалоги"}">${icon(shut ? "expand_more" : "expand_less")}</button>` : ""}</div>` +
-        (shut && !q ? "" : cs.map(c => sessRow(c, true) + (kids[c.id] || []).map(k => sessRow(k, true)).join("")).join(""));
-    }).join("") || `<div class="dim small" style="padding:4px 10px">Ботов пока нет</div>`;
-  }
-  const day = 86400000, now = Date.now(), groups = [["Сейчас в работе", c => ["working", "waiting", "sleeping"].includes(c.status)], ["Сегодня", c => now - c.updatedAt < day], ["На этой неделе", c => now - c.updatedAt < 7 * day], ["Ранее", () => true]];
-  const used = new Set(); let list = "";
-  for (const [name, f] of groups) {
-    const items = roots.filter(c => !used.has(c.id) && !ofBot(c) && f(c)); items.forEach(c => used.add(c.id));
-    if (!items.length) continue;
-    list += `<div class="sgroup">${name}</div>` + items.map(c => sessRow(c) + (kids[c.id] || []).map(k => sessRow(k, true)).join("")).join("");
-  }
-  const html = `<div class="shead"><div class="brand"><span class="logo"></span>Mevin</div><button class="ib" id="theme" title="Тема">${icon(document.documentElement.dataset.theme === "dark" ? "light_mode" : "dark_mode")}</button></div>
-    <button class="newbtn" data-go="">${icon("add")}Новая сессия<kbd>Ctrl K</kbd></button>
-    <div class="search">${icon("search", "dim")}<input id="q" placeholder="Поиск сессий" value="${esc(S.q)}"></div>
-    <div class="snav">${NAV.filter(([k]) => !(botsOn() && k === "bots") && !(!infraOn() && k === "infra")).map(([k, t, i]) => `<div class="nitem ${h === k ? "on" : ""}" data-go="${k}">${icon(i)}${t}${k === "inbox" && S.inboxN ? `<span class="cnt">${S.inboxN}</span>` : ""}</div>`).join("")}</div>
-    <div class="slist">${botList}${botList && list ? '<div class="sgroup">Сессии</div>' : ""}${list || '<div class="dim small" style="padding:16px 10px">Сессий пока нет</div>'}</div>
-    <div class="sfoot"><div class="me"><div class="av">${esc(agentName()[0] || "M")}</div><div class="grow ell small">${esc(agentName())}</div>
-      ${S.me?.classic ? `<a class="ib" href="${esc(S.me.classic)}" target="_blank" title="Классический интерфейс">${icon("open_in_new")}</a>` : ""}<button class="ib" id="logout" title="Выйти">${icon("logout")}</button></div></div>`;
+  const search = `<div class="search">${icon("search", "dim")}<input id="q" placeholder="Поиск сессий" value="${esc(S.q)}"></div>`;
+  const column = S.botMode ? `<div class="sidehd"><b class="grow">Боты</b><button class="ib" id="botAdd" title="Новый бот">${icon("add")}</button><button class="ib" data-go="bots" title="Все боты">${icon("tune")}</button></div>${search}
+      <div class="slist">${bots.filter(b => !q || b.name.toLowerCase().includes(q)).map(b => botCard(b, h)).join("") || '<div class="dim small" style="padding:4px 10px">Ботов пока нет</div>'}
+      <div class="sidehd sess-hd"><b class="grow">Сессии</b><button class="ib" data-go="" title="Новая сессия">${icon("add")}</button></div>${list}</div>`
+    : `<div class="sidehd"><b class="grow">Сессии</b></div>
+      <button class="newbtn" data-go="">${icon("add")}Новая сессия<kbd>Ctrl K</kbd></button>${search}
+      <div class="slist"><div class="sgroup">${icon("schedule")}Недавние ${all.length}</div>${list}</div>`;
+  const html = `${railHtml(S.botMode ? "bots" : h.startsWith("s/") ? "" : h)}<div class="sidecol">${column}</div>`;
   if (!force && html === S.lastSide) return;
   const had = document.activeElement?.id === "q", pos = had ? $("#q").selectionStart : 0, sc = $(".slist")?.scrollTop || 0;
   $("#side").innerHTML = html; S.lastSide = html; $(".slist").scrollTop = sc;
@@ -135,12 +135,11 @@ function renderSide(force) {
   $("#q").oninput = e => { S.q = e.target.value; renderSide(); };
   $("#theme").onclick = () => { const t = document.documentElement.dataset.theme === "dark" ? "light" : "dark"; document.documentElement.dataset.theme = localStorage.theme = t; renderSide(true); };
   $("#logout").onclick = async () => { await api("/api/logout", {method: "POST"}); location.reload(); };
+  if ($("#botAdd")) $("#botAdd").onclick = async () => newBotDialog((await api("/api/bots")).templates);
 }
 document.addEventListener("click", async e => {
   const d = e.target.closest("[data-del]");
   if (d) { e.stopPropagation(); if (!confirm("Удалить сессию?")) return; await api(`/api/chats/${d.dataset.del}`, {method: "DELETE"}); await refreshChats(); if (d.dataset.del === S.chatId) go(""); else renderSide(true); return; }
-  const f = e.target.closest("[data-bfold]");
-  if (f) { e.stopPropagation(); const k = "bf_" + f.dataset.bfold; localStorage[k] = localStorage[k] === "1" ? "0" : "1"; renderSide(true); return; }
   const g = e.target.closest("[data-go]"); if (g) { go(g.dataset.go); return; }
 });
 
@@ -308,11 +307,11 @@ function updSend() {
 // ---------- home ----------
 async function homeView() {
   const pbs = await api("/api/playbooks").catch(() => []);
-  const recent = S.chats.filter(c => !c.parentId).slice(0, 5);
+  const bots = botsOn() ? S.bots || [] : [];
   $("#main").innerHTML = `<div class="mhead"><button class="ib menuonly" id="menu">${icon("menu")}</button><span class="grow"></span></div>
-    <div class="home"><h1>Чем займёмся?</h1><div class="cin">${composer("Опишите задачу — агент спланирует, выполнит и напишет, если понадобится ваше решение", true)}</div>
+    <div class="home"><div class="brand big"><span class="logo"></span>Mevin</div><div class="cin">${composer("Опишите задачу — агент спланирует, выполнит и напишет, если понадобится ваше решение", true)}</div>
     <div class="chips">${pbs.slice(0, 8).map(p => `<button class="chip" data-pb="${esc(p.id)}">${icon("menu_book")}${esc(p.title)}</button>`).join("")}<button class="chip" data-go="pb/new">${icon("add")}Плейбук</button></div>
-    ${recent.length ? `<div class="recent"><div class="sgroup">Недавние сессии</div>${recent.map(c => sessRow(c)).join("")}</div>` : ""}</div>`;
+    ${bots.length ? `<div class="yourbots"><div class="sidehd"><span class="grow">Ваши боты</span><button class="btn sm ghost" data-go="bots">Все</button></div>${bots.map(b => botCard(b, "")).join("")}</div>` : ""}</div>`;
   $("#menu").onclick = openSide;
   $$("[data-pb]").forEach(b => b.onclick = () => runPlaybook(pbs.find(p => p.id === b.dataset.pb)));
   bindComposer(async () => {
@@ -548,11 +547,13 @@ function ctxPct(c) {
   return Math.round(n / (S.settings.contextChars || 60000) * 100);
 }
 async function sessionView() {
-  $("#main").innerHTML = `<div class="mhead"><button class="ib menuonly" id="menu">${icon("menu")}</button><div class="title ell grow" id="ttl">…</div><span id="badge"></span>
+  const bot = S.botMode && botOfChat(S.chats.find(c => c.id === S.chatId));
+  S.tab = S.botMode ? localStorage.btab || "progress" : localStorage.tab || "shell"; S.ev = null;
+  $("#main").innerHTML = `<div class="mhead"><button class="ib menuonly" id="menu">${icon("menu")}</button><span id="crumb" class="row" style="gap:4px"></span><div class="title ell grow" id="ttl">…</div><span id="badge"></span>
     <button class="btn sm ghost ctx" id="ctx" title="Заполнение контекста — нажмите, чтобы сжать (/compress)"></button><span id="hbtns" class="row" style="gap:2px"></span>
     <button class="ib ${S.panel ? "on" : ""}" id="ptog" title="Панель: терминал, браузер, файлы, план">${icon("dock_to_left")}</button></div>
     <div class="feed" id="feed"><div class="feedin" id="feedin"></div></div>
-    <div class="cwrap"><div class="cin"><div id="banner"></div>${composer("Напишите агенту… (Enter — отправить, /compress — сжать контекст)")}</div></div>`;
+    <div class="cwrap"><div class="cin"><div id="banner"></div>${composer(bot ? `Напишите боту «${bot.name}»… (Enter — отправить)` : "Напишите агенту… (Enter — отправить, /compress — сжать контекст)")}</div></div>`;
   $("#menu").onclick = openSide;
   $("#ptog").onclick = () => togglePanel();
   $("#cmp").onclick = $("#ctx").onclick = compressNow;
@@ -593,10 +594,12 @@ async function loadChat(scroll) {
   if (c.unchanged) { if (prev && prev.status === c.status) return; c = {...prev, status: c.status, running: c.running}; }
   S.chat = c; updModel();
   renderHead(); renderFeed(scroll); updSend(); voiceTick();
-  if (S.panel && (S.tab === "plan" || (S.tab === "shell" && S.termSel === "agent"))) renderPanelBody();
+  if (S.panel && (S.tab === "progress" || S.tab === "plan" || (S.tab === "shell" && S.termSel === "agent"))) renderPanelBody();
 }
 function renderHead() {
-  const c = S.chat, st = c.status || "done";
+  const c = S.chat, st = c.status || "done", bot = S.botMode && botOfChat(c);
+  const crumb = bot ? `<button class="ib bav" data-go="bot/${esc(bot.id)}" title="Настройки бота «${esc(bot.name)}»">${icon(esc(bot.avatar || "smart_toy"))}</button>${icon("chevron_right", "dim")}` : "";
+  if ($("#crumb").dataset.h !== crumb) { $("#crumb").innerHTML = crumb; $("#crumb").dataset.h = crumb; }
   $("#ttl").textContent = (c.title || "Сессия").replace(/^↳ /, "");
   const pl = c.plan || [], pd = pl.filter(x => x.status === "done").length;
   $("#badge").innerHTML = (pl.length ? `<span class="pprog" title="План: ${pd} из ${pl.length}"><i style="width:${Math.round(pd / pl.length * 100)}%"></i></span><span class="small dim hide-m">${pd}/${pl.length}</span> ` : "") + `<span class="badge ${st}">${st === "working" ? '<span class="spin" style="width:10px;height:10px"></span>' : `<span class="dot ${st}"></span>`}${STATUS[st]}</span>`;
@@ -637,13 +640,54 @@ function renderPanel() {
   if (!S.chatId || !S.panel) { p.classList.add("hidden"); if (innerWidth <= 1100) $("#scrim").classList.add("hidden"); return; }
   p.classList.remove("hidden");
   if (innerWidth <= 1100) $("#scrim").classList.remove("hidden");
-  p.innerHTML = `<div class="ptabs">${PTABS.map(([k, t, i]) => `<button class="ptab ${S.tab === k ? "on" : ""}" data-tab="${k}">${icon(i)}<span class="hide-m">${t}</span></button>`).join("")}<span class="grow"></span><button class="ib" id="pclose">${icon("close")}</button></div><div class="pbody" id="pbody"></div>`;
-  $$("[data-tab]").forEach(b => b.onclick = () => { S.tab = localStorage.tab = b.dataset.tab; S.term = null; renderPanel(); });
+  p.innerHTML = `<div class="ptabs">${(S.botMode ? [["progress", "Прогресс", "timeline"], ...PTABS] : PTABS).map(([k, t, i]) => `<button class="ptab ${S.tab === k ? "on" : ""}" data-tab="${k}">${icon(i)}<span class="${S.botMode && S.tab !== k ? "hidden" : "hide-m"}">${t}</span></button>`).join("")}<span class="grow"></span><button class="ib" id="pclose">${icon("close")}</button></div><div class="pbody" id="pbody"></div>`;
+  $$("[data-tab]").forEach(b => b.onclick = () => { S.tab = localStorage[S.botMode ? "btab" : "tab"] = b.dataset.tab; S.term = null; renderPanel(); });
   $("#pclose").onclick = () => togglePanel(false);
   renderPanelBody(true);
 }
 function renderPanelBody(init) {
-  if (S.tab === "shell") shellTab(init); else if (S.tab === "browser") { if (init) browserTab(); } else if (S.tab === "files") { if (init) filesTab(); } else planTab();
+  if (S.tab === "progress") progressTab(init); else if (S.tab === "shell") shellTab(init); else if (S.tab === "browser") { if (init) browserTab(); } else if (S.tab === "files") { if (init) filesTab(); } else planTab();
+}
+function progressEvents(c) {
+  return (c.messages || []).flatMap(m => {
+    if (m.role === "user" && !m.system) return [{m, kind: "user", icon: "chat_bubble", title: "", text: m.content || ""}];
+    if (m.role === "assistant" && m.content?.trim()) return [{m, kind: "message", icon: "forum", title: m.author || agentName(), text: m.content}];
+    if (m.role === "error") return [{m, kind: "error", status: "failed", icon: "error", title: "Ошибка", text: m.content || ""}];
+    if (m.role !== "tool") return [];
+    const [ic, label, key] = toolMeta(m.toolName || ""), v = key ? args(m)[key] : "";
+    return [{m, kind: m.toolName || "tool", status: m.toolStatus === "ERROR" ? "failed" : m.toolStatus === "RUNNING" ? "running" : "done", icon: ic, title: label, text: typeof v === "string" ? v : JSON.stringify(v ?? "")}];
+  });
+}
+function eventMatches(e, query) {
+  return query.toLowerCase().split(/\s+/).filter(Boolean).every(word => {
+    const not = word.startsWith("-"), [k, v] = (not ? word.slice(1) : word).split(/:(.*)/s);
+    const hit = k === "type" && v != null ? e.kind.toLowerCase().includes(v) : k === "status" && v != null ? (e.status || "") === v : `${e.title} ${e.text}`.toLowerCase().includes(not ? word.slice(1) : word);
+    return hit !== not;
+  });
+}
+function progressTab(init) {
+  const b = $("#pbody"); if (!b) return;
+  if (init || !$("#evlist")) {
+    b.innerHTML = `<div class="pbar"><input id="evq" class="grow" placeholder="Поиск или фильтр (type:shell, status:failed)…" value="${esc(S.evq || "")}"></div><div class="evlist" id="evlist"></div><div class="evdetail" id="evdetail"></div>`;
+    $("#evq").oninput = e => { S.evq = e.target.value; progressTab(); };
+    $("#evlist").onclick = e => { const r = e.target.closest("[data-ev]"); if (r) { S.ev = r.dataset.ev; progressTab(); } };
+  }
+  const all = progressEvents(S.chat || {}), shown = all.filter(e => eventMatches(e, S.evq || "")), list = $("#evlist");
+  const typing = S.chat?.status === "working" ? `<div class="ev dim"><span class="spin"></span><span class="shimmer">${esc(botOfChat(S.chat)?.name || agentName())} работает…</span></div>` : "";
+  const html = shown.map(e => `<div class="ev ${e.kind === "user" ? "head" : ""} ${e.status || ""} ${S.ev === String(e.m.id) ? "on" : ""}" data-ev="${esc(String(e.m.id))}">${icon(e.icon)}<span class="grow ell"><b>${esc(e.title)}</b> ${esc(e.text.replace(/\s+/g, " ").slice(0, 200))}</span><span class="dim small">${hm(e.m.createdAt)}</span></div>`).join("") + typing
+    || `<div class="dim small" style="padding:12px">${all.length ? "Ничего не найдено" : "Событий пока нет"}</div>`;
+  if (list.dataset.h !== html) {
+    const atBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 60;
+    list.innerHTML = html; list.dataset.h = html; if (atBottom) list.scrollTop = list.scrollHeight;
+  }
+  const sel = all.find(e => String(e.m.id) === S.ev), d = $("#evdetail");
+  const detail = !sel ? `<div class="empty">Выберите событие, чтобы посмотреть подробности<button class="btn sm" data-watch>${icon("play_arrow")}Смотреть терминал</button></div>`
+    : sel.m.role === "tool" ? `<pre>${esc(Object.entries(args(sel.m)).map(([k, x]) => `${k}: ${typeof x === "string" ? x : JSON.stringify(x)}`).join("\n").slice(0, 4000))}</pre>${sel.m.content ? `<pre>${esc(sel.m.content.slice(0, 12000))}</pre>` : ""}`
+    : `<div class="md">${md(sel.text)}</div>`;
+  if (d.dataset.h !== detail) {
+    d.innerHTML = detail; d.dataset.h = detail;
+    const watch = d.querySelector("[data-watch]"); if (watch) watch.onclick = () => $('[data-tab="shell"]').click();
+  }
 }
 function planTab() {
   const items = S.chat?.plan || [], done = items.filter(x => x.status === "done").length;
@@ -1178,15 +1222,16 @@ async function botsPage() {
       <div class="dim small">${b.model ? esc(b.model.split("|").pop()) : "модель по умолчанию"} · автоматизаций: ${b.tasks.filter(t => t.enabled).length}/${b.tasks.length}</div></div>
       <button class="btn sm" data-go="s/${esc(b.chatId)}">${icon("forum")}Чат</button><button class="ib" data-go="bot/${esc(b.id)}">${icon("tune")}</button></div>`).join("") || '<div class="empty">Ботов пока нет. Создайте из шаблона или с нуля.</div>',
     `<button class="btn sm primary" id="bNew">${icon("add")}Новый бот</button>`);
-  $("#bNew").onclick = () => {
-    dialog(`<h3>Новый бот</h3><div class="muted small">Шаблон даёт только инструкции. Память, секреты и подключения у каждого бота свои.</div>
-      ${[{id: "", name: "С нуля", icon: "add", description: "Пустые инструкции"}, ...templates].map(t => `<div class="card row" data-tpl="${esc(t.id)}" style="cursor:pointer">${icon(t.icon)}<div class="grow"><div style="font-weight:600">${esc(t.name)}</div><div class="muted small">${esc(t.description)}</div></div></div>`).join("")}
-      <label class="field"><span>Имя (необязательно)</span><input id="bN"></label><div class="row" style="justify-content:flex-end"><button class="btn ghost" onclick="closeDialog()">Отмена</button></div>`);
-    $$("[data-tpl]").forEach(e => e.onclick = async () => {
-      const name = $("#bN").value.trim() || (e.dataset.tpl ? "" : prompt("Имя бота") || "");
-      try { const b = await api("/api/bots", {method: "POST", body: {template: e.dataset.tpl, name}}); closeDialog(); await refreshChats(); go("bot/" + b.id); } catch (x) { toast(x.message); }
-    });
-  };
+  $("#bNew").onclick = () => newBotDialog(templates);
+}
+function newBotDialog(templates) {
+  dialog(`<h3>Новый бот</h3><div class="muted small">Шаблон даёт только инструкции. Память, секреты и подключения у каждого бота свои.</div>
+    ${[{id: "", name: "С нуля", icon: "add", description: "Пустые инструкции"}, ...templates].map(t => `<div class="card row" data-tpl="${esc(t.id)}" style="cursor:pointer">${icon(t.icon)}<div class="grow"><div style="font-weight:600">${esc(t.name)}</div><div class="muted small">${esc(t.description)}</div></div></div>`).join("")}
+    <label class="field"><span>Имя (необязательно)</span><input id="bN"></label><div class="row" style="justify-content:flex-end"><button class="btn ghost" onclick="closeDialog()">Отмена</button></div>`);
+  $$("[data-tpl]").forEach(e => e.onclick = async () => {
+    const name = $("#bN").value.trim() || (e.dataset.tpl ? "" : prompt("Имя бота") || "");
+    try { const b = await api("/api/bots", {method: "POST", body: {template: e.dataset.tpl, name}}); closeDialog(); await refreshChats(); go("bot/" + b.id); } catch (x) { toast(x.message); }
+  });
 }
 async function botEdit(id) {
   const [{bots}, vs, mcp, mem, groups, soc, inf] = await Promise.all([api("/api/bots"), api("/api/vault"), api("/api/mcp").catch(() => []), api(`/api/bots/${id}/memory`).catch(() => ({content: ""})), loadModels(), api("/api/socials").catch(() => ({slack: false, status: {}})), api("/api/infra").catch(() => ({hosts: []}))]);
