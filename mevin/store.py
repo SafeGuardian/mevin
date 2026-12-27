@@ -105,7 +105,7 @@ class Store:
         for d in (self.chats_dir, self.kb_dir, self.skills_dir, self.files_dir, self.workspace, self.root / "images"):
             d.mkdir(parents=True, exist_ok=True)
         self.lock = threading.RLock()
-        self.db = sqlite3.connect(self.root / "mirage.db", check_same_thread=False, isolation_level=None)
+        self.db = sqlite3.connect(self.root / "mirage.db", check_same_thread=False, isolation_level=None, cached_statements=0)
         self.db.row_factory = sqlite3.Row
         self.db.executescript("""
             PRAGMA journal_mode=WAL;

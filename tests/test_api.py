@@ -1,9 +1,11 @@
+import asyncio
 import base64
+import threading
 
 import pytest
 from fastapi.testclient import TestClient
 
-from mevin import config, main
+from mevin import bots, config, main, store
 
 
 @pytest.fixture()
@@ -237,3 +239,41 @@ def test_removed_skills_leave_the_cache(client):
     (main.store.skills_dir / b / "SKILL.md").unlink()
     client.get("/api/skills")
     assert not main.store._skill_cache
+
+
+def test_telegram_webhook_rejects_an_unknown_caller(client):
+    from mevin import socials
+    assert client.post("/api/telegram/nobot", json={"update_id": 1}).status_code == 404
+    got = []
+
+    async def handle(u):
+        got.append(u["update_id"])
+    socials.WEBHOOKS["b9"] = ("s3cret", handle, asyncio.Lock())
+    try:
+        r = client.post("/api/telegram/b9", json={"update_id": 7}, headers={"X-Telegram-Bot-Api-Secret-Token": "s3cret"})
+        assert r.status_code == 200 and client.post("/api/telegram/b9", json={}).status_code == 404
+        client.get("/api/me")
+    finally:
+        del socials.WEBHOOKS["b9"]
+    assert got == [7]
+
+
+def test_concurrent_inbox_reads(tmp_path):
+    s = store.Store(tmp_path)
+    bots.init_db(s)
+    for i in range(50):
+        bots.add(s, None, None, "fyi", str(i))
+    errors = []
+
+    def read():
+        for _ in range(100):
+            try:
+                assert len(bots.inbox(s, True)) == 50
+            except Exception as e:
+                errors.append(e)
+    threads = [threading.Thread(target=read) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errors
