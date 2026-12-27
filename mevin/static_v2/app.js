@@ -1280,6 +1280,7 @@ async function botEdit(id) {
   const models = groups.flatMap(g => g.models.map(m => [m, `${g.name} / ${g.id ? m.slice(g.id.length + 1) : m}`]));
   const so = b.socials || {}, tg = so.telegram || {}, sl = so.slack || {}, st = soc.status[id] || {};
   const vsel = (sid, cur) => `<select id="${sid}"><option value="">не выбран</option>${vs.map(v => `<option value="${esc(v.name)}" ${v.name === cur ? "selected" : ""}>${esc(v.name)}</option>`).join("")}</select>`;
+  let tokenName = tg.token;
   const badge = (p, on) => { const t = st[p]; return `<span class="badge ${!t ? "" : t.startsWith("работает") ? "working" : t.startsWith("ошибка") || t.startsWith("нет") ? "error" : "waiting"}">${esc(t || (on ? "подключается…" : "не подключён"))}</span>`; };
   const socialsHtml = `<div class="card social"><div class="row">${icon("send")}<b class="grow">Telegram</b>${badge("telegram", tg.token)}</div>
     ${tg.token ? '<div class="dim small">Пишите боту в личку или упоминайте его в группе.</div>' : `<ol class="steps"><li>Откройте <a href="https://t.me/BotFather" target="_blank" rel="noopener">@BotFather</a>, отправьте /newbot и скопируйте токен.</li><li>Вставьте токен ниже: он сохранится в «Сейфе».</li><li>Укажите свой id и нажмите «Подключить». Не знаете id — напишите боту, он пришлёт его в ответ.</li></ol>`}
@@ -1311,10 +1312,15 @@ async function botEdit(id) {
     try {
       const fresh = $("#bTgNew").value.trim();
       if (fresh) {
-        const name = `Telegram · ${$("#bN").value.trim()}`.slice(0, 80), eid = vs.find(v => v.name === name)?.id || "tg" + Date.now().toString(36);
+        const base = `Telegram · ${$("#bN").value.trim()}`.slice(0, 74), taken = n => vs.find(v => (v.name || "").trim().toLowerCase() === n.toLowerCase());
+        const mine = n => n === tokenName && !bots.some(x => x.id !== id && x.socials?.telegram?.token === n);
+        let name = base;
+        for (let i = 2; taken(name) && !mine(name); i++) name = `${base} ${i}`;
+        const eid = taken(name)?.id || "tg" + Date.now().toString(36);
         await api(`/api/vault/${eid}`, {method: "PUT", body: {name, kind: "token", secret: fresh}});
         $("#bTgT").add(new Option(name, name, false, true));
         if (!vs.some(v => v.id === eid)) vs.push({id: eid, name});
+        tokenName = name;
         $("#bTgNew").value = "";
       }
       await api(`/api/bots/${id}`, {method: "PUT", body: {name: $("#bN").value, model: $("#bM").value, description: $("#bD").value, role: $("#bI").value,
