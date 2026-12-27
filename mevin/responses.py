@@ -89,6 +89,7 @@ class Stream:
 
     def __init__(self):
         self.reasoning, self.streamed, self.parts, self.calls = [], set(), 0, False
+        self.unfinished = set()  # announced tool calls whose arguments are not complete yet
 
     def event(self, ev: dict):
         kind, i = ev.get("type") or "", ev.get("output_index", 0)
@@ -102,11 +103,16 @@ class Stream:
             return _chunk({"reasoning": "\n\n"}) if self.parts > 1 else None
         if kind == "response.output_item.added" and item.get("type") == "function_call":
             self.calls = True
+            self.unfinished.add(i)
             return _call(i, id=item.get("call_id"), name=item.get("name"))
         if kind == "response.function_call_arguments.delta":
             self.streamed.add(i)
             return _call(i, arguments=delta)
+        if kind == "response.function_call_arguments.done":
+            self.unfinished.discard(i)
         if kind == "response.output_item.done":
+            if item.get("type") == "function_call":
+                (self.unfinished.add if item.get("status") == "incomplete" else self.unfinished.discard)(i)
             if item.get("type") == "reasoning" and item.get("encrypted_content"):
                 self.reasoning.append({"type": "reasoning", "summary": item.get("summary") or [], "encrypted_content": item["encrypted_content"]})
             elif item.get("type") == "function_call" and i not in self.streamed:
@@ -120,7 +126,8 @@ class Stream:
             u = res.get("usage")
             usage = u and {"prompt_tokens": u.get("input_tokens"), "completion_tokens": u.get("output_tokens"),
                            "prompt_tokens_details": u.get("input_tokens_details"), "completion_tokens_details": u.get("output_tokens_details")}
-            return {"choices": [{"delta": {}, "finish_reason": finish}], "usage": usage}
+            dropped = self.unfinished if kind == "response.incomplete" else set()
+            return {"choices": [{"delta": {}, "finish_reason": finish}], "usage": usage, "dropped": dropped}
         if kind in ("response.failed", "error"):
             e = (ev.get("response") or {}).get("error") or ev.get("error") or ev
             return {"error": e.get("message") or e.get("code") or "ошибка ответа модели"}

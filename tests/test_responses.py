@@ -108,3 +108,18 @@ def test_effort_rejected_only_in_error_param(monkeypatch):
     seen = serve(monkeypatch, [(400, CONFLICT), (400, "Unsupported value.", "reasoning.effort"), TEXT])
     assert ask([{"role": "user", "content": "q"}])["content"] == "готово"
     assert seen[-1][1]["reasoning"] == {"summary": "auto"}
+
+
+def test_truncated_tool_calls_are_dropped(monkeypatch):
+    def added(i, name):
+        return {"type": "response.output_item.added", "output_index": i, "item": {"type": "function_call", "call_id": name, "name": "ls", "arguments": ""}}
+
+    def item_done(i, name, status, arguments):
+        return {"type": "response.output_item.done", "output_index": i, "item": {"type": "function_call", "call_id": name, "name": "ls", "status": status, "arguments": arguments}}
+
+    cut = {"type": "response.incomplete", "response": {"incomplete_details": {"reason": "max_output_tokens"}}}
+    serve(monkeypatch, [(400, CONFLICT), [added(0, "ok"), item_done(0, "ok", "completed", "{}"), added(1, "empty"), added(2, "part"),
+                                          {"type": "response.function_call_arguments.delta", "output_index": 2, "delta": '{"pa'},
+                                          item_done(2, "part", "incomplete", '{"pa'), item_done(3, "whole", "incomplete", ""), cut]])
+    r = ask([{"role": "user", "content": "q"}])
+    assert [t["id"] for t in r["tool_calls"]] == ["ok"] and r["finish"] == "length"
