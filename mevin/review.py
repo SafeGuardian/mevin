@@ -164,6 +164,10 @@ def router_for(get_store, get_vault, get_engines, admin) -> APIRouter:
         finally:
             llm.OPS_CONTEXT.reset(ctx)
 
+    def model_settings() -> dict:
+        s = get_store().settings()
+        return {**s, "model": (s.get("reviewModel") or "").strip() or s.get("model", ""), "plannerModel": ""}
+
     def saved(repo: str, number: int):
         return get_store().root / "reviews" / f"{repo.replace('/', '__')}__{number}.json"
 
@@ -198,7 +202,7 @@ def router_for(get_store, get_vault, get_engines, admin) -> APIRouter:
         text, skipped = pr_prompt(pr)
         try:
             with policy():
-                answer = await smart.judge(get_store().settings(), REVIEW_PROMPT, text, 0.1)
+                answer = await smart.judge(model_settings(), REVIEW_PROMPT, text, 0.1)
         except (llm.LlmError, httpx.HTTPError) as e:
             raise HTTPException(502, f"Модель не ответила: {e}")
         d = smart.parse_json(answer)
@@ -220,7 +224,7 @@ def router_for(get_store, get_vault, get_engines, admin) -> APIRouter:
         system = f"{CHAT_PROMPT}\n\n{pr_prompt(pr)[0]}"
         try:
             with policy():
-                r = await llm.chat(get_store().settings(), [{"role": "system", "content": system}, *history], [])
+                r = await llm.chat(model_settings(), [{"role": "system", "content": system}, *history], [])
         except (llm.LlmError, httpx.HTTPError) as e:
             raise HTTPException(502, f"Модель не ответила: {e}")
         return {"content": r.get("content") or ""}
