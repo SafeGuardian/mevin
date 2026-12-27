@@ -655,7 +655,7 @@ function progressEvents(c) {
     if (m.role === "error") return [{m, kind: "error", status: "failed", icon: "error", title: "Ошибка", text: m.content || ""}];
     if (m.role !== "tool") return [];
     const [ic, label, key] = toolMeta(m.toolName || ""), v = key ? args(m)[key] : "";
-    return [{m, kind: m.toolName || "tool", status: m.toolStatus === "ERROR" ? "failed" : m.toolStatus === "RUNNING" ? "running" : "done", icon: ic, title: label, text: typeof v === "string" ? v : JSON.stringify(v ?? "")}];
+    return [{m, kind: m.toolName || "tool", status: ["ERROR", "DENIED"].includes(m.toolStatus) || /^(\[?exit (?!0\b)-?\d|run_checks: FAILED)/.test(m.content || "") ? "failed" : m.toolStatus === "RUNNING" ? "running" : "done", icon: ic, title: label, text: typeof v === "string" ? v : JSON.stringify(v ?? "")}];
   });
 }
 function eventMatches(e, query) {
