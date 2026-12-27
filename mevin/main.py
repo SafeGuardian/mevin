@@ -74,6 +74,7 @@ async def lifespan(app):
     if resumed:
         logging.info("resumed chats after restart: %s", resumed)
     yield
+    await socials.drain_webhooks()
     runner.shutting_down = True
     try:
         await runner.browser.close()

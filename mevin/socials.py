@@ -108,6 +108,14 @@ def webhook_hook(key: str, secret: str):
     return hook if hook and hmac.compare_digest(hook[0].encode(), secret.encode()) else None
 
 
+async def drain_webhooks(timeout: float = 30):
+    """Telegram does not send an acknowledged update again, so shutdown waits for the queued ones."""
+    if _UPDATES:
+        _, left = await asyncio.wait(set(_UPDATES), timeout=timeout)
+        if left:
+            log.warning("telegram: %d updates not handled before shutdown", len(left))
+
+
 def webhook_update(hook, u: dict):
     task = asyncio.get_running_loop().create_task(_handle_update(hook[1], u, hook[2]))
     _UPDATES.add(task)

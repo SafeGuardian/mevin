@@ -259,3 +259,19 @@ def test_webhook_base_needs_https(monkeypatch):
     monkeypatch.setattr(socials.config, "PUBLIC_URL", "http://127.0.0.1:8030")
     assert socials.webhook_base({}) == ""
     assert socials.webhook_base({"publicUrl": "https://m.example/"}) == "https://m.example"
+
+
+def test_shutdown_drains_queued_webhook_updates():
+    got = []
+
+    async def handle(u):
+        await asyncio.sleep(0.01)
+        got.append(u["update_id"])
+
+    async def go():
+        hook = ("s", handle, asyncio.Lock())
+        for i in (11, 12, 13):
+            socials.webhook_update(hook, {"update_id": i})
+        await socials.drain_webhooks()
+    asyncio.run(go())
+    assert got == [11, 12, 13]
