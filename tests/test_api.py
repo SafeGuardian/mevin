@@ -217,3 +217,12 @@ def test_brief_skills_and_cached_chat_list(client):
     assert row["count"] == 1 and row["status"] == "error"
     client.delete(f"/api/chats/{cid}")
     assert all(c["id"] != cid for c in client.get("/api/chats").json())
+
+
+def test_dismiss_keeps_an_answered_inbox_item(client):
+    assert client.post("/api/login", json={"password": "pw"}).status_code == 200
+    iid = main.bots.add(main.store, None, None, "fyi", "Отчёт")["id"]
+    assert client.post(f"/api/inbox/{iid}/answer", json={"answer": "принято"}).status_code == 200
+    assert client.post(f"/api/inbox/{iid}/dismiss").status_code == 200
+    item = main.bots.get(main.store, iid)
+    assert (item["status"], item["answer"]) == ("done", "принято")

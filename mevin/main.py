@@ -1193,8 +1193,8 @@ def inbox_snooze(iid: str, body: dict = Body(default={}), _: str = Depends(auth)
 
 @app.post("/api/inbox/{iid}/dismiss")
 def inbox_dismiss(iid: str, _: str = Depends(auth)):
-    _inbox(iid)
-    bots.close(store, iid, "dismissed")
+    if _inbox(iid)["status"] in ("open", "snoozed"):
+        bots.close(store, iid, "dismissed")
     return {"ok": True}
 
 
