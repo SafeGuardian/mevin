@@ -646,7 +646,7 @@ async function connection() {
   $("#cT").onclick = async () => {
     $("#cSt").innerHTML = '<span class="dim">Проверяю…</span>';
     S.settings = await api("/api/settings", {method: "PUT", body: body()});
-    const r = await api("/api/llm/models");
+    const r = await api("/api/llm/models?refresh=1");
     $("#cSt").innerHTML = r.ok ? `<span class="ok">Подключено • ${r.models.length} моделей</span>` : `<span class="err">${esc(r.error)}</span>`;
     $("#models").innerHTML = r.models.map(m => `<option value="${esc(m)}">`).join("");
   };

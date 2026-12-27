@@ -8,6 +8,13 @@ const S = {chats: [], chatId: null, chat: null, settings: {}, panel: localStorag
   open: new Set(), term: null, termSel: "agent", fileSel: null, filePath: "", lastFeed: "", lastSide: "", tick: 0, q: ""};
 const STATUS = {working: "Работает", waiting: "Ждёт ответа", sleeping: "Спит", done: "Готово", error: "Ошибка"};
 
+const loader = '<div class="loader"><span class="spin"></span>Загрузка…</div>';
+const loadingView = () => `<div class="mhead"><button class="ib menuonly" id="menu" onclick="openSide()">${icon("menu")}</button></div>${loader}`;
+function pageData(path) {
+  const nav = S.nav, stale = () => new Promise(() => {});
+  return api(path).then(r => nav === S.nav ? r : stale(), e => { if (nav === S.nav) throw e; return stale(); });
+}
+
 async function api(path, opts = {}) {
   const o = {method: opts.method || "GET", headers: {}, credentials: "same-origin"};
   if (opts.body !== undefined) { o.headers["Content-Type"] = "application/json"; o.body = JSON.stringify(opts.body); }
@@ -62,8 +69,8 @@ $("#loginForm").onsubmit = async e => {
 async function boot() {
   try { S.me = await api("/api/me"); } catch { return; }
   $("#login").classList.add("hidden"); $("#app").classList.remove("hidden");
-  S.settings = await api("/api/settings").catch(() => ({}));
-  await refreshChats();
+  $("#main").innerHTML = loadingView();
+  [S.settings] = await Promise.all([api("/api/settings").catch(() => ({})), refreshChats()]);
   if (needsOnboarding()) location.hash = "welcome";
   route();
   if (!S.loop) S.loop = setInterval(tick, 1200);
@@ -79,9 +86,13 @@ $("#scrim").onclick = () => { closeSide(); if (innerWidth <= 1100 && S.panel) to
 
 function route() {
   const h = decodeURIComponent(location.hash.slice(1));
-  S.term = null; S.lastFeed = "";
+  S.term = null; S.lastFeed = ""; S.nav = (S.nav || 0) + 1;
+  const cid = h.startsWith("s/") ? h.slice(2) : null;
+  S.botMode = botsOn() && (h === "bots" || h.startsWith("bot/") || (!!cid && inBots(cid)));
+  $("#app").classList.toggle("botmode", S.botMode);
   if (h.startsWith("s/")) { S.chatId = h.slice(2); S.chat = null; sessionView(); }
   else { S.chatId = null; S.chat = null; $("#panel").classList.add("hidden");
+    if (h && h !== "welcome") $("#main").innerHTML = loadingView();
     if (h === "inbox") inboxPage(); else if (h === "infra") infraPage(); else if (h === "bots") botsPage(); else if (h.startsWith("bot/")) botEdit(h.slice(4)); else if (h === "playbooks") playbooksPage(); else if (h.startsWith("pb/")) playbookEdit(h.slice(3)); else if (h === "schedule") schedulePage(); else if (h === "engines") enginesPage(); else if (h === "tasks") userTasksPage();
     else if (h === "welcome") onboarding();
     else if (h === "knowledge") kbPage(); else if (h === "skills") skillsPage(); else if (h === "vault") vaultPage(); else if (h === "settings") settingsPage(); else homeView(); }
@@ -89,45 +100,60 @@ function route() {
 }
 
 // ---------- sidebar ----------
-const NAV = [["inbox", "Нужно вам", "inbox"], ["bots", "Боты", "smart_toy"], ["infra", "Инфраструктура", "dns"], ["playbooks", "Плейбуки", "menu_book"], ["schedule", "Расписание", "schedule"], ["tasks", "Мои задачи", "task_alt"], ["engines", "Движки", "settings"], ["knowledge", "Знания", "psychology"], ["skills", "Навыки", "bolt"], ["vault", "Сейф", "key"], ["settings", "Настройки", "settings"]];
+const NAV = [["inbox", "Нужно вам", "inbox"], ["bots", "Боты", "smart_toy"], ["infra", "Инфраструктура", "dns"], ["playbooks", "Плейбуки", "menu_book"], ["schedule", "Расписание", "schedule"], ["tasks", "Мои задачи", "task_alt"], ["engines", "Движки", "manufacturing"], ["knowledge", "Знания", "psychology"], ["skills", "Навыки", "bolt"], ["vault", "Сейф", "key"], ["settings", "Настройки", "settings"]];
 const botsOn = () => S.settings.botsSection !== false, infraOn = () => S.settings.infraSection !== false;
-async function refreshChats() { try { S.chats = await api("/api/chats"); S.inboxN = (await api("/api/inbox")).length; if (botsOn()) S.bots = (await api("/api/bots")).bots; } catch {} }
+async function refreshChats() {
+  await Promise.all([api("/api/chats").then(r => S.chats = r), api(S.botMode ? "/api/inbox?all=1" : "/api/inbox").then(r => { S.inbox = r; S.inboxN = r.filter(i => i.status === "open").length; }), botsOn() && api("/api/bots").then(r => S.bots = r.bots)]).catch(() => {});
+}
+function botOfChat(c) {
+  const seen = new Set();
+  for (; c && !seen.has(c.id); c = S.chats.find(x => x.id === c.parentId)) {
+    seen.add(c.id);
+    const b = (S.bots || []).find(b => b.id === c.agentId || b.chatId === c.id);
+    if (b) return b;
+  }
+}
+const inBots = id => { const c = S.chats.find(x => x.id === id); return c ? !!botOfChat(c) : S.botMode; };
+function needsYou(bots) {
+  const items = (S.inbox || []).filter(i => bots.some(b => b.id === i.bot)), day = new Date().toDateString();
+  const open = items.filter(i => i.status === "open"), done = items.filter(i => i.status === "done" && new Date(i.updated_at).toDateString() === day);
+  const row = (i, cls) => `<div class="sess ${cls}" data-go="${cls && i.chat_id ? "s/" + esc(i.chat_id) : "inbox"}"><span class="dot ${cls ? "" : "waiting"}"></span><div class="grow"><div class="t ell">${esc(i.title)}</div><div class="sub ell">${esc(bots.find(b => b.id === i.bot).name)}</div></div></div>`;
+  return `<div class="sidehd sess-hd"><b class="grow">Нужно вам</b></div>${open.map(i => row(i, "")).join("") || '<div class="dim small" style="padding:4px 10px">Ничего не ждёт</div>'}
+    ${done.length ? `<div class="sgroup">Решено сегодня ${done.length}</div>${done.map(i => row(i, "resolved")).join("")}` : ""}`;
+}
+function botCard(b, h) {
+  const c = S.chats.find(x => x.id === b.chatId), on = S.chatId === b.chatId || h === "bot/" + b.id;
+  const sub = b.inbox ? "Ждут вас: " + b.inbox : c?.status === "working" ? "Работает…" : (c?.last?.content || b.description || "Диалогов пока нет").split("\n")[0];
+  return `<div class="botcard ${on ? "on" : ""}" data-go="s/${esc(b.chatId)}"><span class="bav">${icon(esc(b.avatar || "smart_toy"))}</span><div class="grow"><div class="t ell">${esc(b.name)}</div><div class="sub ell">${esc(sub)}</div></div><button class="ib" data-go="bot/${esc(b.id)}" title="Настройки бота">${icon("tune")}</button></div>`;
+}
+function railHtml(active) {
+  const items = [["", "Сессии", "home"], ...NAV.filter(([k]) => !(!botsOn() && k === "bots") && !(!infraOn() && k === "infra"))];
+  return `<nav class="rail"><span class="logo"></span>${items.map(([k, t, i]) => `<button class="ib ${active === k ? "on" : ""}" data-go="${k}" title="${t}">${icon(i)}${k === "inbox" && S.inboxN ? `<span class="cnt">${S.inboxN}</span>` : ""}</button>`).join("")}<span class="grow"></span>
+    <button class="ib" id="theme" title="Тема">${icon(document.documentElement.dataset.theme === "dark" ? "light_mode" : "dark_mode")}</button>${S.me?.classic ? `<a class="ib" href="${esc(S.me.classic)}" target="_blank" title="Классический интерфейс">${icon("open_in_new")}</a>` : ""}<button class="ib" id="logout" title="Выйти (${esc(agentName())})">${icon("logout")}</button></nav>`;
+}
 function sessRow(c, child) {
   const st = c.status || "done";
   return `<div class="sess ${child ? "child" : ""} ${c.id === S.chatId ? "on" : ""}" data-go="s/${esc(c.id)}"><span class="dot ${st}" title="${STATUS[st] || ""}"></span>
-    <div class="grow"><div class="t ell">${esc((c.title || "Сессия").replace(/^↳ /, ""))}</div><div class="sub ell">${st === "done" ? ago(c.updatedAt) : STATUS[st] + " · " + ago(c.updatedAt)}</div></div>
+    <div class="grow"><div class="t ell">${esc((c.title || "Сессия").replace(/^↳ /, ""))}</div><div class="sub ell ${st}">${st === "done" ? ago(c.updatedAt) : STATUS[st] + " · " + ago(c.updatedAt)}</div></div>
     <button class="ib x" data-del="${esc(c.id)}" title="Удалить">${icon("delete")}</button></div>`;
 }
 function renderSide(force) {
   const q = S.q.trim().toLowerCase();
-  const all = S.chats.filter(c => !q || (c.title || "").toLowerCase().includes(q) || (c.last?.content || "").toLowerCase().includes(q));
-  const kids = {}; all.filter(c => c.parentId).forEach(c => (kids[c.parentId] ||= []).push(c));
-  const bots = botsOn() ? S.bots || [] : [], ofBot = c => bots.some(b => b.id === c.agentId);
-  const roots = all.filter(c => !c.parentId || !all.some(p => p.id === c.parentId)), botRoots = roots.filter(ofBot);
+  const bots = botsOn() ? S.bots || [] : [], main = new Set(bots.map(b => b.chatId));
+  const found = c => !q || (c.title || "").toLowerCase().includes(q) || (c.last?.content || "").toLowerCase().includes(q);
+  const all = S.chats.filter(c => !main.has(c.id) && (!botsOn() || !!botOfChat(c) === !!S.botMode) && found(c));
+  const roots = all.filter(c => !c.parentId || !all.some(p => p.id === c.parentId));
+  const tree = (c, child) => sessRow(c, child) + all.filter(k => k.parentId === c.id).map(k => tree(k, true)).join("");
+  const list = roots.map(c => tree(c)).join("") || '<div class="dim small" style="padding:4px 10px">Сессий пока нет</div>';
   const h = location.hash.slice(1);
-  let botList = "";
-  if (botsOn()) {
-    botList = `<div class="sgroup bothead" data-go="bots">Mevin Bots</div>` + bots.map(b => {
-      const cs = botRoots.filter(c => c.agentId === b.id).sort((x, y) => y.updatedAt - x.updatedAt), shut = localStorage["bf_" + b.id] === "1";
-      return `<div class="sess botrow ${h === "bot/" + b.id ? "on" : ""}" data-go="bot/${esc(b.id)}">${icon(esc(b.avatar || "smart_toy"))}<div class="grow"><div class="t ell">${esc(b.name)}</div><div class="sub ell">${cs.length ? cs.length + " " + plural(cs.length, "диалог", "диалога", "диалогов") : "Диалогов пока нет"}${b.inbox ? " · ждут вас: " + b.inbox : ""}</div></div>
-        ${cs.length && !q ? `<button class="ib" data-bfold="${esc(b.id)}" title="${shut ? "Показать диалоги" : "Скрыть диалоги"}">${icon(shut ? "expand_more" : "expand_less")}</button>` : ""}</div>` +
-        (shut && !q ? "" : cs.map(c => sessRow(c, true) + (kids[c.id] || []).map(k => sessRow(k, true)).join("")).join(""));
-    }).join("") || `<div class="dim small" style="padding:4px 10px">Ботов пока нет</div>`;
-  }
-  const day = 86400000, now = Date.now(), groups = [["Сейчас в работе", c => ["working", "waiting", "sleeping"].includes(c.status)], ["Сегодня", c => now - c.updatedAt < day], ["На этой неделе", c => now - c.updatedAt < 7 * day], ["Ранее", () => true]];
-  const used = new Set(); let list = "";
-  for (const [name, f] of groups) {
-    const items = roots.filter(c => !used.has(c.id) && !ofBot(c) && f(c)); items.forEach(c => used.add(c.id));
-    if (!items.length) continue;
-    list += `<div class="sgroup">${name}</div>` + items.map(c => sessRow(c) + (kids[c.id] || []).map(k => sessRow(k, true)).join("")).join("");
-  }
-  const html = `<div class="shead"><div class="brand"><span class="logo"></span>Mevin</div><button class="ib" id="theme" title="Тема">${icon(document.documentElement.dataset.theme === "dark" ? "light_mode" : "dark_mode")}</button></div>
-    <button class="newbtn" data-go="">${icon("add")}Новая сессия<kbd>Ctrl K</kbd></button>
-    <div class="search">${icon("search", "dim")}<input id="q" placeholder="Поиск сессий" value="${esc(S.q)}"></div>
-    <div class="snav">${NAV.filter(([k]) => !(botsOn() && k === "bots") && !(!infraOn() && k === "infra")).map(([k, t, i]) => `<div class="nitem ${h === k ? "on" : ""}" data-go="${k}">${icon(i)}${t}${k === "inbox" && S.inboxN ? `<span class="cnt">${S.inboxN}</span>` : ""}</div>`).join("")}</div>
-    <div class="slist">${botList}${botList && list ? '<div class="sgroup">Сессии</div>' : ""}${list || '<div class="dim small" style="padding:16px 10px">Сессий пока нет</div>'}</div>
-    <div class="sfoot"><div class="me"><div class="av">${esc(agentName()[0] || "M")}</div><div class="grow ell small">${esc(agentName())}</div>
-      ${S.me?.classic ? `<a class="ib" href="${esc(S.me.classic)}" target="_blank" title="Классический интерфейс">${icon("open_in_new")}</a>` : ""}<button class="ib" id="logout" title="Выйти">${icon("logout")}</button></div></div>`;
+  const search = `<div class="search">${icon("search", "dim")}<input id="q" placeholder="Поиск сессий" value="${esc(S.q)}"></div>`;
+  const column = S.botMode ? `<div class="sidehd"><b class="grow">Боты</b><button class="ib" id="botAdd" title="Новый бот">${icon("add")}</button><button class="ib" data-go="bots" title="Все боты">${icon("tune")}</button></div>${search}
+      <div class="slist">${bots.filter(b => !q || b.name.toLowerCase().includes(q) || S.chats.some(c => c.id === b.chatId && found(c))).map(b => botCard(b, h)).join("") || '<div class="dim small" style="padding:4px 10px">Ботов пока нет</div>'}
+      ${needsYou(bots)}<div class="sidehd sess-hd"><b class="grow">Сессии</b></div>${list}</div>`
+    : `<div class="sidehd"><b class="grow">Сессии</b></div>
+      <button class="newbtn" data-go="">${icon("add")}Новая сессия<kbd>Ctrl K</kbd></button>${search}
+      <div class="slist"><div class="sgroup">${icon("schedule")}Недавние ${all.length}</div>${list}</div>`;
+  const html = `${railHtml(S.botMode ? "bots" : h.startsWith("s/") ? "" : h)}<div class="sidecol">${column}</div>`;
   if (!force && html === S.lastSide) return;
   const had = document.activeElement?.id === "q", pos = had ? $("#q").selectionStart : 0, sc = $(".slist")?.scrollTop || 0;
   $("#side").innerHTML = html; S.lastSide = html; $(".slist").scrollTop = sc;
@@ -135,12 +161,11 @@ function renderSide(force) {
   $("#q").oninput = e => { S.q = e.target.value; renderSide(); };
   $("#theme").onclick = () => { const t = document.documentElement.dataset.theme === "dark" ? "light" : "dark"; document.documentElement.dataset.theme = localStorage.theme = t; renderSide(true); };
   $("#logout").onclick = async () => { await api("/api/logout", {method: "POST"}); location.reload(); };
+  if ($("#botAdd")) $("#botAdd").onclick = async () => newBotDialog((await api("/api/bots")).templates);
 }
 document.addEventListener("click", async e => {
   const d = e.target.closest("[data-del]");
   if (d) { e.stopPropagation(); if (!confirm("Удалить сессию?")) return; await api(`/api/chats/${d.dataset.del}`, {method: "DELETE"}); await refreshChats(); if (d.dataset.del === S.chatId) go(""); else renderSide(true); return; }
-  const f = e.target.closest("[data-bfold]");
-  if (f) { e.stopPropagation(); const k = "bf_" + f.dataset.bfold; localStorage[k] = localStorage[k] === "1" ? "0" : "1"; renderSide(true); return; }
   const g = e.target.closest("[data-go]"); if (g) { go(g.dataset.go); return; }
 });
 
@@ -198,7 +223,7 @@ async function openPlus(btn) {
     {icon: "menu_book", name: "Плейбук", sub: "Вставить инструкцию плейбука", k: "p"}, {icon: "folder", name: "Папка телефона", sub: "Работать с подключённой папкой", k: "f"},
     {icon: "key", name: "Секрет", sub: "Сослаться на запись сейфа (значение агент не видит)", k: "v"}], async x => {
     if (x.k === "s") pickList(btn, "Сессия", S.chats.filter(c => c.id !== S.chatId).slice(0, 60).map(c => ({icon: "forum", name: c.title || "Сессия", sub: c.id, id: c.id})), c => insertText(`[сессия «${c.name}»: прочитай через chat_read(chat_id="${c.id}")] `));
-    if (x.k === "k") { const sk = (await api("/api/skills").catch(() => [])).filter(k => k.enabled); pickList(btn, "Навык", sk.slice(0, 300).map(k => ({icon: "auto_awesome", name: k.name, sub: k.description, dir: k.dir})), k => insertText(`[используй навык ${k.dir}: skill_load] `)); }
+    if (x.k === "k") { const sk = (await api("/api/skills?brief=1").catch(() => [])).filter(k => k.enabled); pickList(btn, "Навык", sk.slice(0, 300).map(k => ({icon: "auto_awesome", name: k.name, sub: k.description, dir: k.dir})), k => insertText(`[используй навык ${k.dir}: skill_load] `)); }
     if (x.k === "p") { const pb = await api("/api/playbooks").catch(() => []); pickList(btn, "Плейбук", pb.map(p => ({icon: "menu_book", name: p.title, sub: p.description, p})), x => insertText(`\n[Плейбук «${x.p.title}»]\n${x.p.body || x.p.content || ""}\n`)); }
     if (x.k === "f") { const fs = await api("/api/files").catch(() => []); pickList(btn, "Папка телефона", fs.map(f => ({icon: "folder", name: f.name})), f => insertText(`[папка телефона ${f.name}/] `)); }
     if (x.k === "v") { const vs = await api("/api/vault").catch(() => []); pickList(btn, "Секрет", vs.map(v => ({icon: "key", name: v.name, sub: v.type})), v => insertText(`[секрет «${v.name}» из сейфа] `)); }
@@ -307,14 +332,17 @@ function updSend() {
 
 // ---------- home ----------
 async function homeView() {
-  const pbs = await api("/api/playbooks").catch(() => []);
-  const recent = S.chats.filter(c => !c.parentId).slice(0, 5);
+  const bots = botsOn() ? S.bots || [] : [];
   $("#main").innerHTML = `<div class="mhead"><button class="ib menuonly" id="menu">${icon("menu")}</button><span class="grow"></span></div>
-    <div class="home"><h1>Чем займёмся?</h1><div class="cin">${composer("Опишите задачу — агент спланирует, выполнит и напишет, если понадобится ваше решение", true)}</div>
-    <div class="chips">${pbs.slice(0, 8).map(p => `<button class="chip" data-pb="${esc(p.id)}">${icon("menu_book")}${esc(p.title)}</button>`).join("")}<button class="chip" data-go="pb/new">${icon("add")}Плейбук</button></div>
-    ${recent.length ? `<div class="recent"><div class="sgroup">Недавние сессии</div>${recent.map(c => sessRow(c)).join("")}</div>` : ""}</div>`;
+    <div class="home"><div class="brand big"><span class="logo"></span>Mevin</div><div class="cin">${composer("Опишите задачу — агент спланирует, выполнит и напишет, если понадобится ваше решение", true)}</div>
+    <div class="chips"><span class="spin" id="pbwait"></span><button class="chip" data-go="pb/new">${icon("add")}Плейбук</button></div>
+    ${bots.length ? `<div class="yourbots"><div class="sidehd"><span class="grow">Ваши боты</span><button class="btn sm ghost" data-go="bots">Все</button></div>${bots.map(b => botCard(b, "")).join("")}</div>` : ""}</div>`;
   $("#menu").onclick = openSide;
-  $$("[data-pb]").forEach(b => b.onclick = () => runPlaybook(pbs.find(p => p.id === b.dataset.pb)));
+  pageData("/api/playbooks").catch(() => []).then(pbs => {
+    const wait = $("#pbwait"); if (!wait) return;
+    wait.outerHTML = pbs.slice(0, 8).map(p => `<button class="chip" data-pb="${esc(p.id)}">${icon("menu_book")}${esc(p.title)}</button>`).join("");
+    $$("[data-pb]").forEach(b => b.onclick = () => runPlaybook(pbs.find(p => p.id === b.dataset.pb)));
+  });
   bindComposer(async () => {
     const t = $("#inp").value.trim(), images = (S.pending || []).splice(0); $("#inp").value = ""; drawPending();
     const c = await api("/api/chats", {method: "POST", body: S.nextModel ? {model: S.nextModel} : {}}); S.nextModel = "";
@@ -548,11 +576,13 @@ function ctxPct(c) {
   return Math.round(n / (S.settings.contextChars || 60000) * 100);
 }
 async function sessionView() {
-  $("#main").innerHTML = `<div class="mhead"><button class="ib menuonly" id="menu">${icon("menu")}</button><div class="title ell grow" id="ttl">…</div><span id="badge"></span>
+  const bot = S.botMode && botOfChat(S.chats.find(c => c.id === S.chatId));
+  S.tab = S.botMode ? localStorage.btab || "progress" : localStorage.tab || "shell"; S.ev = null;
+  $("#main").innerHTML = `<div class="mhead"><button class="ib menuonly" id="menu">${icon("menu")}</button><span id="crumb" class="row" style="gap:4px"></span><div class="title ell grow" id="ttl">…</div><span id="badge"></span>
     <button class="btn sm ghost ctx" id="ctx" title="Заполнение контекста — нажмите, чтобы сжать (/compress)"></button><span id="hbtns" class="row" style="gap:2px"></span>
     <button class="ib ${S.panel ? "on" : ""}" id="ptog" title="Панель: терминал, браузер, файлы, план">${icon("dock_to_left")}</button></div>
-    <div class="feed" id="feed"><div class="feedin" id="feedin"></div></div>
-    <div class="cwrap"><div class="cin"><div id="banner"></div>${composer("Напишите агенту… (Enter — отправить, /compress — сжать контекст)")}</div></div>`;
+    <div class="feed" id="feed"><div class="feedin" id="feedin">${loader}</div></div>
+    <div class="cwrap"><div class="cin"><div id="banner"></div>${composer(bot ? `Напишите боту «${bot.name}»… (Enter — отправить)` : "Напишите агенту… (Enter — отправить, /compress — сжать контекст)")}</div></div>`;
   $("#menu").onclick = openSide;
   $("#ptog").onclick = () => togglePanel();
   $("#cmp").onclick = $("#ctx").onclick = compressNow;
@@ -593,10 +623,12 @@ async function loadChat(scroll) {
   if (c.unchanged) { if (prev && prev.status === c.status) return; c = {...prev, status: c.status, running: c.running}; }
   S.chat = c; updModel();
   renderHead(); renderFeed(scroll); updSend(); voiceTick();
-  if (S.panel && (S.tab === "plan" || (S.tab === "shell" && S.termSel === "agent"))) renderPanelBody();
+  if (S.panel && (S.tab === "progress" || S.tab === "plan" || (S.tab === "shell" && S.termSel === "agent"))) renderPanelBody();
 }
 function renderHead() {
-  const c = S.chat, st = c.status || "done";
+  const c = S.chat, st = c.status || "done", bot = S.botMode && botOfChat(c);
+  const crumb = bot ? `<button class="ib bav" data-go="bot/${esc(bot.id)}" title="Настройки бота «${esc(bot.name)}»">${icon(esc(bot.avatar || "smart_toy"))}</button>${icon("chevron_right", "dim")}` : "";
+  if ($("#crumb").dataset.h !== crumb) { $("#crumb").innerHTML = crumb; $("#crumb").dataset.h = crumb; }
   $("#ttl").textContent = (c.title || "Сессия").replace(/^↳ /, "");
   const pl = c.plan || [], pd = pl.filter(x => x.status === "done").length;
   $("#badge").innerHTML = (pl.length ? `<span class="pprog" title="План: ${pd} из ${pl.length}"><i style="width:${Math.round(pd / pl.length * 100)}%"></i></span><span class="small dim hide-m">${pd}/${pl.length}</span> ` : "") + `<span class="badge ${st}">${st === "working" ? '<span class="spin" style="width:10px;height:10px"></span>' : `<span class="dot ${st}"></span>`}${STATUS[st]}</span>`;
@@ -637,13 +669,54 @@ function renderPanel() {
   if (!S.chatId || !S.panel) { p.classList.add("hidden"); if (innerWidth <= 1100) $("#scrim").classList.add("hidden"); return; }
   p.classList.remove("hidden");
   if (innerWidth <= 1100) $("#scrim").classList.remove("hidden");
-  p.innerHTML = `<div class="ptabs">${PTABS.map(([k, t, i]) => `<button class="ptab ${S.tab === k ? "on" : ""}" data-tab="${k}">${icon(i)}<span class="hide-m">${t}</span></button>`).join("")}<span class="grow"></span><button class="ib" id="pclose">${icon("close")}</button></div><div class="pbody" id="pbody"></div>`;
-  $$("[data-tab]").forEach(b => b.onclick = () => { S.tab = localStorage.tab = b.dataset.tab; S.term = null; renderPanel(); });
+  p.innerHTML = `<div class="ptabs">${(S.botMode ? [["progress", "Прогресс", "timeline"], ...PTABS] : PTABS).map(([k, t, i]) => `<button class="ptab ${S.tab === k ? "on" : ""}" data-tab="${k}">${icon(i)}<span class="${S.botMode && S.tab !== k ? "hidden" : "hide-m"}">${t}</span></button>`).join("")}<span class="grow"></span><button class="ib" id="pclose">${icon("close")}</button></div><div class="pbody" id="pbody"></div>`;
+  $$("[data-tab]").forEach(b => b.onclick = () => { S.tab = localStorage[S.botMode ? "btab" : "tab"] = b.dataset.tab; S.term = null; renderPanel(); });
   $("#pclose").onclick = () => togglePanel(false);
   renderPanelBody(true);
 }
 function renderPanelBody(init) {
-  if (S.tab === "shell") shellTab(init); else if (S.tab === "browser") { if (init) browserTab(); } else if (S.tab === "files") { if (init) filesTab(); } else planTab();
+  if (S.tab === "progress") progressTab(init); else if (S.tab === "shell") shellTab(init); else if (S.tab === "browser") { if (init) browserTab(); } else if (S.tab === "files") { if (init) filesTab(); } else planTab();
+}
+function progressEvents(c) {
+  return (c.messages || []).flatMap(m => {
+    if (m.role === "user" && !m.system) return [{m, kind: "user", icon: "chat_bubble", title: "", text: m.content || ""}];
+    if (m.role === "assistant" && m.content?.trim()) return [{m, kind: "message", icon: "forum", title: m.author || agentName(), text: m.content}];
+    if (m.role === "error") return [{m, kind: "error", status: "failed", icon: "error", title: "Ошибка", text: m.content || ""}];
+    if (m.role !== "tool") return [];
+    const [ic, label, key] = toolMeta(m.toolName || ""), v = key ? args(m)[key] : "";
+    return [{m, kind: m.toolName || "tool", status: ["ERROR", "DENIED"].includes(m.toolStatus) || /^(\[?exit (?!0\b)-?\d|run_checks: FAILED)/.test(m.content || "") ? "failed" : m.toolStatus === "RUNNING" ? "running" : "done", icon: ic, title: label, text: typeof v === "string" ? v : JSON.stringify(v ?? "")}];
+  });
+}
+function eventMatches(e, query) {
+  return query.toLowerCase().split(/\s+/).filter(Boolean).every(word => {
+    const not = word.startsWith("-"), [k, v] = (not ? word.slice(1) : word).split(/:(.*)/s);
+    const hit = k === "type" && v != null ? e.kind.toLowerCase().includes(v) : k === "status" && v != null ? (e.status || "") === v : `${e.title} ${e.text}`.toLowerCase().includes(not ? word.slice(1) : word);
+    return hit !== not;
+  });
+}
+function progressTab(init) {
+  const b = $("#pbody"); if (!b) return;
+  if (init || !$("#evlist")) {
+    b.innerHTML = `<div class="pbar"><input id="evq" class="grow" placeholder="Поиск или фильтр (type:shell, status:failed)…" value="${esc(S.evq || "")}"></div><div class="evlist" id="evlist"></div><div class="evdetail" id="evdetail"></div>`;
+    $("#evq").oninput = e => { S.evq = e.target.value; progressTab(); };
+    $("#evlist").onclick = e => { const r = e.target.closest("[data-ev]"); if (r) { S.ev = r.dataset.ev; progressTab(); } };
+  }
+  const all = progressEvents(S.chat || {}), shown = all.filter(e => eventMatches(e, S.evq || "")), list = $("#evlist");
+  const typing = S.chat?.status === "working" ? `<div class="ev dim"><span class="spin"></span><span class="shimmer">${esc(botOfChat(S.chat)?.name || agentName())} работает…</span></div>` : "";
+  const html = shown.map(e => `<div class="ev ${e.kind === "user" ? "head" : ""} ${e.status || ""} ${S.ev === String(e.m.id) ? "on" : ""}" data-ev="${esc(String(e.m.id))}">${icon(e.icon)}<span class="grow ell"><b>${esc(e.title)}</b> ${esc(e.text.replace(/\s+/g, " ").slice(0, 200))}</span><span class="dim small">${hm(e.m.createdAt)}</span></div>`).join("") + typing
+    || `<div class="dim small" style="padding:12px">${all.length ? "Ничего не найдено" : "Событий пока нет"}</div>`;
+  if (list.dataset.h !== html) {
+    const atBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 60;
+    list.innerHTML = html; list.dataset.h = html; if (atBottom) list.scrollTop = list.scrollHeight;
+  }
+  const sel = all.find(e => String(e.m.id) === S.ev), d = $("#evdetail");
+  const detail = !sel ? `<div class="empty">Выберите событие, чтобы посмотреть подробности<button class="btn sm" data-watch>${icon("play_arrow")}Смотреть терминал</button></div>`
+    : sel.m.role === "tool" ? `<pre>${esc(Object.entries(args(sel.m)).map(([k, x]) => `${k}: ${typeof x === "string" ? x : JSON.stringify(x)}`).join("\n").slice(0, 4000))}</pre>${sel.m.content ? `<pre>${esc(sel.m.content.slice(0, 12000))}</pre>` : ""}`
+    : `<div class="md">${md(sel.text)}</div>`;
+  if (d.dataset.h !== detail) {
+    d.innerHTML = detail; d.dataset.h = detail;
+    const watch = d.querySelector("[data-watch]"); if (watch) watch.onclick = () => $('[data-tab="shell"]').click();
+  }
 }
 function planTab() {
   const items = S.chat?.plan || [], done = items.filter(x => x.status === "done").length;
@@ -769,16 +842,19 @@ function page(title, sub, body, actions = "") {
   $("#main").innerHTML = `<div class="mhead"><button class="ib menuonly" id="menu">${icon("menu")}</button><div class="title grow">${esc(title)}</div>${actions}</div><div class="page"><div class="pagein">${sub ? `<p class="muted" style="margin-top:0">${sub}</p>` : ""}${body}</div></div>`;
   $("#menu").onclick = openSide;
 }
+function guide(ic, title, text, steps = [], button = "", target = "") {
+  return `<div class="guide">${icon(ic)}<b>${title}</b><div class="muted small">${text}</div>${steps.length ? `<ol class="steps">${steps.map(x => `<li>${x}</li>`).join("")}</ol>` : ""}${button ? `<button class="btn sm primary" onclick="document.getElementById('${target}').click()">${button}</button>` : ""}</div>`;
+}
 async function playbooksPage() {
-  const pbs = await api("/api/playbooks");
+  const pbs = await pageData("/api/playbooks");
   page("Плейбуки", "Сохранённые сценарии «как делать X». Запуск создаёт новую сессию; агент тоже может сохранять плейбуки сам.",
     pbs.map(p => `<div class="card row"><div class="grow"><div style="font-weight:600">${esc(p.title)}</div><div class="muted small ell">${esc(p.description || p.body.split("\n")[0])}</div></div>
-      <button class="btn sm" data-run="${esc(p.id)}">${icon("play_arrow")}Запустить</button><button class="ib" data-go="pb/${esc(p.id)}">${icon("edit")}</button></div>`).join("") || '<div class="empty">Плейбуков пока нет</div>',
-    `<button class="btn sm primary" data-go="pb/new">${icon("add")}Новый</button>`);
+      <button class="btn sm" data-run="${esc(p.id)}">${icon("play_arrow")}Запустить</button><button class="ib" data-go="pb/${esc(p.id)}">${icon("edit")}</button></div>`).join("") || guide("menu_book", "Плейбуков пока нет", "Плейбук — сохранённая инструкция для повторяющейся задачи.", ["Опишите шаги словами, как коллеге.", "Запускайте одной кнопкой или из чипов на главной.", "Можно попросить агента в чате: «сохрани это как плейбук»."], "Создать плейбук", "pbNew"),
+    `<button class="btn sm primary" data-go="pb/new" id="pbNew">${icon("add")}Новый</button>`);
   $$("[data-run]").forEach(b => b.onclick = () => runPlaybook(pbs.find(p => p.id === b.dataset.run)));
 }
 async function playbookEdit(id) {
-  const p = id === "new" ? {id: "pb" + Date.now().toString(36), title: "", description: "", body: ""} : (await api("/api/playbooks")).find(x => x.id === id);
+  const p = id === "new" ? {id: "pb" + Date.now().toString(36), title: "", description: "", body: ""} : (await pageData("/api/playbooks")).find(x => x.id === id);
   if (!p) return go("playbooks");
   page(id === "new" ? "Новый плейбук" : p.title, "", `<label class="field"><span>Название</span><input id="pT" value="${esc(p.title)}"></label>
     <label class="field"><span>Когда применять</span><input id="pD" value="${esc(p.description)}"></label>
@@ -789,9 +865,9 @@ async function playbookEdit(id) {
   $("#pX") && ($("#pX").onclick = async () => { if (confirm("Удалить плейбук?")) { await api(`/api/playbooks/${p.id}`, {method: "DELETE"}); go("playbooks"); } });
 }
 async function schedulePage() {
-  const ts = await api("/api/tasks");
+  const ts = await pageData("/api/tasks");
   const rows = ts.map(t => '<div class="card row"><span class="dot '+(t.last_status==="running"?"working":t.enabled?"done":"")+'"></span><div class="grow"><b>'+esc(t.title)+'</b><div class="muted small mono">'+esc(t.schedule)+' · '+(t.next_run?esc(new Date(t.next_run).toLocaleString("ru-RU")):"без следующего запуска")+'</div></div><button class="btn sm" data-trun="'+esc(t.id)+'">Сейчас</button><button class="btn sm" data-tedit="'+esc(t.id)+'">Изменить</button><button class="ib" data-tdel="'+esc(t.id)+'" title="Удалить">'+icon("delete")+'</button></div>').join("");
-  page("Расписание","Управление фоновыми задачами. Удаление расписания не останавливает уже запущенный чат.",rows||'<div class="empty">Задач нет</div>','<button id="tNew" class="btn primary">Новая</button>');
+  page("Расписание","Управление фоновыми задачами. Удаление расписания не останавливает уже запущенный чат.",rows||guide("schedule","Расписание пустое","Задачи, которые агент выполняет сам по таймеру.",["Нажмите «Новая» и опишите, что делать.","Задайте расписание: every 30m, cron (0 9 * * *) или once.","Или попросите в чате: «каждый день в 9 присылай сводку»."],"Создать задачу","tNew"),'<button id="tNew" class="btn primary">Новая</button>');
   const edit = t => {
     dialog('<h3>'+(t.id?"Изменить задачу":"Новая задача")+'</h3><label class="field"><span>Название</span><input id="tTitle" value="'+esc(t.title)+'"></label><label class="field"><span>Инструкция</span><textarea id="tPrompt">'+esc(t.prompt)+'</textarea></label><label class="field"><span>Расписание (cron, every 30m, once или manual)</span><input id="tSchedule" value="'+esc(t.schedule||"manual")+'"></label><label class="field"><span>ID профиля (пусто — основной)</span><input id="tAgent" value="'+esc(t.agent||"")+'"></label><label class="row"><input type="checkbox" id="tEnabled" '+(t.enabled!==false?"checked":"")+'> Включена</label><button class="btn primary" id="tSave">Сохранить</button>');
     $("#tSave").onclick=async()=>{try{await api(t.id?"/api/tasks/"+encodeURIComponent(t.id):"/api/tasks",{method:t.id?"PUT":"POST",body:{title:$("#tTitle").value,prompt:$("#tPrompt").value,schedule:$("#tSchedule").value,agent:$("#tAgent").value,enabled:$("#tEnabled").checked}});closeDialog();schedulePage();}catch(e){toast(e.message);}};
@@ -803,8 +879,9 @@ async function schedulePage() {
 }
 
 async function kbPage() {
-  const kb = await api("/api/knowledge");
+  const kb = await pageData("/api/knowledge");
   page("Знания", "memory.md, persona.md, rules.md и другие файлы, общие с телефоном.",
+    `<div class="note small">Что агент помнит между сессиями: memory.md — факты, persona.md — характер, rules.md — правила. Откройте файл, допишите пару строк и сохраните.</div>` +
     kb.map(k => `<div class="card row" data-kb="${esc(k.name)}" style="cursor:pointer">${icon("description")}<div class="grow"><div style="font-weight:600">${esc(k.name)}</div><div class="muted small ell">${esc(k.description || (k.content || "").slice(0, 120))}</div></div></div>`).join(""));
   $$("[data-kb]").forEach(c => c.onclick = () => {
     const k = kb.find(x => x.name === c.dataset.kb);
@@ -840,12 +917,12 @@ async function skillsPage(tab = S.skTab || "installed") {
   const tabs = `<div class="row" style="gap:6px;margin-bottom:12px">${[["installed", "Установленные"], ["market", "Магазин Claude"]].map(([k, n]) => `<button class="btn ${k === tab ? "primary" : "ghost"} sm" data-sktab="${k}">${n}</button>`).join("")}</div>`;
   const bindTabs = () => $$("[data-sktab]").forEach(b => b.onclick = () => skillsPage(b.dataset.sktab));
   if (tab === "installed") {
-    const sk = await api("/api/skills");
+    const sk = await pageData("/api/skills?brief=1");
     page("Навыки", `Установлено: ${sk.length}. В промпт они не попадают: агент находит нужные через skill_search и загружает через skill_load.`,
       tabs + `<div class="row" style="gap:8px;margin:0 0 10px"><div class="search grow" style="margin:0">${icon("search", "dim")}<input id="skQ" placeholder="Фильтр"></div>
       <button class="btn ghost sm" id="skZip">${icon("folder_zip")}Импорт ZIP</button><button class="btn ghost sm" id="skGit">${icon("cloud_download")}Из git</button><a class="btn ghost sm" href="/api/skills/export" download>${icon("download")}Экспорт ZIP</a><input type="file" id="skZipF" accept=".zip,application/zip" class="hidden"></div>
       <div id="skRepos"></div><div id="skL"></div>`);
-    const st = await api("/api/settings").catch(() => ({}));
+    const st = await pageData("/api/settings").catch(() => ({}));
     $("#skRepos").innerHTML = (st.skillGitRepos || []).map((r, i) => `<div class="card row small">${icon("lock", "dim")}<div class="grow ell">${esc(r.url)}${r.ref ? " · " + esc(r.ref) : ""}${r.secret ? ` · сейф: ${esc(r.secret)}` : ""}</div>
       <button class="btn sm ghost" data-rup="${i}">${icon("sync")}Обновить</button><button class="ib" data-rdel="${i}" title="Убрать источник">${icon("close")}</button></div>`).join("");
     $$("[data-rup]").forEach(b => b.onclick = async () => { const r = st.skillGitRepos[+b.dataset.rup]; b.disabled = true;
@@ -872,7 +949,7 @@ async function skillsPage(tab = S.skTab || "installed") {
           pkgDialog(b.url + (p.commit ? " @ " + p.commit.slice(0, 12) : ""), p.skills, (only, enabled) => api("/api/skills/import/git", {method: "POST", body: {...b, only, enabled, save, commit: p.commit}})); }
         catch (e) { toast(e.message); $("#gGo").disabled = false; $("#gGo").textContent = "Найти навыки"; } };
     };
-    const draw = q => { $("#skL").innerHTML = sk.filter(k => !q || (k.name + " " + (k.description || "")).toLowerCase().includes(q)).slice(0, 300).map(k => `<div class="card row">${icon("bolt")}<div class="grow" style="min-width:0"><div style="font-weight:600">${esc(k.name)}${k.version ? ` <span class="dim small">v${esc(k.version)}</span>` : ""}</div><div class="muted small ell">${esc(k.description || "")}</div>${skPerm(k)}</div>
+    const draw = q => { $("#skL").innerHTML = !sk.length ? guide("bolt", "Навыков пока нет", "Навык — готовая инструкция с файлами, которую агент подключает сам, когда она нужна.", ["Выберите навык в «Магазине Claude».", "Или импортируйте ZIP или git-репозиторий."]) : sk.filter(k => !q || (k.name + " " + (k.description || "")).toLowerCase().includes(q)).slice(0, 300).map(k => `<div class="card row">${icon("bolt")}<div class="grow" style="min-width:0"><div style="font-weight:600">${esc(k.name)}${k.version ? ` <span class="dim small">v${esc(k.version)}</span>` : ""}</div><div class="muted small ell">${esc(k.description || "")}</div>${skPerm(k)}</div>
       <button class="ib" data-skver="${esc(k.dir)}" title="Версии">${icon("history")}</button><a class="ib" href="/api/skills/export?dirs=${encodeURIComponent(k.dir)}" download title="Экспорт ZIP">${icon("download")}</a>
       <label class="row small"><input type="checkbox" data-sken="${esc(k.dir)}" ${k.enabled ? "checked" : ""}>Вкл</label><button class="ib" data-skdel="${esc(k.dir)}" title="Удалить">${icon("delete")}</button></div>`).join("") || '<div class="dim small">Нет навыков</div>';
       $$("[data-sken]").forEach(c => c.onchange = () => api(`/api/skills/${encodeURIComponent(c.dataset.sken)}/enabled`, {method: "PUT", body: {enabled: c.checked}}).then(() => toast(c.checked ? "Включён" : "Выключен")));
@@ -914,12 +991,12 @@ async function skillsPage(tab = S.skTab || "installed") {
 }
 async function vaultPage() {
   let vs;
-  try { vs = await api("/api/vault"); }
+  try { vs = await pageData("/api/vault"); }
   catch (e) { return page("Сейф", "", `<div class="card note block row">${icon("error")}<div class="grow">Сейф не открылся: ${esc(e.message)}</div><button class="btn sm" onclick="vaultPage()">Повторить</button></div>`); }
   const gh = vs.some(v => (v.name || "").toLowerCase().includes("github"));
   page("Сейф", "Секреты агента хранятся зашифрованными и вычищаются из вывода. Для git и PR нужна запись с именем github (тип token).",
     (gh ? "" : `<div class="card note block row">${icon("info")}<div class="grow">GitHub-токен не задан — git push и PR работать не будут.</div><button class="btn sm" id="addGh">Добавить</button></div>`) +
-    vs.map(v => `<div class="card row">${icon(v.kind === "ssh" ? "dns" : v.kind === "token" ? "key" : "password")}<div class="grow"><div style="font-weight:600">${esc(v.name)}</div><div class="muted small">${esc(v.kind)}${v.host ? " · " + esc(v.host) + (v.port && v.port != 22 ? ":" + esc(v.port) : "") : ""}${v.domains ? " · сайты: " + esc(v.domains) : ""}${v.description ? " · " + esc(v.description) : ""}</div></div><button class="ib" data-vdel="${esc(v.id)}">${icon("delete")}</button></div>`).join(""),
+    (vs.map(v => `<div class="card row">${icon(v.kind === "ssh" ? "dns" : v.kind === "token" ? "key" : "password")}<div class="grow"><div style="font-weight:600">${esc(v.name)}</div><div class="muted small">${esc(v.kind)}${v.host ? " · " + esc(v.host) + (v.port && v.port != 22 ? ":" + esc(v.port) : "") : ""}${v.domains ? " · сайты: " + esc(v.domains) : ""}${v.description ? " · " + esc(v.description) : ""}</div></div><button class="ib" data-vdel="${esc(v.id)}">${icon("delete")}</button></div>`).join("") || guide("key", "Сейф пуст", "Здесь хранятся пароли, токены и SSH-ключи. Агент пользуется ими, не видя значений.", ["Нажмите «Добавить» и выберите тип записи.", "Дайте понятное имя, например github или tg-bot.", "Выдайте запись боту в его настройках."], "Добавить секрет", "vAdd")),
     `<button class="btn sm ghost" id="vLog">${icon("history")}Журнал</button><button class="btn sm primary" id="vAdd">${icon("add")}Добавить</button>`);
   $("#vLog").onclick = async () => { const l = await api("/api/vault/audit").catch(e => (toast(e.message), [])); dialog(`<h3>Использование секретов</h3><div class="small" style="max-height:60vh;overflow:auto">${l.map(x => `<div class="row" style="gap:8px"><span class="dim">${new Date(x.t).toLocaleString("ru-RU")}</span><b>${esc(x.entry)}</b><span class="grow">${esc(x.use)}</span><span class="dim">${esc(x.who)}</span></div>`).join("") || "Пока пусто"}</div><div class="row" style="justify-content:flex-end"><button class="btn" onclick="closeDialog()">Закрыть</button></div>`); };
   const add = (name = "", kind = "token") => {
@@ -1098,13 +1175,13 @@ function infraMap(inf, box) {
 }
 async function infraPage() {
   let inf, vs;
-  try { [inf, vs] = await Promise.all([api("/api/infra"), api("/api/vault").catch(() => [])]); }
+  try { [inf, vs] = await Promise.all([pageData("/api/infra"), pageData("/api/vault").catch(() => [])]); }
   catch (e) { return page("Инфраструктура", "", `<div class="card note block">${esc(e.message)}</div>`); }
   if (location.hash.slice(1) !== "infra") return;
   S.infraView ??= localStorage.infraView || "list";
   const keys = vs.filter(v => v.kind === "ssh"), th = inf.thresholds;
   page("Инфраструктура", `Серверы опрашиваются по SSH раз в ${inf.interval} с. Ключ хранится в «Сейфе» одной записью типа ssh и подходит любому числу серверов. Боту сервер выдаётся на его странице: он видит состояние (infra_status) и выполняет команды (ssh_exec), не видя ключа. Тревоги приходят в «Нужно вам» и в канал отчётов ботов, которым выдан сервер.`,
-    S.infraView === "map" ? '<div id="iMap"></div>' : inf.hosts.map(h => hostCard(h, th)).join("") || '<div class="empty">Серверов пока нет</div>',
+    S.infraView === "map" ? '<div id="iMap"></div>' : inf.hosts.map(h => hostCard(h, th)).join("") + (inf.hosts.some(h => !h.local) ? "" : guide("dns", "Добавьте свои серверы", "Mevin опрашивает серверы по SSH и предупреждает о проблемах.", [`Добавьте в <a href="#vault">«Сейф»</a> запись типа ssh с приватным ключом.`, "Добавьте сервер: имя, адрес, пользователь и ключ.", "Выдайте сервер боту в его настройках."])),
     `<div class="seg" id="iView"><button data-v="list" class="${S.infraView === "map" ? "" : "on"}">Список</button><button data-v="map" class="${S.infraView === "map" ? "on" : ""}">Карта</button></div><button class="btn sm ghost" id="iTh">${icon("tune")}Пороги</button><button class="btn sm primary" id="iAdd">${icon("add")}Сервер</button>`);
   $$("#iView button").forEach(b => b.onclick = () => { S.infraView = localStorage.infraView = b.dataset.v; infraPage(); });
   if (S.infraView === "map") { $(".pagein")?.classList.add("wide"); infraMap(inf, $("#iMap")); }
@@ -1155,7 +1232,7 @@ async function infraPage() {
 // ---------- bots & inbox ----------
 const KIND = {decision: ["Решение", "alt_route"], review_pr: ["Ревью PR", "rate_review"], merge_pr: ["Мёрж PR", "merge"], permission: ["Доступ", "verified_user"], report: ["Отчёт", "summarize"], fyi: ["К сведению", "info"]};
 async function inboxPage() {
-  const [items, {bots}] = await Promise.all([api("/api/inbox"), api("/api/bots")]);
+  const [items, {bots}] = await Promise.all([pageData("/api/inbox"), pageData("/api/bots")]);
   const bn = id => bots.find(b => b.id === id)?.name || "Mevin";
   page("Нужно вам", "Решения, ревью, запросы доступа и отчёты ботов. Ответ уходит боту сообщением в его чат.",
     items.map(i => `<div class="card"><div class="row"><span class="badge">${icon(KIND[i.kind]?.[1] || "info")}${KIND[i.kind]?.[0] || i.kind}</span><div class="grow" style="font-weight:600">${esc(i.title)}</div><span class="dim small">${esc(bn(i.bot))} · ${ago(i.created_at)}</span></div>
@@ -1163,7 +1240,14 @@ async function inboxPage() {
       <div class="row" style="flex-wrap:wrap;margin-top:8px">${(i.options || []).map(o => `<button class="btn sm ${o === i.recommended ? "primary" : ""}" data-ans="${esc(i.id)}" data-v="${esc(o)}">${esc(o)}${o === i.recommended ? " · рекомендую" : ""}</button>`).join("")}
         <input class="grow" data-txt="${esc(i.id)}" placeholder="Ответить текстом…" style="min-width:160px"><button class="ib" data-send="${esc(i.id)}" title="Отправить">${icon("send")}</button>
         ${i.chat_id ? `<button class="ib" data-go="s/${esc(i.chat_id)}" title="Открыть чат">${icon("forum")}</button>` : ""}<button class="ib" data-snz="${esc(i.id)}" title="Отложить на 4 ч">${icon("snooze")}</button><button class="ib" data-dis="${esc(i.id)}" title="Скрыть">${icon("close")}</button></div></div>`).join("")
-    || '<div class="empty">Ничего не ждёт вашего решения</div>');
+    || '<div class="empty">Ничего не ждёт вашего решения</div>',
+    items.length ? `<button class="btn sm ghost" id="inboxClear">${icon("delete_sweep")}Очистить всё</button>` : "");
+  if (items.length) $("#inboxClear").onclick = async e => {
+    if (!confirm(`Скрыть все пункты (${items.length})?`)) return;
+    e.currentTarget.disabled = true;
+    await Promise.all(items.map(i => api(`/api/inbox/${i.id}/dismiss`, {method: "POST"}))).catch(x => toast(x.message));
+    await refreshChats(); inboxPage(); renderSide(true);
+  };
   const answer = async (id, v) => { if (!v.trim()) return; await api(`/api/inbox/${id}/answer`, {method: "POST", body: {answer: v}}).catch(e => toast(e.message)); toast("Отправлено"); await refreshChats(); inboxPage(); renderSide(true); };
   $$("[data-ans]").forEach(b => b.onclick = () => answer(b.dataset.ans, b.dataset.v));
   $$("[data-send]").forEach(b => b.onclick = () => answer(b.dataset.send, $(`[data-txt="${b.dataset.send}"]`).value));
@@ -1172,40 +1256,50 @@ async function inboxPage() {
   $$("[data-dis]").forEach(b => b.onclick = async () => { await api(`/api/inbox/${b.dataset.dis}/dismiss`, {method: "POST"}); inboxPage(); });
 }
 async function botsPage() {
-  const {bots, templates} = await api("/api/bots");
+  const {bots, templates} = await pageData("/api/bots");
   page("Боты", "Постоянные агенты, которые владеют своим участком работы: свой чат, инструкции, память, секреты и MCP. Задачи ведут в дочерних сессиях, работают по расписанию.",
     bots.map(b => `<div class="card row">${icon(b.avatar || "smart_toy")}<div class="grow"><div style="font-weight:600">${esc(b.name)}${b.inbox ? ` <span class="badge waiting">${b.inbox} ждут вас</span>` : ""}</div><div class="muted small ell">${esc(b.description || (b.role || "").split("\n")[0])}</div>
       <div class="dim small">${b.model ? esc(b.model.split("|").pop()) : "модель по умолчанию"} · автоматизаций: ${b.tasks.filter(t => t.enabled).length}/${b.tasks.length}</div></div>
-      <button class="btn sm" data-go="s/${esc(b.chatId)}">${icon("forum")}Чат</button><button class="ib" data-go="bot/${esc(b.id)}">${icon("tune")}</button></div>`).join("") || '<div class="empty">Ботов пока нет. Создайте из шаблона или с нуля.</div>',
+      <button class="btn sm" data-go="s/${esc(b.chatId)}">${icon("forum")}Чат</button><button class="ib" data-go="bot/${esc(b.id)}">${icon("tune")}</button></div>`).join("") || guide("smart_toy", "Ботов пока нет", "Бот — постоянный агент со своим чатом, памятью и доступами.", ["Создайте бота из шаблона или с нуля.", "Опишите в настройках, за что он отвечает.", "По желанию подключите Telegram и выдайте секреты."], "Создать бота", "bNew"),
     `<button class="btn sm primary" id="bNew">${icon("add")}Новый бот</button>`);
-  $("#bNew").onclick = () => {
-    dialog(`<h3>Новый бот</h3><div class="muted small">Шаблон даёт только инструкции. Память, секреты и подключения у каждого бота свои.</div>
-      ${[{id: "", name: "С нуля", icon: "add", description: "Пустые инструкции"}, ...templates].map(t => `<div class="card row" data-tpl="${esc(t.id)}" style="cursor:pointer">${icon(t.icon)}<div class="grow"><div style="font-weight:600">${esc(t.name)}</div><div class="muted small">${esc(t.description)}</div></div></div>`).join("")}
-      <label class="field"><span>Имя (необязательно)</span><input id="bN"></label><div class="row" style="justify-content:flex-end"><button class="btn ghost" onclick="closeDialog()">Отмена</button></div>`);
-    $$("[data-tpl]").forEach(e => e.onclick = async () => {
-      const name = $("#bN").value.trim() || (e.dataset.tpl ? "" : prompt("Имя бота") || "");
-      try { const b = await api("/api/bots", {method: "POST", body: {template: e.dataset.tpl, name}}); closeDialog(); await refreshChats(); go("bot/" + b.id); } catch (x) { toast(x.message); }
-    });
-  };
+  $("#bNew").onclick = () => newBotDialog(templates);
+}
+function newBotDialog(templates) {
+  dialog(`<h3>Новый бот</h3><div class="muted small">Шаблон даёт только инструкции. Память, секреты и подключения у каждого бота свои.</div>
+    ${[{id: "", name: "С нуля", icon: "add", description: "Пустые инструкции"}, ...templates].map(t => `<div class="card row" data-tpl="${esc(t.id)}" style="cursor:pointer">${icon(t.icon)}<div class="grow"><div style="font-weight:600">${esc(t.name)}</div><div class="muted small">${esc(t.description)}</div></div></div>`).join("")}
+    <label class="field"><span>Имя (необязательно)</span><input id="bN"></label><div class="row" style="justify-content:flex-end"><button class="btn ghost" onclick="closeDialog()">Отмена</button></div>`);
+  $$("[data-tpl]").forEach(e => e.onclick = async () => {
+    const name = $("#dialogBody #bN").value.trim() || (e.dataset.tpl ? "" : prompt("Имя бота") || "");
+    try { const b = await api("/api/bots", {method: "POST", body: {template: e.dataset.tpl, name}}); closeDialog(); await refreshChats(); go("bot/" + b.id); } catch (x) { toast(x.message); }
+  });
 }
 async function botEdit(id) {
-  const [{bots}, vs, mcp, mem, groups, soc, inf] = await Promise.all([api("/api/bots"), api("/api/vault"), api("/api/mcp").catch(() => []), api(`/api/bots/${id}/memory`).catch(() => ({content: ""})), loadModels(), api("/api/socials").catch(() => ({slack: false, status: {}})), api("/api/infra").catch(() => ({hosts: []}))]);
+  const [{bots}, vs, mcp, mem, groups, soc, inf] = await Promise.all([pageData("/api/bots"), pageData("/api/vault"), pageData("/api/mcp").catch(() => []), pageData(`/api/bots/${id}/memory`).catch(() => ({content: ""})), loadModels(), pageData("/api/socials").catch(() => ({slack: false, status: {}})), pageData("/api/infra").catch(() => ({hosts: []}))]);
   const b = bots.find(x => x.id === id); if (!b) return go("bots");
   const chk = (cls, list, on) => list.map(x => { const [v, t] = Array.isArray(x) ? x : [x, x]; return `<label class="row small" style="gap:6px"><input type="checkbox" class="${cls}" value="${esc(v)}" ${on.includes(v) ? "checked" : ""}>${esc(t)}</label>`; }).join("") || '<span class="dim small">нет</span>';
-  const models = groups.flatMap(g => g.models);
+  const models = groups.flatMap(g => g.models.map(m => [m, `${g.name} / ${g.id ? m.slice(g.id.length + 1) : m}`]));
+  if (b.model && !models.some(([m]) => m === b.model)) models.unshift([b.model, b.model.replace("|", " / ")]);
   const so = b.socials || {}, tg = so.telegram || {}, sl = so.slack || {}, st = soc.status[id] || {};
   const vsel = (sid, cur) => `<select id="${sid}"><option value="">не выбран</option>${vs.map(v => `<option value="${esc(v.name)}" ${v.name === cur ? "selected" : ""}>${esc(v.name)}</option>`).join("")}</select>`;
-  const socialsHtml = `<div class="field"><span>Telegram и Slack: с ботом можно говорить в личке и по упоминанию в группах, он пишет в выданные каналы</span>
-    <div class="grid2"><label class="field"><span>Telegram: токен бота из сейфа</span>${vsel("bTgT", tg.token)}</label>
-      <label class="field"><span>Telegram: id людей, которым можно писать боту</span><input id="bTgA" value="${esc(tg.allowed || "")}"></label>
-      <label class="field"><span>Slack: токен бота xoxb- из сейфа</span>${vsel("bSlB", sl.botToken)}</label>
-      <label class="field"><span>Slack: токен приложения xapp- из сейфа</span>${vsel("bSlA", sl.appToken)}</label>
-      <label class="field"><span>Slack: id людей (U…), которым можно писать боту</span><input id="bSlU" value="${esc(sl.allowed || "")}"></label>
-      <label class="field"><span>Канал для итогов автоматизаций (имя из списка ниже)</span><input id="bRep" value="${esc(so.report || "")}"></label></div>
-    <label class="field"><span>Каналы для публикаций: по строке «имя telegram|slack id»</span><textarea id="bCh" style="min-height:70px" placeholder="новости telegram -1001234567890&#10;релизы slack C0123456">${esc((so.channels || []).map(c => `${c.name} ${c.platform} ${c.id}`).join("\n"))}</textarea></label>
-    <div class="small dim">${["telegram", "slack"].map(p => st[p] ? `${p === "slack" ? "Slack" : "Telegram"}: ${esc(st[p])}` : "").filter(Boolean).join(" · ") || "Не подключён"}${soc.slack ? "" : ' · для Slack нужен модуль: pip install "mevin[socials]"'}</div></div>`;
+  let tokenName = tg.token;
+  const badge = (p, on) => { const t = st[p]; return `<span class="badge ${!t ? "" : t.startsWith("работает") ? "working" : t.startsWith("ошибка") || t.startsWith("нет") ? "error" : "waiting"}">${esc(t || (on ? "подключается…" : "не подключён"))}</span>`; };
+  const socialsHtml = `<div class="card social"><div class="row">${icon("send")}<b class="grow">Telegram</b>${badge("telegram", tg.token)}</div>
+    ${tg.token ? '<div class="dim small">Пишите боту в личку или упоминайте его в группе.</div>' : `<ol class="steps"><li>Откройте <a href="https://t.me/BotFather" target="_blank" rel="noopener">@BotFather</a>, отправьте /newbot и скопируйте токен.</li><li>Вставьте токен ниже: он сохранится в «Сейфе».</li><li>Укажите свой id и нажмите «Подключить». Не знаете id — напишите боту, он пришлёт его в ответ.</li></ol>`}
+    <div class="grid2"><label class="field"><span>${tg.token ? "Новый токен (если нужно заменить)" : "Токен от BotFather"}</span><input id="bTgNew" type="password" autocomplete="off" placeholder="123456:AA…"></label>
+      <label class="field"><span>Или токен из сейфа</span>${vsel("bTgT", tg.token)}</label></div>
+    <label class="field"><span>Кто может писать боту: id через пробел</span><input id="bTgA" value="${esc(tg.allowed || "")}" placeholder="123456789"></label>
+    <div class="row"><button class="btn sm primary" id="bTgGo">${tg.token ? "Сохранить" : "Подключить"}</button></div></div>
+  <details class="card social" ${sl.botToken ? "open" : ""}><summary class="row">${icon("tag")}<b class="grow">Slack</b>${badge("slack", sl.botToken)}</summary>
+    ${soc.slack ? "" : '<div class="dim small">Для Slack нужен модуль: pip install "mevin[socials]"</div>'}
+    <div class="grid2"><label class="field"><span>Токен бота xoxb- из сейфа</span>${vsel("bSlB", sl.botToken)}</label>
+      <label class="field"><span>Токен приложения xapp- из сейфа</span>${vsel("bSlA", sl.appToken)}</label></div>
+    <label class="field"><span>Кто может писать боту: id (U…) через пробел</span><input id="bSlU" value="${esc(sl.allowed || "")}"></label></details>
+  <details class="card social" ${so.channels?.length ? "open" : ""}><summary class="row">${icon("campaign")}<b class="grow">Каналы и отчёты</b></summary>
+    <div class="dim small">Куда бот может публиковать сообщения и присылать итоги автоматизаций.</div>
+    <label class="field"><span>Каналы: по строке «имя telegram|slack id»</span><textarea id="bCh" style="min-height:70px" placeholder="новости telegram -1001234567890&#10;релизы slack C0123456">${esc((so.channels || []).map(c => `${c.name} ${c.platform} ${c.id}`).join("\n"))}</textarea></label>
+    <label class="field"><span>Канал для итогов (имя из списка)</span><input id="bRep" value="${esc(so.report || "")}"></label></details>`;
   page(b.name, "", `<div class="grid2"><label class="field"><span>Имя</span><input id="bN" value="${esc(b.name)}"></label>
-      <label class="field"><span>Модель</span><select id="bM"><option value="">по умолчанию</option>${models.map(m => `<option value="${esc(m)}" ${m === b.model ? "selected" : ""}>${esc(m.split("|").pop())}</option>`).join("")}</select></label></div>
+      <label class="field"><span>Модель</span><select id="bM"><option value="">по умолчанию</option>${models.map(([m, label]) => `<option value="${esc(m)}" ${m === b.model ? "selected" : ""}>${esc(label)}</option>`).join("")}</select></label></div>
     <label class="field"><span>Описание</span><input id="bD" value="${esc(b.description || "")}"></label>
     <label class="field"><span>Инструкции (бот читает их в начале каждой сессии)</span><textarea id="bI" style="min-height:220px">${esc(b.role || "")}</textarea></label>
     <div class="grid2"><div class="field"><span>Секреты из сейфа, доступные боту</span>${chk("bS", vs.map(v => v.name), b.secrets || [])}</div>
@@ -1217,6 +1311,19 @@ async function botEdit(id) {
     <div class="row"><button class="btn primary" id="bSave">Сохранить</button><button class="btn" data-go="s/${esc(b.chatId)}">${icon("forum")}Чат бота</button><button class="btn" id="bShare">${icon("share")}Шаблон</button><span class="grow"></span><button class="btn danger" id="bDel">Удалить</button></div>`);
   $("#bSave").onclick = async () => {
     try {
+      const fresh = $("#bTgNew").value.trim();
+      if (fresh) {
+        const base = `Telegram · ${$("#bN").value.trim()}`.slice(0, 74), taken = n => vs.find(v => (v.name || "").trim().toLowerCase() === n.toLowerCase());
+        const mine = n => n === tokenName && !bots.some(x => x.id !== id && x.socials?.telegram?.token === n);
+        let name = base;
+        for (let i = 2; taken(name) && !mine(name); i++) name = `${base} ${i}`;
+        const eid = taken(name)?.id || "tg" + Date.now().toString(36);
+        await api(`/api/vault/${eid}`, {method: "PUT", body: {name, kind: "token", secret: fresh}});
+        $("#bTgT").add(new Option(name, name, false, true));
+        if (!vs.some(v => v.id === eid)) vs.push({id: eid, name});
+        tokenName = name;
+        $("#bTgNew").value = "";
+      }
       await api(`/api/bots/${id}`, {method: "PUT", body: {name: $("#bN").value, model: $("#bM").value, description: $("#bD").value, role: $("#bI").value,
         secrets: $$(".bS:checked").map(e => e.value), ...(infraOn() ? {infra: $$(".bH:checked").map(e => e.value)} : {}), mcp: $$(".bC:checked").map(e => e.value),
         socials: {telegram: {token: $("#bTgT").value, allowed: $("#bTgA").value}, slack: {botToken: $("#bSlB").value, appToken: $("#bSlA").value, allowed: $("#bSlU").value},
@@ -1225,15 +1332,44 @@ async function botEdit(id) {
       toast("Сохранено"); botEdit(id);
     } catch (e) { toast(e.message); }
   };
+  $("#bTgGo").onclick = () => $("#bSave").click();
   $$("[data-tog]").forEach(x => x.onclick = async () => { await api(`/api/tasks/${x.dataset.tog}`, {method: "PUT", body: {enabled: x.dataset.on !== "1"}}); botEdit(id); });
   $("#bShare").onclick = async () => { const t = await api(`/api/bots/${id}/template`); await navigator.clipboard?.writeText(JSON.stringify(t, null, 2)).catch(() => {}); toast("Шаблон (только инструкции) скопирован"); };
   $("#bDel").onclick = async () => { if (confirm("Удалить бота? Его чаты останутся, автоматизации выключатся.")) { await api(`/api/bots/${id}`, {method: "DELETE"}); go("bots"); } };
 }
+const SET_ICONS = {"Основная модель": "tune", "Интерфейс и разделы": "dashboard", "Управление контекстом": "compress", "Помощь слабой модели": "support", "Inference Controller (бета)": "speed", "Устройства": "devices", "Кэширование и производительность": "bolt", "Безопасность": "shield", "Проверки и уроки": "fact_check", "Провайдеры моделей": "dns", "Расход токенов": "bar_chart"};
+// Плитки разделов сверху: открыт только выбранный, выбор запоминается в localStorage
+function settingsBlocks() {
+  const cards = $$(".pagein > .card").filter(c => c.querySelector(":scope > h3"));
+  if (!cards.length) return;
+  const nav = document.createElement("div");
+  nav.className = "blknav";
+  const blocks = cards.map(card => {
+    const title = card.querySelector(":scope > h3").textContent.replace(/ за \d+ дн\.$/, "").trim(), tile = document.createElement("button");
+    tile.type = "button";
+    tile.className = "blktile";
+    tile.innerHTML = `${icon(SET_ICONS[title] || "settings")}<span>${esc(title)}</span>`;
+    tile.onclick = () => { show(localStorage.setSec = title); card.scrollIntoView({behavior: "smooth", block: "nearest"}); };
+    nav.appendChild(tile);
+    return {title, card, tile};
+  });
+  const show = title => {
+    const open = blocks.find(b => b.title === title) || blocks[0];
+    blocks.forEach(b => {
+      b.card.classList.toggle("hidden", b !== open);
+      b.tile.classList.toggle("on", b === open);
+      b.tile.setAttribute("aria-pressed", b === open);
+    });
+  };
+  cards[0].before(nav);
+  show(localStorage.setSec);
+}
+
 async function settingsPage() {
-  const s = await api("/api/settings"), models = await api("/api/llm/models").catch(() => ({})), usage = await api("/api/usage").catch(() => ({}));
+  const [s, models, usage] = await Promise.all([pageData("/api/settings"), pageData("/api/llm/models").catch(() => ({})), pageData("/api/usage").catch(() => ({}))]);
   const ml = (models.groups ? models.groups.flatMap(g => g.models || []) : (models.models || models.data || [])).map(m => m.id || m.name || m).filter(x => typeof x === "string");
   page("Настройки", `Основные параметры.${S.me?.classic ? ` Остальное (MCP, агенты) — в <a href="${esc(S.me.classic)}" target="_blank">классическом интерфейсе</a>; данные общие.` : ""} <a href="#welcome">Мастер первой настройки</a>`,
-    `${usageCard(usage)}<div class="card"><h3 style="margin:0 0 8px;font-size:14px">Основная модель</h3><div class="grid2"><label class="field"><span>Модель</span><input id="sM" list="mlist" value="${esc(s.model)}"><datalist id="mlist">${ml.map(m => `<option value="${esc(m)}">`).join("")}</datalist></label>
+    `<div class="card"><h3 style="margin:0 0 8px;font-size:14px">Основная модель</h3><div class="grid2"><label class="field"><span>Модель</span><input id="sM" list="mlist" value="${esc(s.model)}"><datalist id="mlist">${ml.map(m => `<option value="${esc(m)}">`).join("")}</datalist></label>
       <label class="field"><span>Бюджет истории (символов, если окно модели неизвестно или авто выключено)</span><input id="sC" type="number" value="${s.contextChars}"></label>
       <label class="row small" style="margin:8px 0"><input type="checkbox" id="sCa" ${s.contextAuto !== false ? "checked" : ""}> Бюджет по модели: 85% её окна контекста</label>
       <label class="field"><span>Максимум шагов за ход</span><input id="sSt" type="number" value="${s.maxSteps}"></label><label class="field"><span>Имя агента</span><input id="sN" value="${esc(s.agentName)}"></label>
@@ -1297,19 +1433,25 @@ async function settingsPage() {
     <div class="card"><h3 style="margin:0 0 8px;font-size:14px">Кэширование и производительность</h3>
       <label class="field"><span>Бюджет памяти и знаний в промпте (символов на файл)</span><input id="sMem" type="number" value="${s.memoryChars || 6000}"></label>
       <label class="row small" style="margin:8px 0"><input type="checkbox" id="sTs" ${s.toolSelect !== false ? "checked" : ""}> Отбирать инструменты под шаг (меньше путаницы)</label>
+    </div>
+    <div class="card"><h3 style="margin:0 0 8px;font-size:14px">Безопасность</h3>
       <label class="field"><span>Уровень безопасности</span><select id="sSec"><option value="standard">Обычный</option><option value="strict" ${s.securityLevel === "strict" ? "selected" : ""}>Усиленный: без команд вне VM, любая SSH-команда и чужие секреты только с подтверждением/по назначению, список сейфа только в панели</option><option value="maximum" ${s.securityLevel === "maximum" ? "selected" : ""}>Максимальный: как усиленный, плюс каждый вызов инструмента проверяет Policy Engine — установка навыков, запись по SSH и секреты в командах только с подтверждением, пароли только по HTTPS, модели, MCP и подтверждения только из панели, журнал решений</option></select></label>
       ${s.securityLevel === "maximum" ? `<button class="btn sm" id="sPol" style="margin:4px 0 8px">${icon("policy")}Журнал политики</button>` : ""}
       <label class="row small" style="margin:8px 0"><input type="checkbox" id="sHs" ${s.hostShell ? "checked" : ""} ${(s.securityLevel || "standard") !== "standard" ? "disabled" : ""}> Команды на сервере вне VM без подтверждения (агент получит доступ к данным Mevin; без этого каждая такая команда ждёт вашего «Выполнить»)</label>
+    </div>
+    <div class="card"><h3 style="margin:0 0 8px;font-size:14px">Проверки и уроки</h3>
       <label class="row small" style="margin:8px 0"><input type="checkbox" id="sCr" ${s.critic !== false ? "checked" : ""}> Критик перед «готово»: сверка с требованиями задачи</label>
       <label class="row small" style="margin:8px 0"><input type="checkbox" id="sAt" ${s.autoTest !== false ? "checked" : ""}> Автопроверка после правок: синтаксис и тесты проекта</label>
       <label class="row small" style="margin:8px 0"><input type="checkbox" id="sLe" ${s.lessons !== false ? "checked" : ""}> Уроки после задач (lessons.md) и подсказки из них в похожих задачах</label>
       <label class="field"><span>Максимум символов результата инструмента</span><input id="sTo" type="number" value="${s.toolOutputChars || 12000}"></label>
     </div>
     <div class="card"><h3 style="margin:0 0 8px;font-size:14px">Провайдеры моделей</h3>
-      <div class="muted small">Основной сервер — поле «Модель» выше. Здесь можно добавить OpenAI, Gemini, Anthropic или любой OpenAI-совместимый сервер; их модели появятся в выборе модели в чате.</div>
+      <div class="muted small">Основной сервер — поле «Модель» в разделе «Основная модель». Здесь можно добавить OpenAI, Gemini, Anthropic или любой OpenAI-совместимый сервер; их модели появятся в выборе модели в чате.</div>
       <label class="field"><span>Прокси для основного сервера (http://… или socks5://user:pass@host:port, пусто — напрямую)</span><input id="sPx" value="${esc(s.proxy || "")}"></label>
       <div id="provList"></div><button class="btn ghost" id="pAdd">${icon("add")}Добавить провайдера</button></div>
+    ${usageCard(usage)}
       <div style="margin-top:14px"><button class="btn primary" id="sS">Сохранить</button></div>`);
+  settingsBlocks();
   const provs = (s.providers || []).map(p => ({...p})), TYPES = {openai: "OpenAI", gemini: "Google Gemini", anthropic: "Anthropic", compat: "OpenAI-совместимый", gigacode: "GigaCode CLI"};
   const URLS = {openai: "https://api.openai.com/v1", gemini: "https://generativelanguage.googleapis.com/v1beta/openai", anthropic: "https://api.anthropic.com/v1", compat: "https://…/v1", gigacode: "не нужен"};
   const pull = () => $$("#provList [data-pi]").forEach(r => { const p = provs[+r.dataset.pi], v = k => r.querySelector(`[data-k=${k}]`);

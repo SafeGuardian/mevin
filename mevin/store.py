@@ -105,7 +105,7 @@ class Store:
         for d in (self.chats_dir, self.kb_dir, self.skills_dir, self.files_dir, self.workspace, self.root / "images"):
             d.mkdir(parents=True, exist_ok=True)
         self.lock = threading.RLock()
-        self.db = sqlite3.connect(self.root / "mirage.db", check_same_thread=False, isolation_level=None)
+        self.db = sqlite3.connect(self.root / "mirage.db", check_same_thread=False, isolation_level=None, cached_statements=0)
         self.db.row_factory = sqlite3.Row
         self.db.executescript("""
             PRAGMA journal_mode=WAL;
@@ -294,15 +294,23 @@ class Store:
 
     def skills(self) -> list:
         dis = self._disabled()
-        out = []
+        out, cache = [], self.__dict__.setdefault("_skill_cache", {})
         for d in sorted(self.skills_dir.iterdir()) if self.skills_dir.exists() else []:
             f = d / "SKILL.md"
             if d.is_dir() and not d.name.startswith(".") and f.exists():  # .x.new-/.x.old-: an install in progress
+                sig = (d.stat().st_ino, d.stat().st_mtime_ns, f.stat().st_mtime_ns, f.stat().st_size)
+                hit = cache.get(d.name)
+                if hit and hit[0] == sig:
+                    out.append({**hit[1], "enabled": d.name not in dis})
+                    continue
                 from .skill_pkg import has_scripts, manifest
                 man = manifest({x.name: x.read_bytes() for x in (d / "manifest.yaml", d / "manifest.yml", d / "manifest.json") if x.is_file()})
                 out.append({**parse_skill(f.read_text("utf-8"), d.name), "dir": d.name, "enabled": d.name not in dis, "version": man["version"],
                             "tools": man["tools"], "permissions": man["permissions"],
                             "scripts": has_scripts({str(x.relative_to(d)): 1 for x in d.rglob("*") if x.is_file()})})
+                cache[d.name] = (sig, dict(out[-1]))
+        for name in set(cache) - {s["dir"] for s in out}:
+            cache.pop(name, None)
         return out
 
     def skill_files(self, dir_name: str) -> dict:
@@ -399,6 +407,7 @@ class Store:
             shutil.rmtree(self.skills_dir / slug(dir_name), ignore_errors=True)
             shutil.rmtree(self._history(dir_name), ignore_errors=True)
             self.touch("skill", slug(dir_name), updated_at, deleted=True)
+            self.__dict__.get("_skill_cache", {}).pop(slug(dir_name), None)
 
     # ---- chats ----
     def chats(self) -> list:
@@ -409,6 +418,20 @@ class Store:
             except Exception:
                 pass
         return sorted(out, key=lambda c: c.get("updatedAt", 0), reverse=True)
+
+    def chat_digests(self, digest) -> list:
+        """digest(chat) for every chat, newest first; a chat file is parsed again only after it changes."""
+        cache, fresh = self.__dict__.get("_chat_digests", {}), {}
+        for f in self.chats_dir.glob("*.json"):
+            try:
+                st = f.stat()
+                sig = (st.st_ino, st.st_mtime_ns, st.st_size)
+                hit = cache.get(f.name)
+                fresh[f.name] = hit if hit and hit[0] == sig else (sig, digest(json.loads(f.read_text("utf-8"))))
+            except Exception:
+                pass
+        self._chat_digests = fresh
+        return sorted((d for _, d in fresh.values()), key=lambda c: c.get("updatedAt") or 0, reverse=True)
 
     def chat(self, chat_id: str):
         f = self.chats_dir / f"{chat_id}.json"

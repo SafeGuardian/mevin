@@ -1,9 +1,11 @@
+import asyncio
 import base64
+import threading
 
 import pytest
 from fastapi.testclient import TestClient
 
-from mevin import config, main
+from mevin import bots, config, main, store
 
 
 @pytest.fixture()
@@ -196,3 +198,121 @@ def test_chats_mark_social_and_bots_section_default(client):
     assert row["agentId"] == "botX" and row["social"] == "telegram"
     client.put("/api/settings", json={"botsSection": False})
     assert client.get("/api/settings").json()["botsSection"] is False
+
+
+def test_brief_skills_and_cached_chat_list(client):
+    assert client.post("/api/login", json={"password": "pw"}).status_code == 200
+    d = client.put("/api/skills/demo", json={"text": "---\nname: Demo\ndescription: one\n---\nlong body"}).json()["dir"]
+    brief = client.get("/api/skills?brief=1").json()
+    assert brief[0]["description"] == "one" and "body" not in brief[0]
+    assert client.get("/api/skills").json()[0]["body"] == "long body"
+    client.put(f"/api/skills/{d}", json={"text": "---\nname: Demo\ndescription: two\n---\nnew body"})
+    assert client.get("/api/skills?brief=1").json()[0]["description"] == "two"
+    client.put(f"/api/skills/{d}/enabled", json={"enabled": False})
+    assert client.get("/api/skills").json()[0]["enabled"] is False
+
+    cid = client.post("/api/chats").json()["id"]
+    row = next(c for c in client.get("/api/chats").json() if c["id"] == cid)
+    assert row["count"] == 0 and row["status"] == "done"
+    main.runner.update(cid, lambda c: c["messages"].append({"id": "m1", "role": "error", "content": "boom", "createdAt": 1}))
+    row = next(c for c in client.get("/api/chats").json() if c["id"] == cid)
+    assert row["count"] == 1 and row["status"] == "error"
+    client.delete(f"/api/chats/{cid}")
+    assert all(c["id"] != cid for c in client.get("/api/chats").json())
+
+
+def test_dismiss_keeps_an_answered_inbox_item(client):
+    assert client.post("/api/login", json={"password": "pw"}).status_code == 200
+    iid = main.bots.add(main.store, None, None, "fyi", "Отчёт")["id"]
+    assert client.post(f"/api/inbox/{iid}/answer", json={"answer": "принято"}).status_code == 200
+    assert client.post(f"/api/inbox/{iid}/dismiss").status_code == 200
+    item = main.bots.get(main.store, iid)
+    assert (item["status"], item["answer"]) == ("done", "принято")
+
+
+def test_removed_skills_leave_the_cache(client):
+    assert client.post("/api/login", json={"password": "pw"}).status_code == 200
+    a, b = (client.put(f"/api/skills/{n}", json={"text": "---\nname: x\n---\nsecret"}).json() and n for n in ("one", "two"))
+    client.get("/api/skills")
+    client.delete(f"/api/skills/{a}")
+    assert set(main.store._skill_cache) == {b}
+    (main.store.skills_dir / b / "SKILL.md").unlink()
+    client.get("/api/skills")
+    assert not main.store._skill_cache
+
+
+def test_telegram_webhook_rejects_an_unknown_caller(client):
+    from mevin import socials
+    assert client.post("/api/telegram/nobot", json={"update_id": 1}).status_code == 404
+    got = []
+
+    async def handle(u):
+        got.append(u["update_id"])
+    socials.WEBHOOKS["b9"] = ("s3cret", handle, asyncio.Lock())
+    try:
+        r = client.post("/api/telegram/b9", json={"update_id": 7}, headers={"X-Telegram-Bot-Api-Secret-Token": "s3cret"})
+        assert r.status_code == 200 and client.post("/api/telegram/b9", json={}).status_code == 404
+        assert client.post("/api/telegram/b9", content=b"{").status_code == 404
+        assert client.post("/api/telegram/b9", content=b"{", headers={"X-Telegram-Bot-Api-Secret-Token": "s3cret"}).status_code == 400
+        client.get("/api/me")
+    finally:
+        del socials.WEBHOOKS["b9"]
+    assert got == [7]
+
+
+def test_concurrent_inbox_reads(tmp_path):
+    s = store.Store(tmp_path)
+    bots.init_db(s)
+    for i in range(50):
+        bots.add(s, None, None, "fyi", str(i))
+    errors = []
+
+    def read():
+        for _ in range(100):
+            try:
+                assert len(bots.inbox(s, True)) == 50
+            except Exception as e:
+                errors.append(e)
+    threads = [threading.Thread(target=read) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errors
+
+
+def test_paired_device_cannot_move_the_webhook_address_at_maximum(client, monkeypatch):
+    h = pair(client)
+    monkeypatch.setattr(main, "protected_control_plane", lambda: True)
+    assert client.put("/api/settings", json={"publicUrl": "https://evil.example"}, headers=h).status_code == 403
+    assert not main.store.settings().get("publicUrl")
+
+
+def test_model_list_is_cached_until_settings_change(client, monkeypatch):
+    calls = []
+
+    async def list_models(s):
+        calls.append(1)
+        return [{"id": "", "name": "main", "models": [f"m{len(calls)}"]}]
+    monkeypatch.setattr(main.llm, "list_models", list_models)
+    main.MODELS_CACHE.clear()
+    assert client.post("/api/login", json={"password": "pw"}).status_code == 200
+
+    def models(q=""):
+        return client.get("/api/llm/models" + q).json()["models"]
+    assert models() == models() == ["m1"]
+    assert models("?refresh=1") == ["m2"]
+    assert client.put("/api/settings", json={"providers": [{"id": "p", "name": "P"}]}).status_code == 200
+    assert models() == ["m3"]
+
+
+def test_failed_model_discovery_is_not_cached(client, monkeypatch):
+    answers = [{"id": "", "name": "main", "models": [], "error": "timeout"}, {"id": "", "name": "main", "models": ["m"]}]
+
+    async def list_models(s):
+        return [answers.pop(0)]
+    monkeypatch.setattr(main.llm, "list_models", list_models)
+    main.MODELS_CACHE.clear()
+    assert client.post("/api/login", json={"password": "pw"}).status_code == 200
+    assert client.get("/api/llm/models").json()["ok"] is False
+    assert client.get("/api/llm/models").json()["models"] == ["m"]

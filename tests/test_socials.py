@@ -226,3 +226,67 @@ def test_tg_call_repeats_requests_that_did_not_get_through(monkeypatch):
         raise AssertionError("no error")
     except httpx.ProxyError:
         pass
+
+
+def test_telegram_webhook_receives_and_falls_back_to_polling(monkeypatch):
+    calls, got, modes = [], [], []
+    real_sleep = asyncio.sleep
+
+    async def call(method, **kw):
+        calls.append((method, kw))
+        if method == "setWebhook":
+            assert not socials.webhook_hook("b1", "wrong")
+            socials.webhook_update(socials.webhook_hook("b1", kw["secret_token"]), {"update_id": 2})
+        if method == "getWebhookInfo":
+            return {"pending_update_count": 1, "last_error_date": 2**40, "last_error_message": "timeout"}
+        if method == "getUpdates":
+            return [{"update_id": 3}]
+        return True
+
+    async def handle(u):
+        got.append(u["update_id"])
+
+    async def go():
+        monkeypatch.setattr(socials.asyncio, "sleep", lambda s: real_sleep(0))
+        await socials.tg_listen("b1", "123:abc", "https://x.example", call, handle, modes.append, alive=lambda: 3 not in got)
+    asyncio.run(go())
+    assert calls[0][1]["url"] == "https://x.example/api/telegram/b1" and calls[0][1]["max_connections"] == 1
+    assert [m for m, _ in calls] == ["setWebhook", "getWebhookInfo", "getWebhookInfo", "deleteWebhook", "getUpdates"]
+    assert got == [2, 3] and modes == ["webhook", "опрос"] and "b1" not in socials.WEBHOOKS
+
+
+def test_webhook_base_needs_https(monkeypatch):
+    monkeypatch.setattr(socials.config, "PUBLIC_URL", "http://127.0.0.1:8030")
+    assert socials.webhook_base({}) == ""
+    assert socials.webhook_base({"publicUrl": "https://m.example/"}) == "https://m.example"
+
+
+def test_shutdown_drains_queued_webhook_updates():
+    got = []
+
+    async def handle(u):
+        await asyncio.sleep(0.01)
+        got.append(u["update_id"])
+
+    async def go():
+        hook = ("s", handle, asyncio.Lock())
+        for i in (11, 12, 13):
+            socials.webhook_update(hook, {"update_id": i})
+        await socials.drain_webhooks()
+    asyncio.run(go())
+    assert got == [11, 12, 13]
+
+
+def test_repeated_webhook_delivery_is_handled_once():
+    got = []
+
+    async def handle(u):
+        got.append(u["update_id"])
+
+    async def go():
+        hook = ("dedupe", handle, asyncio.Lock())
+        for i in (21, 21, 22, 21):
+            socials.webhook_update(hook, {"update_id": i})
+        await socials.drain_webhooks()
+    asyncio.run(go())
+    assert got == [21, 22]

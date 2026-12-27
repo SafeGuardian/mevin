@@ -74,6 +74,7 @@ async def lifespan(app):
     if resumed:
         logging.info("resumed chats after restart: %s", resumed)
     yield
+    await socials.drain_webhooks()
     runner.shutting_down = True
     try:
         await runner.browser.close()
@@ -131,7 +132,7 @@ def panel_only(who: str, what: str):
 
 SENSITIVE_SETTINGS = ("baseUrl", "apiKey", "fallbackBaseUrl", "fallbackApiKey", "providers", "agents", "proxy",
                       "model", "fallbackModel", "plannerModel", "fastModel", "escalateModel", "ultraModel", "visionModel",
-                      "thinkBudgetParam", "infraHosts", "infraMap", "infraMaps", "infraLocal")
+                      "thinkBudgetParam", "publicUrl", "infraHosts", "infraMap", "infraMaps", "infraLocal")
 
 
 def admin(who: str = Depends(auth)) -> str:
@@ -332,8 +333,13 @@ def sync(body: dict = Body(...), who: str = Depends(auth)):
 @app.get("/api/chats")
 def chats(_: str = Depends(auth)):
     run, waits = runner.running(), runner._waits()
-    return [{"id": c["id"], "title": c.get("title"), "parentId": c.get("parentId"), "status": runner.status(c, run, waits), "agentId": c.get("agentId"), "social": c.get("social") or "", "members": c.get("members") or [], "avatar": c.get("avatar") or "",
-             "updatedAt": c.get("updatedAt"), "count": len(c.get("messages", [])), **_last(c)} for c in store.chats()]
+    return [{**d, "status": runner.status(state, run, waits)} for d, state in ((x["row"], x) for x in store.chat_digests(_digest))]
+
+
+def _digest(c: dict) -> dict:
+    row = {"id": c["id"], "title": c.get("title"), "parentId": c.get("parentId"), "agentId": c.get("agentId"), "social": c.get("social") or "", "members": c.get("members") or [], "avatar": c.get("avatar") or "",
+           "updatedAt": c.get("updatedAt"), "count": len(c.get("messages", [])), **_last(c)}
+    return {"row": row, "id": c["id"], "updatedAt": c.get("updatedAt"), "waiting": c.get("waiting"), "messages": [{"role": m.get("role")} for m in (c.get("messages") or [])[-1:]]}
 
 
 def _last(c: dict) -> dict:
@@ -899,6 +905,22 @@ def bot_create(body: dict = Body(...), who: str = Depends(auth)):
     return b
 
 
+@app.post("/api/telegram/{key}")
+async def telegram_webhook(key: str, request: Request):
+    """Updates from Telegram; the secret token header given to setWebhook is the authentication."""
+    hook = socials.webhook_hook(key, request.headers.get("x-telegram-bot-api-secret-token", ""))
+    if not hook:
+        raise HTTPException(404, "Нет такого webhook")
+    try:
+        u = await request.json()
+    except ValueError:
+        u = None
+    if not isinstance(u, dict):
+        raise HTTPException(400, "Ожидается JSON-объект")
+    socials.webhook_update(hook, u)
+    return {"ok": True}
+
+
 @app.get("/api/socials")
 def socials_status(_: str = Depends(auth)):
     return {"slack": socials.slack_available(), "status": runner.socials.status() if getattr(runner, "socials", None) else {}}
@@ -1188,8 +1210,8 @@ def inbox_snooze(iid: str, body: dict = Body(default={}), _: str = Depends(auth)
 
 @app.post("/api/inbox/{iid}/dismiss")
 def inbox_dismiss(iid: str, _: str = Depends(auth)):
-    _inbox(iid)
-    bots.close(store, iid, "dismissed")
+    if _inbox(iid)["status"] in ("open", "snoozed"):
+        bots.close(store, iid, "dismissed")
     return {"ok": True}
 
 
@@ -1258,8 +1280,8 @@ def kb_del(name: str, _: str = Depends(auth)):
 
 
 @app.get("/api/skills")
-def skills(_: str = Depends(auth)):
-    return store.skills()
+def skills(brief: bool = False, _: str = Depends(auth)):
+    return [{k: v for k, v in s.items() if k != "body"} for s in store.skills()] if brief else store.skills()
 
 
 @app.put("/api/skills/{d}")
@@ -1436,11 +1458,23 @@ def settings_put(body: dict = Body(...), who: str = Depends(auth)):
     return settings_get(who)
 
 
+MODELS_CACHE: dict = {}  # hash of the settings -> (expires, answer of /api/llm/models)
+
+
 @app.get("/api/llm/models")
-async def llm_models(_: str = Depends(admin)):
-    groups = await llm.list_models(store.settings())
+async def llm_models(refresh: int = 0, _: str = Depends(admin)):
+    s = store.settings()
+    key = hashlib.sha256(json.dumps(s, sort_keys=True).encode()).hexdigest()
+    hit = MODELS_CACHE.get(key)
+    if hit and hit[0] > time.monotonic() and not refresh:
+        return hit[1]
+    groups = await llm.list_models(s)
     main = groups[0]
-    return {"ok": "error" not in main, "error": main.get("error"), "models": main["models"], "groups": groups}
+    out = {"ok": "error" not in main, "error": main.get("error"), "models": main["models"], "groups": groups}
+    MODELS_CACHE.clear()
+    if not any("error" in g for g in groups):
+        MODELS_CACHE[key] = (time.monotonic() + 300, out)
+    return out
 
 
 @app.post("/api/llm/check")

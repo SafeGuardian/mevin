@@ -3,22 +3,15 @@ import asyncio
 import json
 import logging
 
-import httpx
-
+from .socials import tg_call, tg_listen, webhook_base
 from .vault import Vault
 
 log = logging.getLogger(__name__)
 
 
-async def tg_call(token: str, method: str, **kw) -> dict:
-    async with httpx.AsyncClient(timeout=70) as cl:
-        r = await cl.post(f"https://api.telegram.org/bot{token}/{method}", json=kw)
-    return r.json()
-
-
 class Telegram:
     def __init__(self, store, runner):
-        self.store, self.runner, self.offset = store, runner, 0
+        self.store, self.runner, self.polls = store, runner, {}
         self.file = store.root / "telegram.json"
         self.map = json.loads(self.file.read_text()) if self.file.is_file() else {}
 
@@ -40,11 +33,17 @@ class Telegram:
             if not tok:
                 await asyncio.sleep(30)
                 continue
+
+            async def call(method, **kw):
+                r = await tg_call(tok, method, **kw)
+                if not r.get("ok"):
+                    raise RuntimeError("Telegram: " + str(r.get("description") or "запрос не принят"))
+                return r.get("result")
             try:
-                r = await tg_call(tok, "getUpdates", offset=self.offset, timeout=50)
-                for u in r.get("result", []):
-                    self.offset = u["update_id"] + 1
-                    await self.handle(tok, u)
+                base = webhook_base(self.store.settings())
+                await tg_listen("main", tok, base, call, lambda u: self.handle(tok, u), lambda mode: log.info("telegram: %s", mode),
+                                alive=lambda: self.token() == tok and webhook_base(self.store.settings()) == base,
+                                state=self.polls.setdefault(tok, {}))
             except asyncio.CancelledError:
                 raise
             except Exception as e:
