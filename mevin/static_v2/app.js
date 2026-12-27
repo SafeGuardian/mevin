@@ -1220,7 +1220,14 @@ async function inboxPage() {
       <div class="row" style="flex-wrap:wrap;margin-top:8px">${(i.options || []).map(o => `<button class="btn sm ${o === i.recommended ? "primary" : ""}" data-ans="${esc(i.id)}" data-v="${esc(o)}">${esc(o)}${o === i.recommended ? " · рекомендую" : ""}</button>`).join("")}
         <input class="grow" data-txt="${esc(i.id)}" placeholder="Ответить текстом…" style="min-width:160px"><button class="ib" data-send="${esc(i.id)}" title="Отправить">${icon("send")}</button>
         ${i.chat_id ? `<button class="ib" data-go="s/${esc(i.chat_id)}" title="Открыть чат">${icon("forum")}</button>` : ""}<button class="ib" data-snz="${esc(i.id)}" title="Отложить на 4 ч">${icon("snooze")}</button><button class="ib" data-dis="${esc(i.id)}" title="Скрыть">${icon("close")}</button></div></div>`).join("")
-    || '<div class="empty">Ничего не ждёт вашего решения</div>');
+    || '<div class="empty">Ничего не ждёт вашего решения</div>',
+    items.length ? `<button class="btn sm ghost" id="inboxClear">${icon("delete_sweep")}Очистить всё</button>` : "");
+  if (items.length) $("#inboxClear").onclick = async e => {
+    if (!confirm(`Скрыть все пункты (${items.length})?`)) return;
+    e.currentTarget.disabled = true;
+    await Promise.all(items.map(i => api(`/api/inbox/${i.id}/dismiss`, {method: "POST"}))).catch(x => toast(x.message));
+    await refreshChats(); inboxPage(); renderSide(true);
+  };
   const answer = async (id, v) => { if (!v.trim()) return; await api(`/api/inbox/${id}/answer`, {method: "POST", body: {answer: v}}).catch(e => toast(e.message)); toast("Отправлено"); await refreshChats(); inboxPage(); renderSide(true); };
   $$("[data-ans]").forEach(b => b.onclick = () => answer(b.dataset.ans, b.dataset.v));
   $$("[data-send]").forEach(b => b.onclick = () => answer(b.dataset.send, $(`[data-txt="${b.dataset.send}"]`).value));
