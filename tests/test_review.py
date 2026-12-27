@@ -27,6 +27,9 @@ def gh(monkeypatch):
             raise ValueError("GitHub HTTP 403")
         if p.endswith("/status"):
             return {"statuses": [{"context": "ci", "state": "success"}]}
+        if p == "/repos/o/r/pulls/7/comments":
+            c = {"user": {"login": "bo"}, "body": "x", "path": "a.py"}
+            return [{**c, "line": 2, "side": "LEFT", "original_line": 2}, {**c, "line": None, "side": "RIGHT", "original_line": 9}]
         return []
 
     monkeypatch.setattr(review, "gh_call", call)
@@ -107,3 +110,9 @@ def test_review_model_calls_obey_data_policy(client, gh, monkeypatch):  # noqa: 
     for path, body in (("run", ref), ("chat", {**ref, "messages": [{"role": "user", "content": "q"}]})):
         r = client.post(f"/api/review/{path}", json=body)
         assert r.status_code == 403 and "Data policy" in r.json()["detail"]
+
+
+def test_review_keeps_comment_side_and_marks_outdated(client, gh):  # noqa: F811
+    login(client)
+    got = client.get("/api/review/pr?repo=o/r&number=7").json()["comments"]
+    assert [(c["line"], c["side"], c["outdated"]) for c in got] == [(2, "LEFT", False), (None, "RIGHT", True)]
