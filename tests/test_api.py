@@ -287,3 +287,21 @@ def test_paired_device_cannot_move_the_webhook_address_at_maximum(client, monkey
     client.cookies.clear()
     assert client.put("/api/settings", json={"publicUrl": "https://evil.example"}, headers=h).status_code == 403
     assert not main.store.settings().get("publicUrl")
+
+
+def test_model_list_is_cached_until_settings_change(client, monkeypatch):
+    calls = []
+
+    async def list_models(s):
+        calls.append(1)
+        return [{"id": "", "name": "main", "models": [f"m{len(calls)}"]}]
+    monkeypatch.setattr(main.llm, "list_models", list_models)
+    main.MODELS_CACHE.clear()
+    assert client.post("/api/login", json={"password": "pw"}).status_code == 200
+
+    def models(q=""):
+        return client.get("/api/llm/models" + q).json()["models"]
+    assert models() == models() == ["m1"]
+    assert models("?refresh=1") == ["m2"]
+    assert client.put("/api/settings", json={"providers": [{"id": "p", "name": "P"}]}).status_code == 200
+    assert models() == ["m3"]

@@ -1458,11 +1458,22 @@ def settings_put(body: dict = Body(...), who: str = Depends(auth)):
     return settings_get(who)
 
 
+MODELS_CACHE: dict = {}  # hash of the settings -> (expires, answer of /api/llm/models)
+
+
 @app.get("/api/llm/models")
-async def llm_models(_: str = Depends(admin)):
-    groups = await llm.list_models(store.settings())
+async def llm_models(refresh: int = 0, _: str = Depends(admin)):
+    s = store.settings()
+    key = hashlib.sha256(json.dumps(s, sort_keys=True).encode()).hexdigest()
+    hit = MODELS_CACHE.get(key)
+    if hit and hit[0] > time.monotonic() and not refresh:
+        return hit[1]
+    groups = await llm.list_models(s)
     main = groups[0]
-    return {"ok": "error" not in main, "error": main.get("error"), "models": main["models"], "groups": groups}
+    out = {"ok": "error" not in main, "error": main.get("error"), "models": main["models"], "groups": groups}
+    MODELS_CACHE.clear()
+    MODELS_CACHE[key] = (time.monotonic() + (30 if any("error" in g for g in groups) else 300), out)
+    return out
 
 
 @app.post("/api/llm/check")
