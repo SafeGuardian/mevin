@@ -150,8 +150,8 @@ def clean_review(d: dict, pr: dict) -> dict:
     return {"summary": str(d.get("summary") or ""), "groups": groups, "findings": findings}
 
 
-def router_for(get_store, get_vault, get_engines, admin) -> APIRouter:
-    api = APIRouter(prefix="/api/review", dependencies=[Depends(admin)])
+def router_for(get_store, get_vault, get_engines, access) -> APIRouter:
+    api = APIRouter(prefix="/api/review", dependencies=[Depends(access)])
 
     @contextmanager
     def policy():
