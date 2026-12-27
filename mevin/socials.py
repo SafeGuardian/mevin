@@ -80,6 +80,7 @@ async def tg_call(token: str, method: str, tries: int = 4, **kw) -> dict:
 
 WEBHOOKS = {}  # url key -> (secret token, update handler, lock that keeps the updates in order) of the Telegram bots that receive by webhook
 _UPDATES = set()
+_SEEN = {}  # webhook secret (one per bot token) -> the latest update ids, so that a repeated delivery is dropped
 
 
 def webhook_base(settings: dict) -> str:
@@ -117,6 +118,11 @@ async def drain_webhooks(timeout: float = 30):
 
 
 def webhook_update(hook, u: dict):
+    seen, uid = _SEEN.setdefault(hook[0], collections.deque(maxlen=1000)), u.get("update_id")
+    if uid is not None:
+        if uid in seen:
+            return
+        seen.append(uid)
     task = asyncio.get_running_loop().create_task(_handle_update(hook[1], u, hook[2]))
     _UPDATES.add(task)
     task.add_done_callback(_UPDATES.discard)

@@ -275,3 +275,18 @@ def test_shutdown_drains_queued_webhook_updates():
         await socials.drain_webhooks()
     asyncio.run(go())
     assert got == [11, 12, 13]
+
+
+def test_repeated_webhook_delivery_is_handled_once():
+    got = []
+
+    async def handle(u):
+        got.append(u["update_id"])
+
+    async def go():
+        hook = ("dedupe", handle, asyncio.Lock())
+        for i in (21, 21, 22, 21):
+            socials.webhook_update(hook, {"update_id": i})
+        await socials.drain_webhooks()
+    asyncio.run(go())
+    assert got == [21, 22]
