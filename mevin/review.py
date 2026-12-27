@@ -3,6 +3,7 @@ import asyncio
 import json
 import os
 import re
+from contextlib import contextmanager
 
 import httpx
 from fastapi import APIRouter, Body, Depends, HTTPException
@@ -148,8 +149,19 @@ def clean_review(d: dict, pr: dict) -> dict:
     return {"summary": str(d.get("summary") or ""), "groups": groups, "findings": findings}
 
 
-def router_for(get_store, get_vault, admin) -> APIRouter:
+def router_for(get_store, get_vault, get_engines, admin) -> APIRouter:
     api = APIRouter(prefix="/api/review", dependencies=[Depends(admin)])
+
+    @contextmanager
+    def policy():
+        """PR content goes to the model under the same data policy and provider limits as agent calls."""
+        ctx = llm.OPS_CONTEXT.set(get_engines())
+        try:
+            yield
+        except PermissionError as e:
+            raise HTTPException(403, str(e))
+        finally:
+            llm.OPS_CONTEXT.reset(ctx)
 
     def saved(repo: str, number: int):
         return get_store().root / "reviews" / f"{repo.replace('/', '__')}__{number}.json"
@@ -184,7 +196,8 @@ def router_for(get_store, get_vault, admin) -> APIRouter:
         pr = await pr_of(body.get("repo"), int(body.get("number") or 0))
         text, skipped = pr_prompt(pr)
         try:
-            answer = await smart.judge(get_store().settings(), REVIEW_PROMPT, text, 0.1)
+            with policy():
+                answer = await smart.judge(get_store().settings(), REVIEW_PROMPT, text, 0.1)
         except (llm.LlmError, httpx.HTTPError) as e:
             raise HTTPException(502, f"Модель не ответила: {e}")
         d = smart.parse_json(answer)
@@ -205,7 +218,8 @@ def router_for(get_store, get_vault, admin) -> APIRouter:
         pr = await pr_of(body.get("repo"), int(body.get("number") or 0))
         system = f"{CHAT_PROMPT}\n\n{pr_prompt(pr)[0]}"
         try:
-            r = await llm.chat(get_store().settings(), [{"role": "system", "content": system}, *history], [])
+            with policy():
+                r = await llm.chat(get_store().settings(), [{"role": "system", "content": system}, *history], [])
         except (llm.LlmError, httpx.HTTPError) as e:
             raise HTTPException(502, f"Модель не ответила: {e}")
         return {"content": r.get("content") or ""}
