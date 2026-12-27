@@ -71,7 +71,7 @@ def _key(chat: str, agent: str | None, tool: str) -> str:
 
 def decide(tool: str, args: dict, ctx: Ctx) -> Decision:
     a = args or {}
-    if tool not in KNOWN and not tool.startswith("mcp_"):
+    if tool not in KNOWN and not tool.startswith("mcp_") and not tool.startswith("skt_"):  # skt_: инструменты навыков — установка навыка на максимальном уровне и так идёт через подтверждение (skill_install)
         return Decision(DENY, "default-deny", f"Максимальный уровень безопасности: инструмент {tool} не описан в политике, поэтому запрещён.")
     if tool == "blueprint_apply":
         return Decision(DENY, "host-exec", HOST)
