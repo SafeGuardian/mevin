@@ -94,3 +94,13 @@ def test_review_comment_and_merge(client, gh):  # noqa: F811
     assert client.post("/api/review/merge", json={"repo": "o/r", "number": 7}).status_code == 400
     assert client.post("/api/review/merge", json={"repo": "o/r", "number": 7, "sha": "abc", "method": "squash"}).json()["merged"]
     assert gh[-1] == ("PUT", "/repos/o/r/pulls/7/merge", {"merge_method": "squash", "sha": "abc"})
+
+
+def test_review_model_calls_obey_data_policy(client, gh, monkeypatch):  # noqa: F811
+    login(client)
+    main.store.save_settings({**main.store.settings(), "baseUrl": "http://not-allowed/v1", "model": "m"})
+    monkeypatch.setattr(main.runner.engines, "on", lambda name: name == "data_policy")
+    ref = {"repo": "o/r", "number": 7}
+    for path, body in (("run", ref), ("chat", {**ref, "messages": [{"role": "user", "content": "q"}]})):
+        r = client.post(f"/api/review/{path}", json=body)
+        assert r.status_code == 403 and "Data policy" in r.json()["detail"]
