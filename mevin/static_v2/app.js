@@ -82,14 +82,14 @@ function route() {
   S.term = null; S.lastFeed = "";
   if (h.startsWith("s/")) { S.chatId = h.slice(2); S.chat = null; sessionView(); }
   else { S.chatId = null; S.chat = null; $("#panel").classList.add("hidden");
-    if (h === "inbox") inboxPage(); else if (h === "infra") infraPage(); else if (h === "bots") botsPage(); else if (h.startsWith("bot/")) botEdit(h.slice(4)); else if (h === "playbooks") playbooksPage(); else if (h.startsWith("pb/")) playbookEdit(h.slice(3)); else if (h === "schedule") schedulePage(); else if (h === "engines") enginesPage(); else if (h === "tasks") userTasksPage();
+    if (h === "inbox") inboxPage(); else if (h === "infra") infraPage(); else if (h === "review" || h.startsWith("review/")) reviewPage(); else if (h === "bots") botsPage(); else if (h.startsWith("bot/")) botEdit(h.slice(4)); else if (h === "playbooks") playbooksPage(); else if (h.startsWith("pb/")) playbookEdit(h.slice(3)); else if (h === "schedule") schedulePage(); else if (h === "engines") enginesPage(); else if (h === "tasks") userTasksPage();
     else if (h === "welcome") onboarding();
     else if (h === "knowledge") kbPage(); else if (h === "skills") skillsPage(); else if (h === "vault") vaultPage(); else if (h === "settings") settingsPage(); else homeView(); }
   renderSide(true);
 }
 
 // ---------- sidebar ----------
-const NAV = [["inbox", "Нужно вам", "inbox"], ["bots", "Боты", "smart_toy"], ["infra", "Инфраструктура", "dns"], ["playbooks", "Плейбуки", "menu_book"], ["schedule", "Расписание", "schedule"], ["tasks", "Мои задачи", "task_alt"], ["engines", "Движки", "settings"], ["knowledge", "Знания", "psychology"], ["skills", "Навыки", "bolt"], ["vault", "Сейф", "key"], ["settings", "Настройки", "settings"]];
+const NAV = [["inbox", "Нужно вам", "inbox"], ["bots", "Боты", "smart_toy"], ["review", "Review", "rate_review"], ["infra", "Инфраструктура", "dns"], ["playbooks", "Плейбуки", "menu_book"], ["schedule", "Расписание", "schedule"], ["tasks", "Мои задачи", "task_alt"], ["engines", "Движки", "settings"], ["knowledge", "Знания", "psychology"], ["skills", "Навыки", "bolt"], ["vault", "Сейф", "key"], ["settings", "Настройки", "settings"]];
 const botsOn = () => S.settings.botsSection !== false, infraOn = () => S.settings.infraSection !== false;
 async function refreshChats() { try { S.chats = await api("/api/chats"); S.inboxN = (await api("/api/inbox")).length; if (botsOn()) S.bots = (await api("/api/bots")).bots; } catch {} }
 function sessRow(c, child) {
@@ -124,7 +124,7 @@ function renderSide(force) {
   const html = `<div class="shead"><div class="brand"><span class="logo"></span>Mevin</div><button class="ib" id="theme" title="Тема">${icon(document.documentElement.dataset.theme === "dark" ? "light_mode" : "dark_mode")}</button></div>
     <button class="newbtn" data-go="">${icon("add")}Новая сессия<kbd>Ctrl K</kbd></button>
     <div class="search">${icon("search", "dim")}<input id="q" placeholder="Поиск сессий" value="${esc(S.q)}"></div>
-    <div class="snav">${NAV.filter(([k]) => !(botsOn() && k === "bots") && !(!infraOn() && k === "infra")).map(([k, t, i]) => `<div class="nitem ${h === k ? "on" : ""}" data-go="${k}">${icon(i)}${t}${k === "inbox" && S.inboxN ? `<span class="cnt">${S.inboxN}</span>` : ""}</div>`).join("")}</div>
+    <div class="snav">${NAV.filter(([k]) => !(botsOn() && k === "bots") && !(!infraOn() && k === "infra")).map(([k, t, i]) => `<div class="nitem ${h.split("/")[0] === k ? "on" : ""}" data-go="${k}">${icon(i)}${t}${k === "inbox" && S.inboxN ? `<span class="cnt">${S.inboxN}</span>` : ""}</div>`).join("")}</div>
     <div class="slist">${botList}${botList && list ? '<div class="sgroup">Сессии</div>' : ""}${list || '<div class="dim small" style="padding:16px 10px">Сессий пока нет</div>'}</div>
     <div class="sfoot"><div class="me"><div class="av">${esc(agentName()[0] || "M")}</div><div class="grow ell small">${esc(agentName())}</div>
       ${S.me?.classic ? `<a class="ib" href="${esc(S.me.classic)}" target="_blank" title="Классический интерфейс">${icon("open_in_new")}</a>` : ""}<button class="ib" id="logout" title="Выйти">${icon("logout")}</button></div></div>`;

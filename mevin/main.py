@@ -143,6 +143,8 @@ def admin(who: str = Depends(auth)) -> str:
 from .ops_api import router_for, ingress_for
 app.include_router(router_for(lambda: (runner.engines, sched), admin))
 app.include_router(ingress_for(lambda: (runner.engines, sched)))
+from .review import router_for as review_router
+app.include_router(review_router(lambda: store, lambda: runner.vault, admin))
 
 
 @app.post("/mcp")
