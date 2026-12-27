@@ -9,6 +9,8 @@ from contextvars import ContextVar
 
 import httpx
 
+from . import responses
+
 OPS_CONTEXT = ContextVar('mevin_ops_context',default=None)
 
 SEP = "|"
@@ -192,6 +194,11 @@ def has_vision(s: dict) -> bool:
     return "vision" in (show["caps"] if show else guess_caps(r["model"]))
 
 
+RESPONSES: set = set()  # (baseUrl, model) that /chat/completions sent to /responses
+RESPONSES_OFF: dict = {}  # (baseUrl, model) -> optional /responses parameters it rejected
+NO_BUDGET: set = set()  # (baseUrl, model, param) that rejected the thinking budget parameter
+
+
 class LlmError(Exception):
     def __init__(self, msg: str, code: int | None = None):
         super().__init__(msg)
@@ -217,7 +224,10 @@ async def chat(settings: dict, messages: list, tools: list, on_delta=None, reaso
     if not (settings.get("baseUrl") or "").strip() or not settings.get("model"):
         raise LlmError("Модель не настроена: откройте «Настройки» и укажите адрес API, ключ и модель")
     native = settings.get("providerType") in (None, "openai", "compat")
-    body = {"model": settings["model"], "messages": messages, "stream": True}
+    key = (settings["baseUrl"].rstrip("/"), settings["model"])
+    use_responses = native and (key in RESPONSES or bool(settings.get("_responses")))
+    off = RESPONSES_OFF.get(key, ())
+    body = {"model": settings["model"], "messages": responses.chat_messages(messages), "stream": True}
     if tools:
         body["tools"] = tools
     if temperature is not None:
@@ -225,12 +235,16 @@ async def chat(settings: dict, messages: list, tools: list, on_delta=None, reaso
     if reasoning_effort and native:
         body["reasoning_effort"] = reasoning_effort
     param = settings.get("thinkBudgetParam") or "reasoning_budget_tokens"  # Strata's name; "none": the API takes only reasoning_effort
-    if settings.get("_thinkBudget") and native and param != "none":
+    if settings.get("_thinkBudget") and native and param != "none" and (*key, param) not in NO_BUDGET:
         body[param] = int(settings["_thinkBudget"])
     if native and not settings.get("_nousage"):
         body["stream_options"] = {"include_usage": True}
     if settings.get("_json") and not tools:
         body["response_format"] = {"type": "json_object"}
+    if use_responses:
+        body = responses.body(settings["model"], messages, tools, reasoning_effort, temperature,
+                              bool(settings.get("_json")) and not tools and "json" not in off, off)
+    stream = responses.Stream() if use_responses else None
     headers = {"Accept": "text/event-stream", **headers_for(settings)}
     content, reasoning, calls, finish, done, usage = [], [], {}, None, False, None
     in_think, timings, t0, first, th, cut = False, None, time.time(), None, [None, None], False
@@ -239,14 +253,28 @@ async def chat(settings: dict, messages: list, tools: list, on_delta=None, reaso
     if callable(counter):
         counter(settings)
     async with client(settings, httpx.Timeout(600, connect=20)) as c:
-        async with c.stream("POST", settings["baseUrl"].rstrip("/") + "/chat/completions", json=body, headers=headers) as r:
+        async with c.stream("POST", key[0] + ("/responses" if use_responses else "/chat/completions"), json=body, headers=headers) as r:
             if r.status_code >= 400:
                 text = (await r.aread()).decode(errors="replace")
+                param_name = ""
                 try:
                     e = json.loads(text).get("error")
+                    param_name = (e.get("param") or "") if isinstance(e, dict) else ""
                     text = e.get("message", str(e)) if isinstance(e, dict) else str(e)
                 except Exception:
                     pass
+                retry = False
+                if use_responses:
+                    name = responses.rejected(f"{text} '{param_name}'", body) if r.status_code == 400 else ""
+                    if name:
+                        RESPONSES_OFF[key], retry = (*off, name), True
+                elif native and r.status_code in (400, 404) and "v1/responses" in text:
+                    settings, retry = {**settings, "_responses": True}, True
+                elif r.status_code == 400 and param in body and param in text:
+                    NO_BUDGET.add((*key, param))
+                    retry = True
+                if retry:
+                    return await chat(settings, messages, tools, on_delta, reasoning_effort, temperature)
                 if r.status_code == 400 and "stream_options" in body and "stream_options" in text.lower():
                     return await chat({**settings, "_nousage": True}, messages, tools, on_delta, reasoning_effort, temperature)
                 if r.status_code == 400 and "response_format" in body:
@@ -266,6 +294,10 @@ async def chat(settings: dict, messages: list, tools: list, on_delta=None, reaso
                     obj = json.loads(data)
                 except Exception:
                     continue
+                if stream:
+                    obj = stream.event(obj)
+                    if obj is None:
+                        continue
                 if obj.get("error"):
                     raise LlmError(str(obj["error"]))
                 if obj.get("usage"):
@@ -312,6 +344,8 @@ async def chat(settings: dict, messages: list, tools: list, on_delta=None, reaso
                         slot["arguments"] += a
                     elif isinstance(a, dict):
                         slot["arguments"] += json.dumps(a, ensure_ascii=False)
+                for i in obj.get("dropped") or ():
+                    calls.pop(i, None)  # cut off by the output limit: running it with partial or empty arguments is not what the model asked
     if cut and not settings.get("_thinkCut"):
         # Reasoning ran past its hard limit: ask again without reasoning, giving the model what it already thought.
         part = "".join(reasoning).strip()
@@ -326,6 +360,10 @@ async def chat(settings: dict, messages: list, tools: list, on_delta=None, reaso
         finish = "think_timeout"
     elif not done and finish is None:
         raise httpx.ReadError("поток ответа оборвался до завершения")
+    if use_responses:
+        RESPONSES.add(key)  # only after it has answered: a failed attempt leaves the model on /chat/completions
+    if stream and stream.reasoning and calls:
+        calls[min(calls)]["extra"] = {responses.KEY: {"model": settings["model"], "items": stream.reasoning}}
     tcs = [{"id": v["id"] or f"call_{k}_{id(v)}", "name": v["name"], "arguments": v["arguments"] or "{}", **({"extra": v["extra"]} if v.get("extra") else {})} for k, v in sorted(calls.items()) if v["name"]]
     out = {"content": "".join(content).strip(), "reasoning": "".join(reasoning).strip(), "tool_calls": tcs, "finish": finish}
     out["usage"] = token_usage(usage, messages, out)
