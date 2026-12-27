@@ -1472,7 +1472,8 @@ async def llm_models(refresh: int = 0, _: str = Depends(admin)):
     main = groups[0]
     out = {"ok": "error" not in main, "error": main.get("error"), "models": main["models"], "groups": groups}
     MODELS_CACHE.clear()
-    MODELS_CACHE[key] = (time.monotonic() + (30 if any("error" in g for g in groups) else 300), out)
+    if not any("error" in g for g in groups):
+        MODELS_CACHE[key] = (time.monotonic() + 300, out)
     return out
 
 
