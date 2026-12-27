@@ -166,7 +166,11 @@ def router_for(get_store, get_vault, get_engines, admin) -> APIRouter:
 
     def model_settings() -> dict:
         s = get_store().settings()
-        return {**s, "model": (s.get("reviewModel") or "").strip() or s.get("model", ""), "plannerModel": ""}
+        model = (s.get("reviewModel") or "").strip()
+        pid, sep, _ = model.partition(llm.SEP)
+        if sep and not any(p.get("id") == pid for p in s.get("providers") or []):
+            model = ""
+        return {**s, "model": model or s.get("model", ""), "plannerModel": ""}
 
     def saved(repo: str, number: int):
         return get_store().root / "reviews" / f"{repo.replace('/', '__')}__{number}.json"
