@@ -344,6 +344,8 @@ async def chat(settings: dict, messages: list, tools: list, on_delta=None, reaso
                         slot["arguments"] += a
                     elif isinstance(a, dict):
                         slot["arguments"] += json.dumps(a, ensure_ascii=False)
+                for i in obj.get("dropped") or ():
+                    calls.pop(i, None)  # cut off by the output limit: running it with partial or empty arguments is not what the model asked
     if cut and not settings.get("_thinkCut"):
         # Reasoning ran past its hard limit: ask again without reasoning, giving the model what it already thought.
         part = "".join(reasoning).strip()
