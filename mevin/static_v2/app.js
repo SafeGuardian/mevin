@@ -1250,7 +1250,7 @@ async function botEdit(id) {
   const [{bots}, vs, mcp, mem, groups, soc, inf] = await Promise.all([pageData("/api/bots"), pageData("/api/vault"), pageData("/api/mcp").catch(() => []), pageData(`/api/bots/${id}/memory`).catch(() => ({content: ""})), loadModels(), pageData("/api/socials").catch(() => ({slack: false, status: {}})), pageData("/api/infra").catch(() => ({hosts: []}))]);
   const b = bots.find(x => x.id === id); if (!b) return go("bots");
   const chk = (cls, list, on) => list.map(x => { const [v, t] = Array.isArray(x) ? x : [x, x]; return `<label class="row small" style="gap:6px"><input type="checkbox" class="${cls}" value="${esc(v)}" ${on.includes(v) ? "checked" : ""}>${esc(t)}</label>`; }).join("") || '<span class="dim small">нет</span>';
-  const models = groups.flatMap(g => g.models);
+  const models = groups.flatMap(g => g.models.map(m => [m, `${g.name} / ${g.id ? m.slice(g.id.length + 1) : m}`]));
   const so = b.socials || {}, tg = so.telegram || {}, sl = so.slack || {}, st = soc.status[id] || {};
   const vsel = (sid, cur) => `<select id="${sid}"><option value="">не выбран</option>${vs.map(v => `<option value="${esc(v.name)}" ${v.name === cur ? "selected" : ""}>${esc(v.name)}</option>`).join("")}</select>`;
   const socialsHtml = `<div class="field"><span>Telegram и Slack: с ботом можно говорить в личке и по упоминанию в группах, он пишет в выданные каналы</span>
@@ -1263,7 +1263,7 @@ async function botEdit(id) {
     <label class="field"><span>Каналы для публикаций: по строке «имя telegram|slack id»</span><textarea id="bCh" style="min-height:70px" placeholder="новости telegram -1001234567890&#10;релизы slack C0123456">${esc((so.channels || []).map(c => `${c.name} ${c.platform} ${c.id}`).join("\n"))}</textarea></label>
     <div class="small dim">${["telegram", "slack"].map(p => st[p] ? `${p === "slack" ? "Slack" : "Telegram"}: ${esc(st[p])}` : "").filter(Boolean).join(" · ") || "Не подключён"}${soc.slack ? "" : ' · для Slack нужен модуль: pip install "mevin[socials]"'}</div></div>`;
   page(b.name, "", `<div class="grid2"><label class="field"><span>Имя</span><input id="bN" value="${esc(b.name)}"></label>
-      <label class="field"><span>Модель</span><select id="bM"><option value="">по умолчанию</option>${models.map(m => `<option value="${esc(m)}" ${m === b.model ? "selected" : ""}>${esc(m.split("|").pop())}</option>`).join("")}</select></label></div>
+      <label class="field"><span>Модель</span><select id="bM"><option value="">по умолчанию</option>${models.map(([m, label]) => `<option value="${esc(m)}" ${m === b.model ? "selected" : ""}>${esc(label)}</option>`).join("")}</select></label></div>
     <label class="field"><span>Описание</span><input id="bD" value="${esc(b.description || "")}"></label>
     <label class="field"><span>Инструкции (бот читает их в начале каждой сессии)</span><textarea id="bI" style="min-height:220px">${esc(b.role || "")}</textarea></label>
     <div class="grid2"><div class="field"><span>Секреты из сейфа, доступные боту</span>${chk("bS", vs.map(v => v.name), b.secrets || [])}</div>
