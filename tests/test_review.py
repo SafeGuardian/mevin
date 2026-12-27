@@ -92,7 +92,10 @@ def test_review_comment_and_merge(client, gh):  # noqa: F811
     client.post("/api/review/comment", json={"repo": "o/r", "number": 7, "body": "hi", "path": "a.py", "line": 2, "sha": "abc"})
     assert [p for m, p, _ in gh] == ["/repos/o/r/issues/7/comments", "/repos/o/r/pulls/7/comments"]
     assert client.post("/api/review/merge", json={"repo": "o/r", "number": 7}).status_code == 400
-    assert client.post("/api/review/merge", json={"repo": "o/r", "number": 7, "sha": "abc", "method": "squash"}).json()["merged"]
+    assert client.post("/api/review/merge", json={"repo": "o/r", "number": 7, "sha": "abc", "base": "dev"}).status_code == 409
+    assert client.post("/api/review/merge", json={"repo": "o/r", "number": 7, "sha": "abc"}).status_code == 400
+    assert not any(m == "PUT" for m, _, _ in gh)
+    assert client.post("/api/review/merge", json={"repo": "o/r", "number": 7, "sha": "abc", "base": "main", "method": "squash"}).json()["merged"]
     assert gh[-1] == ("PUT", "/repos/o/r/pulls/7/merge", {"merge_method": "squash", "sha": "abc"})
 
 

@@ -244,7 +244,13 @@ def router_for(get_store, get_vault, get_engines, admin) -> APIRouter:
             raise HTTPException(400, "method: merge, squash или rebase")
         if not body.get("sha"):
             raise HTTPException(400, "Нужен sha просмотренного коммита")
-        r = await github(await token(get_vault()), "PUT", f"/repos/{repo}/pulls/{number}/merge", {"merge_method": method, "sha": body["sha"]})
+        if not body.get("base"):
+            raise HTTPException(400, "Нужна подтверждённая базовая ветка")
+        tok = await token(get_vault())
+        current = (await github(tok, "GET", f"/repos/{repo}/pulls/{number}"))["base"]["ref"]
+        if current != body["base"]:
+            raise HTTPException(409, f"Базовая ветка PR изменилась на {current}. Обновите страницу и проверьте ещё раз")
+        r = await github(tok, "PUT", f"/repos/{repo}/pulls/{number}/merge", {"merge_method": method, "sha": body["sha"]})
         return {"merged": bool(r.get("merged")), "message": r.get("message", "")}
 
     return api

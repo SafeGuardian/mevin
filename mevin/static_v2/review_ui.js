@@ -225,7 +225,7 @@ function wire() {
   }
   const merge = $("#rvMerge");
   if (merge) merge.onclick = () => {
-    const at = ref(), high = (R.pr.review?.findings || []).filter(f => f.severity === "high").length;
+    const at = {...ref(), base: R.pr.base}, high = (R.pr.review?.findings || []).filter(f => f.severity === "high").length;
     dialog(`<h3>Слить ${esc(at.repo)}#${at.number}?</h3><p class="small">${esc(R.pr.head)} → <b>${esc(R.pr.base)}</b>${high ? `<br><span class="del">Есть замечания высокой важности: ${high}</span>` : ""}</p>
       <select id="rvMethod" class="rvin"><option value="merge">Merge commit</option><option value="squash">Squash</option><option value="rebase">Rebase</option></select>
       <div class="row" style="justify-content:flex-end;margin-top:10px"><button class="btn" id="rvNo">Отмена</button><button class="btn primary" id="rvYes">Слить</button></div>`);
