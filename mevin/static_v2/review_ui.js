@@ -75,7 +75,7 @@ function rows(patch) {
 }
 
 function fileBox(f) {
-  const found = (R.pr.review?.findings || []).filter(x => x.path === f.path);
+  const rv = R.pr.review, found = rv?.sha === R.pr.sha ? rv.findings.filter(x => x.path === f.path) : [];
   const notes = R.pr.comments.filter(c => c.path === f.path);
   const body = !f.patch ? `<div class="dim small" style="padding:10px">Текстового диффа нет (бинарный или слишком большой файл).</div>` :
     `<table class="rvdiff"><colgroup><col class="n"><col><col class="n"><col></colgroup>${rows(f.patch).map(r => {
@@ -175,7 +175,7 @@ function wire() {
   $$("[data-tab]").forEach(b => b.onclick = () => { R.tab = b.dataset.tab; draw(); });
   $$("[data-part]").forEach(d => d.onclick = () => { R.part = +d.dataset.part; draw(false); });
   $$("[data-file]").forEach(d => d.onclick = e => { e.stopPropagation(); const i = d.closest("[data-part]").dataset.part; if (+i !== R.part) { R.part = +i; draw(false); } jump(d.dataset.file); });
-  $$("[data-find]").forEach(d => d.onclick = () => { const f = R.pr.review.findings[+d.dataset.find]; jump(f.path, f.line); });
+  $$("[data-find]").forEach(d => d.onclick = () => { const rv = R.pr.review, f = rv.findings[+d.dataset.find]; jump(f.path, rv.sha === R.pr.sha ? f.line : null); });
   $$("[data-seen]").forEach(c => c.onchange = () => { localStorage[viewedKey(c.dataset.seen)] = c.checked ? "1" : "0"; c.closest("details").open = !c.checked; });
   $$("[data-line]").forEach(td => td.onclick = () => {
     const path = td.closest(".rvfile").dataset.path, line = +td.dataset.line, at = ref();
