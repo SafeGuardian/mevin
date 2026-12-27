@@ -332,8 +332,13 @@ def sync(body: dict = Body(...), who: str = Depends(auth)):
 @app.get("/api/chats")
 def chats(_: str = Depends(auth)):
     run, waits = runner.running(), runner._waits()
-    return [{"id": c["id"], "title": c.get("title"), "parentId": c.get("parentId"), "status": runner.status(c, run, waits), "agentId": c.get("agentId"), "social": c.get("social") or "", "members": c.get("members") or [], "avatar": c.get("avatar") or "",
-             "updatedAt": c.get("updatedAt"), "count": len(c.get("messages", [])), **_last(c)} for c in store.chats()]
+    return [{**d, "status": runner.status(state, run, waits)} for d, state in ((x["row"], x) for x in store.chat_digests(_digest))]
+
+
+def _digest(c: dict) -> dict:
+    row = {"id": c["id"], "title": c.get("title"), "parentId": c.get("parentId"), "agentId": c.get("agentId"), "social": c.get("social") or "", "members": c.get("members") or [], "avatar": c.get("avatar") or "",
+           "updatedAt": c.get("updatedAt"), "count": len(c.get("messages", [])), **_last(c)}
+    return {"row": row, "id": c["id"], "updatedAt": c.get("updatedAt"), "waiting": c.get("waiting"), "messages": [{"role": m.get("role")} for m in (c.get("messages") or [])[-1:]]}
 
 
 def _last(c: dict) -> dict:

@@ -416,6 +416,20 @@ class Store:
                 pass
         return sorted(out, key=lambda c: c.get("updatedAt", 0), reverse=True)
 
+    def chat_digests(self, digest) -> list:
+        """digest(chat) for every chat, newest first; a chat file is parsed again only after it changes."""
+        cache, fresh = self.__dict__.get("_chat_digests", {}), {}
+        for f in self.chats_dir.glob("*.json"):
+            try:
+                st = f.stat()
+                sig = (st.st_ino, st.st_mtime_ns, st.st_size)
+                hit = cache.get(f.name)
+                fresh[f.name] = hit if hit and hit[0] == sig else (sig, digest(json.loads(f.read_text("utf-8"))))
+            except Exception:
+                pass
+        self._chat_digests = fresh
+        return sorted((d for _, d in fresh.values()), key=lambda c: c.get("updatedAt") or 0, reverse=True)
+
     def chat(self, chat_id: str):
         f = self.chats_dir / f"{chat_id}.json"
         try:
