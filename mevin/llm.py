@@ -256,14 +256,16 @@ async def chat(settings: dict, messages: list, tools: list, on_delta=None, reaso
         async with c.stream("POST", key[0] + ("/responses" if use_responses else "/chat/completions"), json=body, headers=headers) as r:
             if r.status_code >= 400:
                 text = (await r.aread()).decode(errors="replace")
+                param_name = ""
                 try:
                     e = json.loads(text).get("error")
+                    param_name = (e.get("param") or "") if isinstance(e, dict) else ""
                     text = e.get("message", str(e)) if isinstance(e, dict) else str(e)
                 except Exception:
                     pass
                 retry = False
                 if use_responses:
-                    name = responses.rejected(text, body) if r.status_code == 400 else ""
+                    name = responses.rejected(f"{text} '{param_name}'", body) if r.status_code == 400 else ""
                     if name:
                         RESPONSES_OFF[key], retry = (*off, name), True
                 elif native and r.status_code in (400, 404) and "v1/responses" in text:
