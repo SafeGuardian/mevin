@@ -842,12 +842,15 @@ function page(title, sub, body, actions = "") {
   $("#main").innerHTML = `<div class="mhead"><button class="ib menuonly" id="menu">${icon("menu")}</button><div class="title grow">${esc(title)}</div>${actions}</div><div class="page"><div class="pagein">${sub ? `<p class="muted" style="margin-top:0">${sub}</p>` : ""}${body}</div></div>`;
   $("#menu").onclick = openSide;
 }
+function guide(ic, title, text, steps = [], button = "", target = "") {
+  return `<div class="guide">${icon(ic)}<b>${title}</b><div class="muted small">${text}</div>${steps.length ? `<ol class="steps">${steps.map(x => `<li>${x}</li>`).join("")}</ol>` : ""}${button ? `<button class="btn sm primary" onclick="document.getElementById('${target}').click()">${button}</button>` : ""}</div>`;
+}
 async function playbooksPage() {
   const pbs = await pageData("/api/playbooks");
   page("Плейбуки", "Сохранённые сценарии «как делать X». Запуск создаёт новую сессию; агент тоже может сохранять плейбуки сам.",
     pbs.map(p => `<div class="card row"><div class="grow"><div style="font-weight:600">${esc(p.title)}</div><div class="muted small ell">${esc(p.description || p.body.split("\n")[0])}</div></div>
-      <button class="btn sm" data-run="${esc(p.id)}">${icon("play_arrow")}Запустить</button><button class="ib" data-go="pb/${esc(p.id)}">${icon("edit")}</button></div>`).join("") || '<div class="empty">Плейбуков пока нет</div>',
-    `<button class="btn sm primary" data-go="pb/new">${icon("add")}Новый</button>`);
+      <button class="btn sm" data-run="${esc(p.id)}">${icon("play_arrow")}Запустить</button><button class="ib" data-go="pb/${esc(p.id)}">${icon("edit")}</button></div>`).join("") || guide("menu_book", "Плейбуков пока нет", "Плейбук — сохранённая инструкция для повторяющейся задачи.", ["Опишите шаги словами, как коллеге.", "Запускайте одной кнопкой или из чипов на главной.", "Можно попросить агента в чате: «сохрани это как плейбук»."], "Создать плейбук", "pbNew"),
+    `<button class="btn sm primary" data-go="pb/new" id="pbNew">${icon("add")}Новый</button>`);
   $$("[data-run]").forEach(b => b.onclick = () => runPlaybook(pbs.find(p => p.id === b.dataset.run)));
 }
 async function playbookEdit(id) {
@@ -864,7 +867,7 @@ async function playbookEdit(id) {
 async function schedulePage() {
   const ts = await pageData("/api/tasks");
   const rows = ts.map(t => '<div class="card row"><span class="dot '+(t.last_status==="running"?"working":t.enabled?"done":"")+'"></span><div class="grow"><b>'+esc(t.title)+'</b><div class="muted small mono">'+esc(t.schedule)+' · '+(t.next_run?esc(new Date(t.next_run).toLocaleString("ru-RU")):"без следующего запуска")+'</div></div><button class="btn sm" data-trun="'+esc(t.id)+'">Сейчас</button><button class="btn sm" data-tedit="'+esc(t.id)+'">Изменить</button><button class="ib" data-tdel="'+esc(t.id)+'" title="Удалить">'+icon("delete")+'</button></div>').join("");
-  page("Расписание","Управление фоновыми задачами. Удаление расписания не останавливает уже запущенный чат.",rows||'<div class="empty">Задач нет</div>','<button id="tNew" class="btn primary">Новая</button>');
+  page("Расписание","Управление фоновыми задачами. Удаление расписания не останавливает уже запущенный чат.",rows||guide("schedule","Расписание пустое","Задачи, которые агент выполняет сам по таймеру.",["Нажмите «Новая» и опишите, что делать.","Задайте расписание: every 30m, cron (0 9 * * *) или once.","Или попросите в чате: «каждый день в 9 присылай сводку»."],"Создать задачу","tNew"),'<button id="tNew" class="btn primary">Новая</button>');
   const edit = t => {
     dialog('<h3>'+(t.id?"Изменить задачу":"Новая задача")+'</h3><label class="field"><span>Название</span><input id="tTitle" value="'+esc(t.title)+'"></label><label class="field"><span>Инструкция</span><textarea id="tPrompt">'+esc(t.prompt)+'</textarea></label><label class="field"><span>Расписание (cron, every 30m, once или manual)</span><input id="tSchedule" value="'+esc(t.schedule||"manual")+'"></label><label class="field"><span>ID профиля (пусто — основной)</span><input id="tAgent" value="'+esc(t.agent||"")+'"></label><label class="row"><input type="checkbox" id="tEnabled" '+(t.enabled!==false?"checked":"")+'> Включена</label><button class="btn primary" id="tSave">Сохранить</button>');
     $("#tSave").onclick=async()=>{try{await api(t.id?"/api/tasks/"+encodeURIComponent(t.id):"/api/tasks",{method:t.id?"PUT":"POST",body:{title:$("#tTitle").value,prompt:$("#tPrompt").value,schedule:$("#tSchedule").value,agent:$("#tAgent").value,enabled:$("#tEnabled").checked}});closeDialog();schedulePage();}catch(e){toast(e.message);}};
@@ -878,6 +881,7 @@ async function schedulePage() {
 async function kbPage() {
   const kb = await pageData("/api/knowledge");
   page("Знания", "memory.md, persona.md, rules.md и другие файлы, общие с телефоном.",
+    `<div class="note small">Что агент помнит между сессиями: memory.md — факты, persona.md — характер, rules.md — правила. Откройте файл, допишите пару строк и сохраните.</div>` +
     kb.map(k => `<div class="card row" data-kb="${esc(k.name)}" style="cursor:pointer">${icon("description")}<div class="grow"><div style="font-weight:600">${esc(k.name)}</div><div class="muted small ell">${esc(k.description || (k.content || "").slice(0, 120))}</div></div></div>`).join(""));
   $$("[data-kb]").forEach(c => c.onclick = () => {
     const k = kb.find(x => x.name === c.dataset.kb);
@@ -945,7 +949,7 @@ async function skillsPage(tab = S.skTab || "installed") {
           pkgDialog(b.url + (p.commit ? " @ " + p.commit.slice(0, 12) : ""), p.skills, (only, enabled) => api("/api/skills/import/git", {method: "POST", body: {...b, only, enabled, save, commit: p.commit}})); }
         catch (e) { toast(e.message); $("#gGo").disabled = false; $("#gGo").textContent = "Найти навыки"; } };
     };
-    const draw = q => { $("#skL").innerHTML = sk.filter(k => !q || (k.name + " " + (k.description || "")).toLowerCase().includes(q)).slice(0, 300).map(k => `<div class="card row">${icon("bolt")}<div class="grow" style="min-width:0"><div style="font-weight:600">${esc(k.name)}${k.version ? ` <span class="dim small">v${esc(k.version)}</span>` : ""}</div><div class="muted small ell">${esc(k.description || "")}</div>${skPerm(k)}</div>
+    const draw = q => { $("#skL").innerHTML = !sk.length ? guide("bolt", "Навыков пока нет", "Навык — готовая инструкция с файлами, которую агент подключает сам, когда она нужна.", ["Выберите навык в «Магазине Claude».", "Или импортируйте ZIP или git-репозиторий."]) : sk.filter(k => !q || (k.name + " " + (k.description || "")).toLowerCase().includes(q)).slice(0, 300).map(k => `<div class="card row">${icon("bolt")}<div class="grow" style="min-width:0"><div style="font-weight:600">${esc(k.name)}${k.version ? ` <span class="dim small">v${esc(k.version)}</span>` : ""}</div><div class="muted small ell">${esc(k.description || "")}</div>${skPerm(k)}</div>
       <button class="ib" data-skver="${esc(k.dir)}" title="Версии">${icon("history")}</button><a class="ib" href="/api/skills/export?dirs=${encodeURIComponent(k.dir)}" download title="Экспорт ZIP">${icon("download")}</a>
       <label class="row small"><input type="checkbox" data-sken="${esc(k.dir)}" ${k.enabled ? "checked" : ""}>Вкл</label><button class="ib" data-skdel="${esc(k.dir)}" title="Удалить">${icon("delete")}</button></div>`).join("") || '<div class="dim small">Нет навыков</div>';
       $$("[data-sken]").forEach(c => c.onchange = () => api(`/api/skills/${encodeURIComponent(c.dataset.sken)}/enabled`, {method: "PUT", body: {enabled: c.checked}}).then(() => toast(c.checked ? "Включён" : "Выключен")));
@@ -992,7 +996,7 @@ async function vaultPage() {
   const gh = vs.some(v => (v.name || "").toLowerCase().includes("github"));
   page("Сейф", "Секреты агента хранятся зашифрованными и вычищаются из вывода. Для git и PR нужна запись с именем github (тип token).",
     (gh ? "" : `<div class="card note block row">${icon("info")}<div class="grow">GitHub-токен не задан — git push и PR работать не будут.</div><button class="btn sm" id="addGh">Добавить</button></div>`) +
-    vs.map(v => `<div class="card row">${icon(v.kind === "ssh" ? "dns" : v.kind === "token" ? "key" : "password")}<div class="grow"><div style="font-weight:600">${esc(v.name)}</div><div class="muted small">${esc(v.kind)}${v.host ? " · " + esc(v.host) + (v.port && v.port != 22 ? ":" + esc(v.port) : "") : ""}${v.domains ? " · сайты: " + esc(v.domains) : ""}${v.description ? " · " + esc(v.description) : ""}</div></div><button class="ib" data-vdel="${esc(v.id)}">${icon("delete")}</button></div>`).join(""),
+    (vs.map(v => `<div class="card row">${icon(v.kind === "ssh" ? "dns" : v.kind === "token" ? "key" : "password")}<div class="grow"><div style="font-weight:600">${esc(v.name)}</div><div class="muted small">${esc(v.kind)}${v.host ? " · " + esc(v.host) + (v.port && v.port != 22 ? ":" + esc(v.port) : "") : ""}${v.domains ? " · сайты: " + esc(v.domains) : ""}${v.description ? " · " + esc(v.description) : ""}</div></div><button class="ib" data-vdel="${esc(v.id)}">${icon("delete")}</button></div>`).join("") || guide("key", "Сейф пуст", "Здесь хранятся пароли, токены и SSH-ключи. Агент пользуется ими, не видя значений.", ["Нажмите «Добавить» и выберите тип записи.", "Дайте понятное имя, например github или tg-bot.", "Выдайте запись боту в его настройках."], "Добавить секрет", "vAdd")),
     `<button class="btn sm ghost" id="vLog">${icon("history")}Журнал</button><button class="btn sm primary" id="vAdd">${icon("add")}Добавить</button>`);
   $("#vLog").onclick = async () => { const l = await api("/api/vault/audit").catch(e => (toast(e.message), [])); dialog(`<h3>Использование секретов</h3><div class="small" style="max-height:60vh;overflow:auto">${l.map(x => `<div class="row" style="gap:8px"><span class="dim">${new Date(x.t).toLocaleString("ru-RU")}</span><b>${esc(x.entry)}</b><span class="grow">${esc(x.use)}</span><span class="dim">${esc(x.who)}</span></div>`).join("") || "Пока пусто"}</div><div class="row" style="justify-content:flex-end"><button class="btn" onclick="closeDialog()">Закрыть</button></div>`); };
   const add = (name = "", kind = "token") => {
@@ -1177,7 +1181,7 @@ async function infraPage() {
   S.infraView ??= localStorage.infraView || "list";
   const keys = vs.filter(v => v.kind === "ssh"), th = inf.thresholds;
   page("Инфраструктура", `Серверы опрашиваются по SSH раз в ${inf.interval} с. Ключ хранится в «Сейфе» одной записью типа ssh и подходит любому числу серверов. Боту сервер выдаётся на его странице: он видит состояние (infra_status) и выполняет команды (ssh_exec), не видя ключа. Тревоги приходят в «Нужно вам» и в канал отчётов ботов, которым выдан сервер.`,
-    S.infraView === "map" ? '<div id="iMap"></div>' : inf.hosts.map(h => hostCard(h, th)).join("") || '<div class="empty">Серверов пока нет</div>',
+    S.infraView === "map" ? '<div id="iMap"></div>' : inf.hosts.map(h => hostCard(h, th)).join("") + (inf.hosts.some(h => !h.local) ? "" : guide("dns", "Добавьте свои серверы", "Mevin опрашивает серверы по SSH и предупреждает о проблемах.", [`Добавьте в <a href="#vault">«Сейф»</a> запись типа ssh с приватным ключом.`, "Добавьте сервер: имя, адрес, пользователь и ключ.", "Выдайте сервер боту в его настройках."])),
     `<div class="seg" id="iView"><button data-v="list" class="${S.infraView === "map" ? "" : "on"}">Список</button><button data-v="map" class="${S.infraView === "map" ? "on" : ""}">Карта</button></div><button class="btn sm ghost" id="iTh">${icon("tune")}Пороги</button><button class="btn sm primary" id="iAdd">${icon("add")}Сервер</button>`);
   $$("#iView button").forEach(b => b.onclick = () => { S.infraView = localStorage.infraView = b.dataset.v; infraPage(); });
   if (S.infraView === "map") { $(".pagein")?.classList.add("wide"); infraMap(inf, $("#iMap")); }
@@ -1256,7 +1260,7 @@ async function botsPage() {
   page("Боты", "Постоянные агенты, которые владеют своим участком работы: свой чат, инструкции, память, секреты и MCP. Задачи ведут в дочерних сессиях, работают по расписанию.",
     bots.map(b => `<div class="card row">${icon(b.avatar || "smart_toy")}<div class="grow"><div style="font-weight:600">${esc(b.name)}${b.inbox ? ` <span class="badge waiting">${b.inbox} ждут вас</span>` : ""}</div><div class="muted small ell">${esc(b.description || (b.role || "").split("\n")[0])}</div>
       <div class="dim small">${b.model ? esc(b.model.split("|").pop()) : "модель по умолчанию"} · автоматизаций: ${b.tasks.filter(t => t.enabled).length}/${b.tasks.length}</div></div>
-      <button class="btn sm" data-go="s/${esc(b.chatId)}">${icon("forum")}Чат</button><button class="ib" data-go="bot/${esc(b.id)}">${icon("tune")}</button></div>`).join("") || '<div class="empty">Ботов пока нет. Создайте из шаблона или с нуля.</div>',
+      <button class="btn sm" data-go="s/${esc(b.chatId)}">${icon("forum")}Чат</button><button class="ib" data-go="bot/${esc(b.id)}">${icon("tune")}</button></div>`).join("") || guide("smart_toy", "Ботов пока нет", "Бот — постоянный агент со своим чатом, памятью и доступами.", ["Создайте бота из шаблона или с нуля.", "Опишите в настройках, за что он отвечает.", "По желанию подключите Telegram и выдайте секреты."], "Создать бота", "bNew"),
     `<button class="btn sm primary" id="bNew">${icon("add")}Новый бот</button>`);
   $("#bNew").onclick = () => newBotDialog(templates);
 }
@@ -1276,15 +1280,22 @@ async function botEdit(id) {
   const models = groups.flatMap(g => g.models.map(m => [m, `${g.name} / ${g.id ? m.slice(g.id.length + 1) : m}`]));
   const so = b.socials || {}, tg = so.telegram || {}, sl = so.slack || {}, st = soc.status[id] || {};
   const vsel = (sid, cur) => `<select id="${sid}"><option value="">не выбран</option>${vs.map(v => `<option value="${esc(v.name)}" ${v.name === cur ? "selected" : ""}>${esc(v.name)}</option>`).join("")}</select>`;
-  const socialsHtml = `<div class="field"><span>Telegram и Slack: с ботом можно говорить в личке и по упоминанию в группах, он пишет в выданные каналы</span>
-    <div class="grid2"><label class="field"><span>Telegram: токен бота из сейфа</span>${vsel("bTgT", tg.token)}</label>
-      <label class="field"><span>Telegram: id людей, которым можно писать боту</span><input id="bTgA" value="${esc(tg.allowed || "")}"></label>
-      <label class="field"><span>Slack: токен бота xoxb- из сейфа</span>${vsel("bSlB", sl.botToken)}</label>
-      <label class="field"><span>Slack: токен приложения xapp- из сейфа</span>${vsel("bSlA", sl.appToken)}</label>
-      <label class="field"><span>Slack: id людей (U…), которым можно писать боту</span><input id="bSlU" value="${esc(sl.allowed || "")}"></label>
-      <label class="field"><span>Канал для итогов автоматизаций (имя из списка ниже)</span><input id="bRep" value="${esc(so.report || "")}"></label></div>
-    <label class="field"><span>Каналы для публикаций: по строке «имя telegram|slack id»</span><textarea id="bCh" style="min-height:70px" placeholder="новости telegram -1001234567890&#10;релизы slack C0123456">${esc((so.channels || []).map(c => `${c.name} ${c.platform} ${c.id}`).join("\n"))}</textarea></label>
-    <div class="small dim">${["telegram", "slack"].map(p => st[p] ? `${p === "slack" ? "Slack" : "Telegram"}: ${esc(st[p])}` : "").filter(Boolean).join(" · ") || "Не подключён"}${soc.slack ? "" : ' · для Slack нужен модуль: pip install "mevin[socials]"'}</div></div>`;
+  const badge = (p, on) => { const t = st[p]; return `<span class="badge ${!t ? "" : t.startsWith("работает") ? "working" : t.startsWith("ошибка") || t.startsWith("нет") ? "error" : "waiting"}">${esc(t || (on ? "подключается…" : "не подключён"))}</span>`; };
+  const socialsHtml = `<div class="card social"><div class="row">${icon("send")}<b class="grow">Telegram</b>${badge("telegram", tg.token)}</div>
+    ${tg.token ? '<div class="dim small">Пишите боту в личку или упоминайте его в группе.</div>' : `<ol class="steps"><li>Откройте <a href="https://t.me/BotFather" target="_blank" rel="noopener">@BotFather</a>, отправьте /newbot и скопируйте токен.</li><li>Вставьте токен ниже: он сохранится в «Сейфе».</li><li>Укажите свой id и нажмите «Подключить». Не знаете id — напишите боту, он пришлёт его в ответ.</li></ol>`}
+    <div class="grid2"><label class="field"><span>${tg.token ? "Новый токен (если нужно заменить)" : "Токен от BotFather"}</span><input id="bTgNew" type="password" autocomplete="off" placeholder="123456:AA…"></label>
+      <label class="field"><span>Или токен из сейфа</span>${vsel("bTgT", tg.token)}</label></div>
+    <label class="field"><span>Кто может писать боту: id через пробел</span><input id="bTgA" value="${esc(tg.allowed || "")}" placeholder="123456789"></label>
+    <div class="row"><button class="btn sm primary" id="bTgGo">${tg.token ? "Сохранить" : "Подключить"}</button></div></div>
+  <details class="card social" ${sl.botToken ? "open" : ""}><summary class="row">${icon("tag")}<b class="grow">Slack</b>${badge("slack", sl.botToken)}</summary>
+    ${soc.slack ? "" : '<div class="dim small">Для Slack нужен модуль: pip install "mevin[socials]"</div>'}
+    <div class="grid2"><label class="field"><span>Токен бота xoxb- из сейфа</span>${vsel("bSlB", sl.botToken)}</label>
+      <label class="field"><span>Токен приложения xapp- из сейфа</span>${vsel("bSlA", sl.appToken)}</label></div>
+    <label class="field"><span>Кто может писать боту: id (U…) через пробел</span><input id="bSlU" value="${esc(sl.allowed || "")}"></label></details>
+  <details class="card social" ${so.channels?.length ? "open" : ""}><summary class="row">${icon("campaign")}<b class="grow">Каналы и отчёты</b></summary>
+    <div class="dim small">Куда бот может публиковать сообщения и присылать итоги автоматизаций.</div>
+    <label class="field"><span>Каналы: по строке «имя telegram|slack id»</span><textarea id="bCh" style="min-height:70px" placeholder="новости telegram -1001234567890&#10;релизы slack C0123456">${esc((so.channels || []).map(c => `${c.name} ${c.platform} ${c.id}`).join("\n"))}</textarea></label>
+    <label class="field"><span>Канал для итогов (имя из списка)</span><input id="bRep" value="${esc(so.report || "")}"></label></details>`;
   page(b.name, "", `<div class="grid2"><label class="field"><span>Имя</span><input id="bN" value="${esc(b.name)}"></label>
       <label class="field"><span>Модель</span><select id="bM"><option value="">по умолчанию</option>${models.map(([m, label]) => `<option value="${esc(m)}" ${m === b.model ? "selected" : ""}>${esc(label)}</option>`).join("")}</select></label></div>
     <label class="field"><span>Описание</span><input id="bD" value="${esc(b.description || "")}"></label>
@@ -1298,6 +1309,14 @@ async function botEdit(id) {
     <div class="row"><button class="btn primary" id="bSave">Сохранить</button><button class="btn" data-go="s/${esc(b.chatId)}">${icon("forum")}Чат бота</button><button class="btn" id="bShare">${icon("share")}Шаблон</button><span class="grow"></span><button class="btn danger" id="bDel">Удалить</button></div>`);
   $("#bSave").onclick = async () => {
     try {
+      const fresh = $("#bTgNew").value.trim();
+      if (fresh) {
+        const name = `Telegram · ${$("#bN").value.trim()}`.slice(0, 80), eid = vs.find(v => v.name === name)?.id || "tg" + Date.now().toString(36);
+        await api(`/api/vault/${eid}`, {method: "PUT", body: {name, kind: "token", secret: fresh}});
+        $("#bTgT").add(new Option(name, name, false, true));
+        if (!vs.some(v => v.id === eid)) vs.push({id: eid, name});
+        $("#bTgNew").value = "";
+      }
       await api(`/api/bots/${id}`, {method: "PUT", body: {name: $("#bN").value, model: $("#bM").value, description: $("#bD").value, role: $("#bI").value,
         secrets: $$(".bS:checked").map(e => e.value), ...(infraOn() ? {infra: $$(".bH:checked").map(e => e.value)} : {}), mcp: $$(".bC:checked").map(e => e.value),
         socials: {telegram: {token: $("#bTgT").value, allowed: $("#bTgA").value}, slack: {botToken: $("#bSlB").value, appToken: $("#bSlA").value, allowed: $("#bSlU").value},
@@ -1306,6 +1325,7 @@ async function botEdit(id) {
       toast("Сохранено"); botEdit(id);
     } catch (e) { toast(e.message); }
   };
+  $("#bTgGo").onclick = () => $("#bSave").click();
   $$("[data-tog]").forEach(x => x.onclick = async () => { await api(`/api/tasks/${x.dataset.tog}`, {method: "PUT", body: {enabled: x.dataset.on !== "1"}}); botEdit(id); });
   $("#bShare").onclick = async () => { const t = await api(`/api/bots/${id}/template`); await navigator.clipboard?.writeText(JSON.stringify(t, null, 2)).catch(() => {}); toast("Шаблон (только инструкции) скопирован"); };
   $("#bDel").onclick = async () => { if (confirm("Удалить бота? Его чаты останутся, автоматизации выключатся.")) { await api(`/api/bots/${id}`, {method: "DELETE"}); go("bots"); } };
