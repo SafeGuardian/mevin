@@ -294,15 +294,21 @@ class Store:
 
     def skills(self) -> list:
         dis = self._disabled()
-        out = []
+        out, cache = [], self.__dict__.setdefault("_skill_cache", {})
         for d in sorted(self.skills_dir.iterdir()) if self.skills_dir.exists() else []:
             f = d / "SKILL.md"
             if d.is_dir() and not d.name.startswith(".") and f.exists():  # .x.new-/.x.old-: an install in progress
+                sig = (d.stat().st_ino, d.stat().st_mtime_ns, f.stat().st_mtime_ns, f.stat().st_size)
+                hit = cache.get(d.name)
+                if hit and hit[0] == sig:
+                    out.append({**hit[1], "enabled": d.name not in dis})
+                    continue
                 from .skill_pkg import has_scripts, manifest
                 man = manifest({x.name: x.read_bytes() for x in (d / "manifest.yaml", d / "manifest.yml", d / "manifest.json") if x.is_file()})
                 out.append({**parse_skill(f.read_text("utf-8"), d.name), "dir": d.name, "enabled": d.name not in dis, "version": man["version"],
                             "tools": man["tools"], "permissions": man["permissions"],
                             "scripts": has_scripts({str(x.relative_to(d)): 1 for x in d.rglob("*") if x.is_file()})})
+                cache[d.name] = (sig, dict(out[-1]))
         return out
 
     def skill_files(self, dir_name: str) -> dict:

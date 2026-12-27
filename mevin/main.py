@@ -1258,8 +1258,8 @@ def kb_del(name: str, _: str = Depends(auth)):
 
 
 @app.get("/api/skills")
-def skills(_: str = Depends(auth)):
-    return store.skills()
+def skills(brief: bool = False, _: str = Depends(auth)):
+    return [{k: v for k, v in s.items() if k != "body"} for s in store.skills()] if brief else store.skills()
 
 
 @app.put("/api/skills/{d}")

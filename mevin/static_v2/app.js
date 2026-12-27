@@ -197,7 +197,7 @@ async function openPlus(btn) {
     {icon: "menu_book", name: "Плейбук", sub: "Вставить инструкцию плейбука", k: "p"}, {icon: "folder", name: "Папка телефона", sub: "Работать с подключённой папкой", k: "f"},
     {icon: "key", name: "Секрет", sub: "Сослаться на запись сейфа (значение агент не видит)", k: "v"}], async x => {
     if (x.k === "s") pickList(btn, "Сессия", S.chats.filter(c => c.id !== S.chatId).slice(0, 60).map(c => ({icon: "forum", name: c.title || "Сессия", sub: c.id, id: c.id})), c => insertText(`[сессия «${c.name}»: прочитай через chat_read(chat_id="${c.id}")] `));
-    if (x.k === "k") { const sk = (await api("/api/skills").catch(() => [])).filter(k => k.enabled); pickList(btn, "Навык", sk.slice(0, 300).map(k => ({icon: "auto_awesome", name: k.name, sub: k.description, dir: k.dir})), k => insertText(`[используй навык ${k.dir}: skill_load] `)); }
+    if (x.k === "k") { const sk = (await api("/api/skills?brief=1").catch(() => [])).filter(k => k.enabled); pickList(btn, "Навык", sk.slice(0, 300).map(k => ({icon: "auto_awesome", name: k.name, sub: k.description, dir: k.dir})), k => insertText(`[используй навык ${k.dir}: skill_load] `)); }
     if (x.k === "p") { const pb = await api("/api/playbooks").catch(() => []); pickList(btn, "Плейбук", pb.map(p => ({icon: "menu_book", name: p.title, sub: p.description, p})), x => insertText(`\n[Плейбук «${x.p.title}»]\n${x.p.body || x.p.content || ""}\n`)); }
     if (x.k === "f") { const fs = await api("/api/files").catch(() => []); pickList(btn, "Папка телефона", fs.map(f => ({icon: "folder", name: f.name})), f => insertText(`[папка телефона ${f.name}/] `)); }
     if (x.k === "v") { const vs = await api("/api/vault").catch(() => []); pickList(btn, "Секрет", vs.map(v => ({icon: "key", name: v.name, sub: v.type})), v => insertText(`[секрет «${v.name}» из сейфа] `)); }
@@ -884,7 +884,7 @@ async function skillsPage(tab = S.skTab || "installed") {
   const tabs = `<div class="row" style="gap:6px;margin-bottom:12px">${[["installed", "Установленные"], ["market", "Магазин Claude"]].map(([k, n]) => `<button class="btn ${k === tab ? "primary" : "ghost"} sm" data-sktab="${k}">${n}</button>`).join("")}</div>`;
   const bindTabs = () => $$("[data-sktab]").forEach(b => b.onclick = () => skillsPage(b.dataset.sktab));
   if (tab === "installed") {
-    const sk = await api("/api/skills");
+    const sk = await api("/api/skills?brief=1");
     page("Навыки", `Установлено: ${sk.length}. В промпт они не попадают: агент находит нужные через skill_search и загружает через skill_load.`,
       tabs + `<div class="row" style="gap:8px;margin:0 0 10px"><div class="search grow" style="margin:0">${icon("search", "dim")}<input id="skQ" placeholder="Фильтр"></div>
       <button class="btn ghost sm" id="skZip">${icon("folder_zip")}Импорт ZIP</button><button class="btn ghost sm" id="skGit">${icon("cloud_download")}Из git</button><a class="btn ghost sm" href="/api/skills/export" download>${icon("download")}Экспорт ZIP</a><input type="file" id="skZipF" accept=".zip,application/zip" class="hidden"></div>
