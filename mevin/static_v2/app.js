@@ -10,7 +10,7 @@ const STATUS = {working: "Работает", waiting: "Ждёт ответа", s
 
 const loader = '<div class="loader"><span class="spin"></span>Загрузка…</div>';
 const loadingView = () => `<div class="mhead"><button class="ib menuonly" id="menu" onclick="openSide()">${icon("menu")}</button></div>${loader}`;
-function load(path) {
+function pageData(path) {
   const nav = S.nav, stale = () => new Promise(() => {});
   return api(path).then(r => nav === S.nav ? r : stale(), e => { if (nav === S.nav) throw e; return stale(); });
 }
@@ -322,7 +322,7 @@ async function homeView() {
     <div class="chips"><span class="spin" id="pbwait"></span><button class="chip" data-go="pb/new">${icon("add")}Плейбук</button></div>
     ${bots.length ? `<div class="yourbots"><div class="sidehd"><span class="grow">Ваши боты</span><button class="btn sm ghost" data-go="bots">Все</button></div>${bots.map(b => botCard(b, "")).join("")}</div>` : ""}</div>`;
   $("#menu").onclick = openSide;
-  load("/api/playbooks").catch(() => []).then(pbs => {
+  pageData("/api/playbooks").catch(() => []).then(pbs => {
     const wait = $("#pbwait"); if (!wait) return;
     wait.outerHTML = pbs.slice(0, 8).map(p => `<button class="chip" data-pb="${esc(p.id)}">${icon("menu_book")}${esc(p.title)}</button>`).join("");
     $$("[data-pb]").forEach(b => b.onclick = () => runPlaybook(pbs.find(p => p.id === b.dataset.pb)));
@@ -827,7 +827,7 @@ function page(title, sub, body, actions = "") {
   $("#menu").onclick = openSide;
 }
 async function playbooksPage() {
-  const pbs = await load("/api/playbooks");
+  const pbs = await pageData("/api/playbooks");
   page("Плейбуки", "Сохранённые сценарии «как делать X». Запуск создаёт новую сессию; агент тоже может сохранять плейбуки сам.",
     pbs.map(p => `<div class="card row"><div class="grow"><div style="font-weight:600">${esc(p.title)}</div><div class="muted small ell">${esc(p.description || p.body.split("\n")[0])}</div></div>
       <button class="btn sm" data-run="${esc(p.id)}">${icon("play_arrow")}Запустить</button><button class="ib" data-go="pb/${esc(p.id)}">${icon("edit")}</button></div>`).join("") || '<div class="empty">Плейбуков пока нет</div>',
@@ -835,7 +835,7 @@ async function playbooksPage() {
   $$("[data-run]").forEach(b => b.onclick = () => runPlaybook(pbs.find(p => p.id === b.dataset.run)));
 }
 async function playbookEdit(id) {
-  const p = id === "new" ? {id: "pb" + Date.now().toString(36), title: "", description: "", body: ""} : (await load("/api/playbooks")).find(x => x.id === id);
+  const p = id === "new" ? {id: "pb" + Date.now().toString(36), title: "", description: "", body: ""} : (await pageData("/api/playbooks")).find(x => x.id === id);
   if (!p) return go("playbooks");
   page(id === "new" ? "Новый плейбук" : p.title, "", `<label class="field"><span>Название</span><input id="pT" value="${esc(p.title)}"></label>
     <label class="field"><span>Когда применять</span><input id="pD" value="${esc(p.description)}"></label>
@@ -846,7 +846,7 @@ async function playbookEdit(id) {
   $("#pX") && ($("#pX").onclick = async () => { if (confirm("Удалить плейбук?")) { await api(`/api/playbooks/${p.id}`, {method: "DELETE"}); go("playbooks"); } });
 }
 async function schedulePage() {
-  const ts = await load("/api/tasks");
+  const ts = await pageData("/api/tasks");
   const rows = ts.map(t => '<div class="card row"><span class="dot '+(t.last_status==="running"?"working":t.enabled?"done":"")+'"></span><div class="grow"><b>'+esc(t.title)+'</b><div class="muted small mono">'+esc(t.schedule)+' · '+(t.next_run?esc(new Date(t.next_run).toLocaleString("ru-RU")):"без следующего запуска")+'</div></div><button class="btn sm" data-trun="'+esc(t.id)+'">Сейчас</button><button class="btn sm" data-tedit="'+esc(t.id)+'">Изменить</button><button class="ib" data-tdel="'+esc(t.id)+'" title="Удалить">'+icon("delete")+'</button></div>').join("");
   page("Расписание","Управление фоновыми задачами. Удаление расписания не останавливает уже запущенный чат.",rows||'<div class="empty">Задач нет</div>','<button id="tNew" class="btn primary">Новая</button>');
   const edit = t => {
@@ -860,7 +860,7 @@ async function schedulePage() {
 }
 
 async function kbPage() {
-  const kb = await load("/api/knowledge");
+  const kb = await pageData("/api/knowledge");
   page("Знания", "memory.md, persona.md, rules.md и другие файлы, общие с телефоном.",
     kb.map(k => `<div class="card row" data-kb="${esc(k.name)}" style="cursor:pointer">${icon("description")}<div class="grow"><div style="font-weight:600">${esc(k.name)}</div><div class="muted small ell">${esc(k.description || (k.content || "").slice(0, 120))}</div></div></div>`).join(""));
   $$("[data-kb]").forEach(c => c.onclick = () => {
@@ -897,12 +897,12 @@ async function skillsPage(tab = S.skTab || "installed") {
   const tabs = `<div class="row" style="gap:6px;margin-bottom:12px">${[["installed", "Установленные"], ["market", "Магазин Claude"]].map(([k, n]) => `<button class="btn ${k === tab ? "primary" : "ghost"} sm" data-sktab="${k}">${n}</button>`).join("")}</div>`;
   const bindTabs = () => $$("[data-sktab]").forEach(b => b.onclick = () => skillsPage(b.dataset.sktab));
   if (tab === "installed") {
-    const sk = await load("/api/skills?brief=1");
+    const sk = await pageData("/api/skills?brief=1");
     page("Навыки", `Установлено: ${sk.length}. В промпт они не попадают: агент находит нужные через skill_search и загружает через skill_load.`,
       tabs + `<div class="row" style="gap:8px;margin:0 0 10px"><div class="search grow" style="margin:0">${icon("search", "dim")}<input id="skQ" placeholder="Фильтр"></div>
       <button class="btn ghost sm" id="skZip">${icon("folder_zip")}Импорт ZIP</button><button class="btn ghost sm" id="skGit">${icon("cloud_download")}Из git</button><a class="btn ghost sm" href="/api/skills/export" download>${icon("download")}Экспорт ZIP</a><input type="file" id="skZipF" accept=".zip,application/zip" class="hidden"></div>
       <div id="skRepos"></div><div id="skL"></div>`);
-    const st = await api("/api/settings").catch(() => ({}));
+    const st = await pageData("/api/settings").catch(() => ({}));
     $("#skRepos").innerHTML = (st.skillGitRepos || []).map((r, i) => `<div class="card row small">${icon("lock", "dim")}<div class="grow ell">${esc(r.url)}${r.ref ? " · " + esc(r.ref) : ""}${r.secret ? ` · сейф: ${esc(r.secret)}` : ""}</div>
       <button class="btn sm ghost" data-rup="${i}">${icon("sync")}Обновить</button><button class="ib" data-rdel="${i}" title="Убрать источник">${icon("close")}</button></div>`).join("");
     $$("[data-rup]").forEach(b => b.onclick = async () => { const r = st.skillGitRepos[+b.dataset.rup]; b.disabled = true;
@@ -971,7 +971,7 @@ async function skillsPage(tab = S.skTab || "installed") {
 }
 async function vaultPage() {
   let vs;
-  try { vs = await load("/api/vault"); }
+  try { vs = await pageData("/api/vault"); }
   catch (e) { return page("Сейф", "", `<div class="card note block row">${icon("error")}<div class="grow">Сейф не открылся: ${esc(e.message)}</div><button class="btn sm" onclick="vaultPage()">Повторить</button></div>`); }
   const gh = vs.some(v => (v.name || "").toLowerCase().includes("github"));
   page("Сейф", "Секреты агента хранятся зашифрованными и вычищаются из вывода. Для git и PR нужна запись с именем github (тип token).",
@@ -1155,7 +1155,7 @@ function infraMap(inf, box) {
 }
 async function infraPage() {
   let inf, vs;
-  try { [inf, vs] = await Promise.all([load("/api/infra"), load("/api/vault").catch(() => [])]); }
+  try { [inf, vs] = await Promise.all([pageData("/api/infra"), pageData("/api/vault").catch(() => [])]); }
   catch (e) { return page("Инфраструктура", "", `<div class="card note block">${esc(e.message)}</div>`); }
   if (location.hash.slice(1) !== "infra") return;
   S.infraView ??= localStorage.infraView || "list";
@@ -1212,7 +1212,7 @@ async function infraPage() {
 // ---------- bots & inbox ----------
 const KIND = {decision: ["Решение", "alt_route"], review_pr: ["Ревью PR", "rate_review"], merge_pr: ["Мёрж PR", "merge"], permission: ["Доступ", "verified_user"], report: ["Отчёт", "summarize"], fyi: ["К сведению", "info"]};
 async function inboxPage() {
-  const [items, {bots}] = await Promise.all([load("/api/inbox"), load("/api/bots")]);
+  const [items, {bots}] = await Promise.all([pageData("/api/inbox"), pageData("/api/bots")]);
   const bn = id => bots.find(b => b.id === id)?.name || "Mevin";
   page("Нужно вам", "Решения, ревью, запросы доступа и отчёты ботов. Ответ уходит боту сообщением в его чат.",
     items.map(i => `<div class="card"><div class="row"><span class="badge">${icon(KIND[i.kind]?.[1] || "info")}${KIND[i.kind]?.[0] || i.kind}</span><div class="grow" style="font-weight:600">${esc(i.title)}</div><span class="dim small">${esc(bn(i.bot))} · ${ago(i.created_at)}</span></div>
@@ -1229,7 +1229,7 @@ async function inboxPage() {
   $$("[data-dis]").forEach(b => b.onclick = async () => { await api(`/api/inbox/${b.dataset.dis}/dismiss`, {method: "POST"}); inboxPage(); });
 }
 async function botsPage() {
-  const {bots, templates} = await load("/api/bots");
+  const {bots, templates} = await pageData("/api/bots");
   page("Боты", "Постоянные агенты, которые владеют своим участком работы: свой чат, инструкции, память, секреты и MCP. Задачи ведут в дочерних сессиях, работают по расписанию.",
     bots.map(b => `<div class="card row">${icon(b.avatar || "smart_toy")}<div class="grow"><div style="font-weight:600">${esc(b.name)}${b.inbox ? ` <span class="badge waiting">${b.inbox} ждут вас</span>` : ""}</div><div class="muted small ell">${esc(b.description || (b.role || "").split("\n")[0])}</div>
       <div class="dim small">${b.model ? esc(b.model.split("|").pop()) : "модель по умолчанию"} · автоматизаций: ${b.tasks.filter(t => t.enabled).length}/${b.tasks.length}</div></div>
@@ -1247,7 +1247,7 @@ function newBotDialog(templates) {
   });
 }
 async function botEdit(id) {
-  const [{bots}, vs, mcp, mem, groups, soc, inf] = await Promise.all([load("/api/bots"), load("/api/vault"), load("/api/mcp").catch(() => []), load(`/api/bots/${id}/memory`).catch(() => ({content: ""})), loadModels(), load("/api/socials").catch(() => ({slack: false, status: {}})), load("/api/infra").catch(() => ({hosts: []}))]);
+  const [{bots}, vs, mcp, mem, groups, soc, inf] = await Promise.all([pageData("/api/bots"), pageData("/api/vault"), pageData("/api/mcp").catch(() => []), pageData(`/api/bots/${id}/memory`).catch(() => ({content: ""})), loadModels(), pageData("/api/socials").catch(() => ({slack: false, status: {}})), pageData("/api/infra").catch(() => ({hosts: []}))]);
   const b = bots.find(x => x.id === id); if (!b) return go("bots");
   const chk = (cls, list, on) => list.map(x => { const [v, t] = Array.isArray(x) ? x : [x, x]; return `<label class="row small" style="gap:6px"><input type="checkbox" class="${cls}" value="${esc(v)}" ${on.includes(v) ? "checked" : ""}>${esc(t)}</label>`; }).join("") || '<span class="dim small">нет</span>';
   const models = groups.flatMap(g => g.models);
@@ -1316,7 +1316,7 @@ function settingsBlocks() {
 }
 
 async function settingsPage() {
-  const [s, models, usage] = await Promise.all([load("/api/settings"), load("/api/llm/models").catch(() => ({})), load("/api/usage").catch(() => ({}))]);
+  const [s, models, usage] = await Promise.all([pageData("/api/settings"), pageData("/api/llm/models").catch(() => ({})), pageData("/api/usage").catch(() => ({}))]);
   const ml = (models.groups ? models.groups.flatMap(g => g.models || []) : (models.models || models.data || [])).map(m => m.id || m.name || m).filter(x => typeof x === "string");
   page("Настройки", `Основные параметры.${S.me?.classic ? ` Остальное (MCP, агенты) — в <a href="${esc(S.me.classic)}" target="_blank">классическом интерфейсе</a>; данные общие.` : ""} <a href="#welcome">Мастер первой настройки</a>`,
     `<div class="card"><h3 style="margin:0 0 8px;font-size:14px">Основная модель</h3><div class="grid2"><label class="field"><span>Модель</span><input id="sM" list="mlist" value="${esc(s.model)}"><datalist id="mlist">${ml.map(m => `<option value="${esc(m)}">`).join("")}</datalist></label>

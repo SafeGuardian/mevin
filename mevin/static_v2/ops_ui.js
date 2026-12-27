@@ -21,10 +21,10 @@ const wide=()=>$(".pagein")?.classList.add("wide");
 
 // ---------------- Tasks ----------------
 async function tasksPage(){
-  const cfg=await load("/api/ops/config");
+  const cfg=await pageData("/api/ops/config");
   if(!cfg.config.modules?.tasks){page("Мои задачи","",emptyBox("task_alt","Реестр задач выключен","Включите модуль «Задачи» в разделе «Движки».",'<button class="btn primary" id="trOn">Открыть движки</button>'));$("#trOn").onclick=()=>go("engines");return;}
   const today=TR.date||localDay();
-  const dash=await load("/api/ops/task-dashboard?"+new URLSearchParams({today,scope:TR.scope}));
+  const dash=await pageData("/api/ops/task-dashboard?"+new URLSearchParams({today,scope:TR.scope}));
   const list=TR.view==="today"?dash.plan:await api("/api/ops/records/task?"+new URLSearchParams({scope:TR.scope,q:TR.q,project:TR.project,priority:TR.priority,today,limit:"200",offset:String(TR.page*200)}));
   if(location.hash.slice(1)!=="tasks")return;
   const c=dash.counts;
@@ -194,7 +194,7 @@ const MODS={tasks:["Задачи","task_alt","Личный канбан, пла�
   permissions:["Разрешения профилей","shield_person","Точный список инструментов на профиль. Отключает токены устройств"],benchmark:["Бенчмарк","speed","Синтетический тест возможностей модели"],backup:["Бэкап","backup","Офлайн-копия данных и экспорт метаданных"],sharding:["Шардирование SQLite","storage","Новые записи в отдельные файлы по размеру"]};
 const EN={tab:"overview",run:null};
 async function enginesPage(){
-  const {available,config}=await load("/api/ops/config");
+  const {available,config}=await pageData("/api/ops/config");
   const conf={modules:{},permissions:{},endpoints:[],providerLimits:{},shardMiB:64,...config};const on=k=>conf.modules[k]===true;
   const tabs=[["overview","Модули","tune"],...(on("workflows")?[["flows","Сценарии","account_tree"],["runs","Запуски","play_circle"]]:[]),...(on("events")?[["events","События","bolt"]]:[]),
     ...["artifacts","memory","inspector","observability","providers","benchmark"].filter(on).map(k=>[k,MODS[k][0],MODS[k][1]])];
