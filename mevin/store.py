@@ -309,6 +309,8 @@ class Store:
                             "tools": man["tools"], "permissions": man["permissions"],
                             "scripts": has_scripts({str(x.relative_to(d)): 1 for x in d.rglob("*") if x.is_file()})})
                 cache[d.name] = (sig, dict(out[-1]))
+        for name in set(cache) - {s["dir"] for s in out}:
+            cache.pop(name, None)
         return out
 
     def skill_files(self, dir_name: str) -> dict:
@@ -405,6 +407,7 @@ class Store:
             shutil.rmtree(self.skills_dir / slug(dir_name), ignore_errors=True)
             shutil.rmtree(self._history(dir_name), ignore_errors=True)
             self.touch("skill", slug(dir_name), updated_at, deleted=True)
+            self.__dict__.get("_skill_cache", {}).pop(slug(dir_name), None)
 
     # ---- chats ----
     def chats(self) -> list:

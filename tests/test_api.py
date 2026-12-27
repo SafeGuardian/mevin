@@ -226,3 +226,14 @@ def test_dismiss_keeps_an_answered_inbox_item(client):
     assert client.post(f"/api/inbox/{iid}/dismiss").status_code == 200
     item = main.bots.get(main.store, iid)
     assert (item["status"], item["answer"]) == ("done", "принято")
+
+
+def test_removed_skills_leave_the_cache(client):
+    assert client.post("/api/login", json={"password": "pw"}).status_code == 200
+    a, b = (client.put(f"/api/skills/{n}", json={"text": "---\nname: x\n---\nsecret"}).json() and n for n in ("one", "two"))
+    client.get("/api/skills")
+    client.delete(f"/api/skills/{a}")
+    assert set(main.store._skill_cache) == {b}
+    (main.store.skills_dir / b / "SKILL.md").unlink()
+    client.get("/api/skills")
+    assert not main.store._skill_cache
