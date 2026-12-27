@@ -35,7 +35,9 @@ releases slack C0123456789
 
 1. Create a bot with [@BotFather](https://t.me/BotFather) (`/newbot`) and save its token in the vault.
 2. To post to a channel, add the bot to it as an administrator. The channel id starts with `-100`.
-3. In groups, the bot sees only commands, mentions and replies to it (Telegram's privacy mode). That is enough.
+3. In groups, Telegram's privacy mode passes the bot only commands (`/cmd@news_bot`) and replies to its messages,
+   not `@news_bot` mentions. For mentions, turn privacy off in @BotFather (`/setprivacy` → the bot → `Disable`), then
+   remove the bot from the group and add it again. Mevin still answers only messages that mention, command or reply to it.
 
 Use a separate token for each bot. The main Mevin Telegram bot (**Settings → Telegram**) must use a different
 token: two programs cannot read one bot's messages.
