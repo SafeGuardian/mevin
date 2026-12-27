@@ -1229,7 +1229,7 @@ function newBotDialog(templates) {
     ${[{id: "", name: "С нуля", icon: "add", description: "Пустые инструкции"}, ...templates].map(t => `<div class="card row" data-tpl="${esc(t.id)}" style="cursor:pointer">${icon(t.icon)}<div class="grow"><div style="font-weight:600">${esc(t.name)}</div><div class="muted small">${esc(t.description)}</div></div></div>`).join("")}
     <label class="field"><span>Имя (необязательно)</span><input id="bN"></label><div class="row" style="justify-content:flex-end"><button class="btn ghost" onclick="closeDialog()">Отмена</button></div>`);
   $$("[data-tpl]").forEach(e => e.onclick = async () => {
-    const name = $("#bN").value.trim() || (e.dataset.tpl ? "" : prompt("Имя бота") || "");
+    const name = $("#dialogBody #bN").value.trim() || (e.dataset.tpl ? "" : prompt("Имя бота") || "");
     try { const b = await api("/api/bots", {method: "POST", body: {template: e.dataset.tpl, name}}); closeDialog(); await refreshChats(); go("bot/" + b.id); } catch (x) { toast(x.message); }
   });
 }
