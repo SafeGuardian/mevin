@@ -123,3 +123,15 @@ def test_truncated_tool_calls_are_dropped(monkeypatch):
                                           item_done(2, "part", "incomplete", '{"pa'), item_done(3, "whole", "incomplete", ""), cut]])
     r = ask([{"role": "user", "content": "q"}])
     assert [t["id"] for t in r["tool_calls"]] == ["ok"] and r["finish"] == "length"
+
+
+def test_broken_socks_proxy_handshake_is_a_retryable_transport_error(monkeypatch):
+    import httpx
+    from socksio.exceptions import ProtocolError
+
+    async def broken(*a, **k):
+        raise ProtocolError("Malformed reply")
+
+    monkeypatch.setattr(llm, "_chat", broken)
+    with pytest.raises(httpx.TransportError, match="Malformed reply"):
+        asyncio.run(llm.chat({"baseUrl": "http://m", "model": "x"}, [], []))

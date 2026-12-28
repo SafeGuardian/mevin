@@ -200,6 +200,13 @@ NO_BUDGET: set = set()  # (baseUrl, model, param) that rejected the thinking bud
 NO_TEMPERATURE: set = set()  # (baseUrl, model) that accept only the default temperature
 
 
+try:
+    from socksio.exceptions import SOCKSError as _SocksError
+    PROXY_ERRORS: tuple = (_SocksError,)
+except ImportError:  # socksio is only installed with httpx[socks]
+    PROXY_ERRORS = ()
+
+
 class LlmError(Exception):
     def __init__(self, msg: str, code: int | None = None):
         super().__init__(msg)
@@ -207,6 +214,14 @@ class LlmError(Exception):
 
 
 async def chat(settings: dict, messages: list, tools: list, on_delta=None, reasoning_effort: str | None = None, temperature=None) -> dict:
+    """Like _chat; a broken proxy handshake (e.g. SOCKS "Malformed reply") becomes httpx.ProxyError, so callers retry it as a dropped connection."""
+    try:
+        return await _chat(settings, messages, tools, on_delta, reasoning_effort, temperature)
+    except PROXY_ERRORS as e:
+        raise httpx.ProxyError(f"Прокси оборвал соединение: {e}") from e
+
+
+async def _chat(settings: dict, messages: list, tools: list, on_delta=None, reasoning_effort: str | None = None, temperature=None) -> dict:
     """Streams an OpenAI-compatible chat completion; returns {content, reasoning, tool_calls, finish}."""
     engine=OPS_CONTEXT.get()
     # Planner, critic and other direct model calls share the runtime's transport policy.
