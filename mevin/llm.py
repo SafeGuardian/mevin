@@ -230,7 +230,7 @@ async def chat(settings: dict, messages: list, tools: list, on_delta=None, reaso
     body = {"model": settings["model"], "messages": responses.chat_messages(messages), "stream": True}
     if tools:
         body["tools"] = tools
-    if temperature is not None:
+    if temperature is not None and (*key, "temperature") not in NO_BUDGET:
         body["temperature"] = temperature
     if reasoning_effort and native:
         body["reasoning_effort"] = reasoning_effort
@@ -272,6 +272,9 @@ async def chat(settings: dict, messages: list, tools: list, on_delta=None, reaso
                     settings, retry = {**settings, "_responses": True}, True
                 elif r.status_code == 400 and param in body and param in text:
                     NO_BUDGET.add((*key, param))
+                    retry = True
+                elif r.status_code == 400 and "temperature" in body and "temperature" in f"{text} {param_name}":
+                    NO_BUDGET.add((*key, "temperature"))
                     retry = True
                 if retry:
                     return await chat(settings, messages, tools, on_delta, reasoning_effort, temperature)
