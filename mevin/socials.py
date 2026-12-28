@@ -460,6 +460,39 @@ class Hub:
             raise RuntimeError(f"{TITLE[ch['platform']]} у бота не подключён" + (f": {c.status}" if c else ""))
         await c.say(ch["id"], text)
 
+    async def send_to(self, to: dict, text: str, wait: float = 5):
+        """Posts into the conversation a schedule was made in; a bot that is still connecting after a restart gets a minute."""
+        if not to["bot"]:
+            token = self.secret("telegram")
+            if not token:
+                raise RuntimeError("нет токена Telegram в сейфе")
+            for i in range(0, len(text), CHUNK["telegram"]):
+                r = await tg_call(token, "sendMessage", chat_id=to["chat"], text=text[i:i + CHUNK["telegram"]])
+                if not r.get("ok"):
+                    raise RuntimeError("Telegram: " + str(r.get("description") or "запрос не принят"))
+            return
+        for attempt in range(13):
+            c = (self.conns.get((to["bot"], to["platform"])) or (None, None))[1]
+            if c and c.ready:
+                return await c.say(to["chat"], text, to.get("thread") or None)
+            if attempt < 12:
+                await asyncio.sleep(wait)
+        raise RuntimeError(f"{TITLE[to['platform']]} у бота не подключён" + (f": {c.status}" if c else ""))
+
+    def deliver_result(self, to: dict, chat_id: str, title: str, status: str, final: str):
+        """The result of a scheduled run goes back to the conversation that asked for it."""
+        if status == "superseded":
+            return
+        text = final or "Готово." if status == "ok" else f"{title}: {'остановлено' if status == 'stopped' else 'ошибка'}\n\n{final or ''}".strip()
+
+        async def go():
+            try:
+                await self.send_to(to, text)
+            except Exception as e:
+                log.warning("socials delivery %s: %s", title, e)
+                self.store.add_event("error", chat_id, title, f"Не отправлено в {TITLE[to['platform']]}: {e}")
+        asyncio.get_running_loop().create_task(go())
+
     def report(self, bot_id: str, title: str, status: str, final: str):
         """The result of a bot's scheduled run goes to its report channel, when it has one."""
         b = next((x for x in self.bots() if x["id"] == bot_id), None)
@@ -484,6 +517,24 @@ def conversation(store, chat_id) -> tuple[str, bool]:
             return chat_id, bool(c.get("social"))
         chat_id = c["parentId"]
     return chat_id, False
+
+
+def origin(store, chat_id) -> dict | None:
+    """The Telegram/Slack conversation behind a chat: where a schedule made in it can send its results."""
+    top = conversation(store, chat_id)[0]
+    for name in ("socials.json", "telegram.json"):
+        try:
+            found = json.loads((store.root / name).read_text("utf-8"))
+        except (OSError, ValueError):
+            continue
+        key = next((k for k, v in found.items() if v == top), None)
+        if key is None:
+            continue
+        if name == "telegram.json":  # the main bot's map: Telegram chat id -> chat
+            return {"platform": "telegram", "bot": "", "chat": key, "thread": ""}
+        platform, bot, conv, thread = key.split(":", 3)
+        return {"platform": platform, "bot": bot, "chat": conv, "thread": thread}
+    return None
 
 
 def guard_tools(store, chat_id, tools: list) -> list:

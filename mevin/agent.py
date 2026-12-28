@@ -666,7 +666,8 @@ class Runner:
         for cid, title in d.items():
             c = self.store.chat(cid)
             self._active(cid, None)
-            if c and not c.get("parentId") and not c.get("workflowRun") and self.start(cid, title or None):
+            done = self.sched.resumed(cid) if title and self.sched else None
+            if c and not c.get("parentId") and not c.get("workflowRun") and self.start(cid, title or None, done):
                 out.append(cid)
         return out
 
@@ -1226,7 +1227,7 @@ class Runner:
             if s.get("sessionTools", True):
                 tools += session_tools(self, chat_id, depth, shell=s.get("shellTool", True) and not jroot, vault=vault, confirm=ask_exec)
             if self.sched and s.get("scheduleTool", True) and depth == 0:
-                tools += task_tools(self.sched, s.get("agents") or [], prof)
+                tools += task_tools(self.sched, s.get("agents") or [], prof, chat_id)
             profile_id = prof["id"] if prof else None
             if not jroot:
                 tools += self.engines.task_tools(profile_id, chat_id)
@@ -1234,7 +1235,8 @@ class Runner:
             tools += self.engines.artifact_tools(profile_id,chat_id,st.workspace)
             self.engines.catalog(chat_id, profile_id, tools)
             tools = socials.guard_tools(self.store, chat_id, [t for t in tools if self.engines.permission(profile_id, t.name)])
-            pinned: set = set()  # tools found with tool_search: their schemas are sent from the next step on
+            scheduled = self.sched.note(chat_id) if self.sched and depth == 0 and any(t.name == "schedule_task" for t in tools) else ""
+            pinned: set = {"schedule_task"} if scheduled else set()  # tools found with tool_search: their schemas are sent from the next step on
             if s.get("toolSelect", True) and len(tools) > 14 + len(smart.CORE):
                 async def tool_search(a, pool=list(tools)):
                     hit, text = smart.find_tools(pool, a.get("query") or "", a.get("names") or [])
@@ -1331,6 +1333,8 @@ class Runner:
                     # A "prefix" model gets one system prompt in every chat (the model server reuses it across chats): what depends on the
                     # task (the matching lessons, the project's rules) goes into the note instead.
                     sp = system_prompt(self.store, set(by), mnames, task_title, prof, group, speaker, focus="" if notes else focus or smart.recent_text(c["messages"]))
+                    if scheduled:
+                        sp += "\n\n## Расписание и доставка\n" + scheduled
                     if MESSAGE in by:
                         sp += V2_PROMPT
                     sp_project = sp_base = project

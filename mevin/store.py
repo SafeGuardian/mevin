@@ -118,10 +118,11 @@ class Store:
             CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT, chat_id TEXT, title TEXT, text TEXT, created_at INTEGER);
             CREATE TABLE IF NOT EXISTS files(folder TEXT, path TEXT, size INTEGER, mtime INTEGER, deleted INTEGER DEFAULT 0, rev INTEGER, PRIMARY KEY(folder, path));
         """)
-        try:
-            self.db.execute("ALTER TABLE tasks ADD COLUMN agent TEXT")
-        except Exception:
-            pass
+        for col in ("agent", "deliver"):
+            try:
+                self.db.execute(f"ALTER TABLE tasks ADD COLUMN {col} TEXT")
+            except Exception:
+                pass
         self._seed()
 
     # ---- revisions ----

@@ -1,6 +1,7 @@
 import asyncio
 
 from mevin import socials
+from mevin.scheduler import Scheduler, task_tools
 from mevin.store import Store
 from mevin.vault import Vault
 
@@ -18,7 +19,7 @@ class FakeRunner:
         self.st.save_chat(c)
         return c
 
-    def send(self, cid, text, on_done=None):
+    def send(self, cid, text, on_done=None, task_title=None):
         self.sent.append((cid, text))
         if on_done:
             on_done("ok", "Ответ агента")
@@ -290,3 +291,65 @@ def test_repeated_webhook_delivery_is_handled_once():
         await socials.drain_webhooks()
     asyncio.run(go())
     assert got == [21, 22]
+
+
+def test_schedule_made_in_slack_comes_back_to_that_conversation(tmp_path):
+    st, r = setup(tmp_path)
+    hub = socials.Hub(st, r)
+    web = FakeWeb()
+    conn = socials.SlackConn(hub, BOT, web)
+    conn.ready = True
+    hub.conns[("botX", "slack")] = ("", conn)
+    r.socials = hub
+    sched = Scheduler(st, r)
+    talk = hub.chat_for("slack:botX:C1:17.5", BOT, "Новости · Slack")
+    tools = {t.name: t for t in task_tools(sched, [BOT], BOT, talk)}
+    assert "Slack" in tools["schedule_task"].description and "deliver" in tools["schedule_task"].params
+    assert "МОЖЕШЬ" in sched.note(talk)
+
+    async def go():
+        assert "чат Slack" in await tools["schedule_task"].run({"title": "Сводка", "prompt": "собери", "schedule": "0 9 * * *"})
+        task = sched.list()[0]
+        assert task["deliver"] == {"platform": "slack", "bot": "botX", "chat": "C1", "thread": "17.5"}
+        run = st.chat(task["chat_id"])
+        assert run["social"] == "slack" and not run.get("parentId") and run["agentId"] == "botX"
+        assert "уйдёт в Slack" in sched.note(task["chat_id"])
+        assert sched.run_now(task["id"])
+        await asyncio.sleep(0.01)
+        # the delivery replaces the bot's report to its channel
+        assert web.out == [{"channel": "C1", "text": "Ответ агента", "thread_ts": "17.5"}]
+        sched.save({"title": "Переименована"}, task["id"], deliver={"platform": "slack", "bot": "botX", "chat": "C2", "thread": ""})
+        assert sched.get(task["id"])["deliver"]["chat"] == "C1"
+        assert sched.resumed(task["chat_id"]) is None
+        st.db.execute("UPDATE tasks SET last_status='running'")
+        sched.resumed(task["chat_id"])("error", "нет сети")
+        await asyncio.sleep(0.01)
+        assert web.out[-1]["text"] == "Переименована: ошибка\n\nнет сети" and sched.get(task["id"])["last_status"] == "error"
+    asyncio.run(go())
+
+
+def test_schedule_delivery_to_main_telegram_bot_and_opt_out(tmp_path, monkeypatch):
+    st, r = setup(tmp_path)
+    Vault(tmp_path).put({"id": "e2", "name": "telegram", "kind": "token", "secret": "9:main"}, 1)
+    (tmp_path / "telegram.json").write_text('{"42": "talk"}')
+    out = []
+
+    async def fake(token, method, **kw):
+        out.append((token, method, kw))
+        return {"ok": True}
+    monkeypatch.setattr(socials, "tg_call", fake)
+    r.socials = socials.Hub(st, r)
+    sched = Scheduler(st, r)
+    tool = next(t for t in task_tools(sched, [], None, "talk") if t.name == "schedule_task")
+
+    async def go():
+        await tool.run({"title": "A", "prompt": "a", "schedule": "every 1d"})
+        await tool.run({"title": "B", "prompt": "b", "schedule": "every 1d", "deliver": "none"})
+        tasks = {t["title"]: t for t in sched.list()}
+        assert tasks["B"]["deliver"] is None
+        for t in tasks.values():
+            sched.run_now(t["id"])
+        await asyncio.sleep(0.01)
+        assert out == [("9:main", "sendMessage", {"chat_id": "42", "text": "Ответ агента"})]
+    asyncio.run(go())
+    assert "deliver" not in next(t for t in task_tools(sched, [], None, "panel-chat") if t.name == "schedule_task").params

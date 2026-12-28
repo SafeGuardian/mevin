@@ -2,6 +2,8 @@
 instructions, memory, allowed secrets and MCP servers; its work runs in child chats; what it can't decide alone goes to the inbox."""
 import json
 
+from . import socials
+from .scheduler import delivery
 from .store import Store, new_id, now_ms
 from .tools import P, make_tool
 
@@ -106,6 +108,7 @@ class ScopedVault:
 
 def bot_tools(store: Store, sched, prof: dict | None, chat_id: str) -> list:
     bot = (prof or {}).get("id") if (prof or {}).get("bot") else None
+    to, extra, here = delivery(sched, chat_id) if bot and sched else (None, {}, "")
 
     async def needs(a):
         it = add(store, bot, chat_id, a.get("kind") or "fyi", a.get("title") or "Без названия", a.get("text") or "",
@@ -115,8 +118,10 @@ def bot_tools(store: Store, sched, prof: dict | None, chat_id: str) -> list:
     async def automation(a):
         if not sched:
             raise ValueError("Расписание недоступно")
-        t = sched.save({"title": a.get("title") or "", "prompt": a.get("prompt") or "", "schedule": a.get("schedule") or "", "enabled": False, "agent": bot})
-        it = add(store, bot, chat_id, "permission", "Включить автоматизацию: " + t["title"], f"Расписание: {t['schedule']}\n\n{t['prompt']}",
+        t = sched.save({"title": a.get("title") or "", "prompt": a.get("prompt") or "", "schedule": a.get("schedule") or "", "enabled": False, "agent": bot},
+                       deliver=None if a.get("deliver") == "none" else to)
+        sent = f"\nРезультат будет приходить в {socials.TITLE[to['platform']]}, в разговор, где попросили." if t["deliver"] else ""
+        it = add(store, bot, chat_id, "permission", "Включить автоматизацию: " + t["title"], f"Расписание: {t['schedule']}{sent}\n\n{t['prompt']}",
                  ["Включить", "Отклонить"], "Включить", action={"type": "enable_task", "task": t["id"]})
         return f"Автоматизация {t['id']} создана выключенной; включится после подтверждения пользователя (запрос {it['id']} в «Нужно вам»)."
 
@@ -127,6 +132,6 @@ def bot_tools(store: Store, sched, prof: dict | None, chat_id: str) -> list:
                       "recommended": P("string", "Рекомендуемый вариант"), "url": P("string", "Ссылка (PR и т. п.)")}, ["kind", "title"], needs)]
     if bot:
         out.append(make_tool("bot_automation", "Создать свою автоматизацию по расписанию (cron \"0 9 * * *\" или \"every 2h\"). Она включится только после "
-                             "подтверждения пользователя.", {"title": P("string", "Название"), "prompt": P("string", "Что делать при каждом запуске"),
-                                                            "schedule": P("string", "Расписание")}, ["prompt", "schedule"], automation))
+                             "подтверждения пользователя." + here, {"title": P("string", "Название"), "prompt": P("string", "Что делать при каждом запуске"),
+                                                            "schedule": P("string", "Расписание"), **extra}, ["prompt", "schedule"], automation))
     return out

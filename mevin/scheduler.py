@@ -1,10 +1,12 @@
 """Background tasks: `schedule` is a cron expression ("0 9 * * *"), "every 30m|2h|1d", or "once" (run at next_run)."""
 import asyncio
+import json
 import logging
 import re
 from datetime import datetime
 
 
+from . import socials
 from .store import Store, new_id, now_ms
 from .tools import P, make_tool
 
@@ -32,6 +34,7 @@ def task_dict(r) -> dict:
     d = dict(r)
     d["enabled"] = bool(d["enabled"])
     d["notify"] = bool(d["notify"])
+    d["deliver"] = json.loads(d["deliver"]) if d.get("deliver") else None
     return d
 
 
@@ -46,10 +49,13 @@ class Scheduler:
         r = self.store.db.execute("SELECT * FROM tasks WHERE id=?", (tid,)).fetchone()
         return task_dict(r) if r else None
 
-    def save(self, data: dict, tid: str | None = None) -> dict:
+    def save(self, data: dict, tid: str | None = None, deliver: dict | None = None) -> dict:
+        """deliver: the conversation (see socials.origin) that gets every result; set only when the task is made."""
         cur = self.get(tid) if tid else None
         t = {**(cur or {}), **{k: v for k, v in data.items() if k in ("title", "prompt", "schedule", "enabled", "notify", "next_run", "agent")}}
         t["agent"] = t.get("agent") or None
+        if not cur:
+            t["deliver"] = deliver
         t.setdefault("schedule", "once"); t.setdefault("enabled", True); t.setdefault("notify", True)
         if not t.get("prompt"):
             raise ValueError("Нужен prompt")
@@ -64,14 +70,18 @@ class Scheduler:
             self.runner.update(t["chat_id"], lambda c: c.update(agentId=t["agent"]))
         t["updated_at"] = now_ms()
         self.store.db.execute(
-            "INSERT INTO tasks(id,title,prompt,schedule,chat_id,enabled,next_run,last_run,last_status,notify,created_at,updated_at,agent) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) "
+            "INSERT INTO tasks(id,title,prompt,schedule,chat_id,enabled,next_run,last_run,last_status,notify,created_at,updated_at,agent,deliver) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
             "ON CONFLICT(id) DO UPDATE SET agent=excluded.agent, title=excluded.title, prompt=excluded.prompt, schedule=excluded.schedule, enabled=excluded.enabled, next_run=excluded.next_run, notify=excluded.notify, updated_at=excluded.updated_at",
-            (t["id"], t["title"], t["prompt"], t["schedule"], t["chat_id"], int(bool(t["enabled"])), t.get("next_run"), t.get("last_run"), t.get("last_status"), int(bool(t["notify"])), t["created_at"], t["updated_at"], t["agent"]))
+            (t["id"], t["title"], t["prompt"], t["schedule"], t["chat_id"], int(bool(t["enabled"])), t.get("next_run"), t.get("last_run"), t.get("last_status"), int(bool(t["notify"])), t["created_at"], t["updated_at"], t["agent"], json.dumps(t["deliver"]) if t.get("deliver") else None))
         return self.get(t["id"])
 
     def _chat(self, t) -> str:
         c = self.store.create_chat(t["title"])
-        if t.get("agent"):
+        to = t.get("deliver") or {}
+        if to.get("bot"):
+            # Its results leave the server for other people, so it is as restricted as their conversation: "social", no parent.
+            self.runner.update(c["id"], lambda x: x.update(agentId=t.get("agent"), social=to["platform"]))
+        elif t.get("agent"):
             bot = next((a for a in self.store.settings().get("agents") or [] if a.get("id") == t["agent"] and a.get("bot")), None)
             self.runner.update(c["id"], lambda x: x.update(agentId=t["agent"], **({"parentId": bot["chatId"]} if bot and bot.get("chatId") else {})))
         return c["id"]
@@ -90,13 +100,41 @@ class Scheduler:
             return False
         self.store.db.execute("UPDATE tasks SET last_run=?, last_status='running' WHERE id=?", (now_ms(), tid))
 
+        return self.runner.send(t["chat_id"], t["prompt"], task_title=t["title"], on_done=self._done(t))
+
+    def _done(self, t: dict):
         def done(status, final):
-            self.store.db.execute("UPDATE tasks SET last_status=? WHERE id=?", (status, tid))
+            self.store.db.execute("UPDATE tasks SET last_status=? WHERE id=?", (status, t["id"]))
             if hasattr(self.runner, "task_done"):
-                self.runner.task_done(tid, status)
-            if t.get("agent") and getattr(self.runner, "socials", None):
-                self.runner.socials.report(t["agent"], t["title"], status, final)
-        return self.runner.send(t["chat_id"], t["prompt"], task_title=t["title"], on_done=done)
+                self.runner.task_done(t["id"], status)
+            hub = getattr(self.runner, "socials", None)
+            if hub and t.get("deliver"):
+                hub.deliver_result(t["deliver"], t["chat_id"], t["title"], status, final)
+            elif hub and t.get("agent"):
+                hub.report(t["agent"], t["title"], status, final)
+        return done
+
+    def of_chat(self, chat_id: str) -> dict | None:
+        return next((t for t in self.list() if t["chat_id"] == chat_id), None)
+
+    def resumed(self, chat_id: str):
+        """The completion callback of a run that a restart interrupted."""
+        t = self.of_chat(chat_id)
+        return self._done(t) if t and t.get("last_status") == "running" else None
+
+    def note(self, chat_id: str) -> str:
+        """What the system prompt says about scheduled delivery in this chat."""
+        t = self.of_chat(chat_id)
+        if t and t.get("deliver"):
+            return (f"Твой финальный ответ этого запуска сам уйдёт в {socials.TITLE[t['deliver']['platform']]}: напиши готовое сообщение для получателя, "
+                    "не отправляй его ещё раз другими инструментами и не задавай вопросов.")
+        to = socials.origin(self.store, chat_id)
+        if to:
+            name = socials.TITLE[to["platform"]]
+            return (f"Этот разговор идёт в {name}. Ты МОЖЕШЬ присылать сюда сообщения по расписанию (каждый день, каждый час, один раз): "
+                    f"создай задачу через schedule_task, и финальный ответ каждого запуска сам придёт в этот чат {name}. "
+                    "Не говори, что такой возможности нет.")
+        return ""
 
     def dispatch_workflow(self, task: dict, workflow_run=None, workflow_node=None):
         """Start the reviewed schedule's prompt in a fresh chat; never reuse an old schedule chat."""
@@ -137,7 +175,18 @@ class Scheduler:
             await asyncio.sleep(20)
 
 
-def task_tools(sched: Scheduler, agents: list, me: dict | None) -> list:
+def delivery(sched: Scheduler, chat_id: str | None) -> tuple[dict | None, dict, str]:
+    """For a tool that creates a schedule: where its results can go, the extra parameter and the description."""
+    to = socials.origin(sched.store, chat_id) if chat_id else None
+    if not to:
+        return None, {}, ""
+    name = socials.TITLE[to["platform"]]
+    return (to, {"deliver": {"type": "string", "enum": ["here", "none"],
+                             "description": f"here (по умолчанию) — результат каждого запуска придёт в этот чат {name}; none — только уведомление"}},
+            f" Можно присылать результат прямо в этот разговор {name}: финальный ответ каждого запуска уйдёт сюда сам.")
+
+
+def task_tools(sched: Scheduler, agents: list, me: dict | None, chat_id: str | None = None) -> list:
     """Lets an agent set up its own background routines (Grok-style autonomy)."""
     def aid(name):
         if not name:
@@ -152,15 +201,22 @@ def task_tools(sched: Scheduler, agents: list, me: dict | None) -> list:
     def who(i):
         return next((x.get("name") for x in agents if x["id"] == i), None) or "главный"
 
+    to, extra, here = delivery(sched, chat_id)
+
     async def create(a):
         t = sched.save({"title": a.get("title") or "", "prompt": a.get("prompt") or "", "schedule": a.get("schedule") or "once",
                         "agent": aid(a.get("agent")), "enabled": True,
-                        **({"next_run": now_ms()} if (a.get("schedule") or "once") == "once" else {})})
+                        **({"next_run": now_ms()} if (a.get("schedule") or "once") == "once" else {})},
+                       deliver=None if a.get("deliver") == "none" else to)
+        sent = f". Результат придёт в этот чат {socials.TITLE[to['platform']]}" if t["deliver"] else ""
+        return created(t) + sent
+
+    def created(t):
         return f"Задача {t['id']} «{t['title']}» для агента {who(t['agent'])}: {t['schedule']}, следующий запуск {datetime.fromtimestamp(t['next_run'] / 1000).astimezone():%Y-%m-%d %H:%M}" if t["next_run"] else f"Задача {t['id']} создана"
 
     async def lst(a):
         ts = sched.list()
-        return "\n".join(f"- {t['id']} «{t['title']}» [{who(t.get('agent'))}] {t['schedule']}{'' if t['enabled'] else ' (выкл)'} последний: {t.get('last_status') or '—'}" for t in ts) or "Задач нет"
+        return "\n".join(f"- {t['id']} «{t['title']}» [{who(t.get('agent'))}] {t['schedule']}{' → ' + socials.TITLE[t['deliver']['platform']] if t.get('deliver') else ''}{'' if t['enabled'] else ' (выкл)'} последний: {t.get('last_status') or '—'}" for t in ts) or "Задач нет"
 
     async def stop(a):
         t = sched.get(a.get("id", ""))
@@ -171,9 +227,10 @@ def task_tools(sched: Scheduler, agents: list, me: dict | None) -> list:
 
     return [
         make_tool("schedule_task", "Создать фоновую задачу на сервере: агент выполнит prompt по расписанию сам, даже без пользователя, и пришлёт уведомление. "
-                  "Используй для регулярных проверок, отчётов, мониторинга. schedule: cron (\"0 9 * * *\"), \"every 30m|2h|1d\" или \"once\" (сразу, один раз).",
+                  "Используй для регулярных проверок, отчётов, мониторинга. schedule: cron (\"0 9 * * *\"), \"every 30m|2h|1d\" или \"once\" (сразу, один раз). "
+                  f"Время cron — часовой пояс сервера, UTC{datetime.now().astimezone():%z}." + here,
                   {"title": P("string", "Короткое название"), "prompt": P("string", "Полная инструкция, что сделать при каждом запуске"),
-                   "schedule": P("string", "cron, every Nm|h|d или once"), "agent": P("string", "Имя агента-исполнителя (по умолчанию — ты сам)")},
+                   "schedule": P("string", "cron, every Nm|h|d или once"), "agent": P("string", "Имя агента-исполнителя (по умолчанию — ты сам)"), **extra},
                   ["prompt", "schedule"], create),
         make_tool("list_tasks", "Список фоновых задач сервера и их исполнителей", {}, [], lst),
         make_tool("disable_task", "Выключить фоновую задачу по id", {"id": P("string", "id задачи")}, ["id"], stop),
