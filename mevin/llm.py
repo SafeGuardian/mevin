@@ -198,6 +198,9 @@ class LlmError(Exception):
         self.code = code
 
 
+NO_TEMPERATURE: set = set()  # (baseUrl, model) that accept only the default temperature
+
+
 async def chat(settings: dict, messages: list, tools: list, on_delta=None, reasoning_effort: str | None = None, temperature=None) -> dict:
     """Streams an OpenAI-compatible chat completion; returns {content, reasoning, tool_calls, finish}."""
     engine=OPS_CONTEXT.get()
@@ -217,10 +220,11 @@ async def chat(settings: dict, messages: list, tools: list, on_delta=None, reaso
     if not (settings.get("baseUrl") or "").strip() or not settings.get("model"):
         raise LlmError("Модель не настроена: откройте «Настройки» и укажите адрес API, ключ и модель")
     native = settings.get("providerType") in (None, "openai", "compat")
+    key = (settings["baseUrl"].rstrip("/"), settings["model"])
     body = {"model": settings["model"], "messages": messages, "stream": True}
     if tools:
         body["tools"] = tools
-    if temperature is not None:
+    if temperature is not None and key not in NO_TEMPERATURE:
         body["temperature"] = temperature
     if reasoning_effort and native:
         body["reasoning_effort"] = reasoning_effort
@@ -247,6 +251,9 @@ async def chat(settings: dict, messages: list, tools: list, on_delta=None, reaso
                     text = e.get("message", str(e)) if isinstance(e, dict) else str(e)
                 except Exception:
                     pass
+                if r.status_code == 400 and "temperature" in body and "temperature" in text:
+                    NO_TEMPERATURE.add(key)
+                    return await chat(settings, messages, tools, on_delta, reasoning_effort, temperature)
                 if r.status_code == 400 and "stream_options" in body and "stream_options" in text.lower():
                     return await chat({**settings, "_nousage": True}, messages, tools, on_delta, reasoning_effort, temperature)
                 if r.status_code == 400 and "response_format" in body:

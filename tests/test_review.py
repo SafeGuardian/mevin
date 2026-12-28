@@ -1,3 +1,6 @@
+import asyncio
+import json
+
 import pytest
 from fastapi import HTTPException
 
@@ -134,3 +137,21 @@ def test_review_uses_its_own_model_or_the_main_one(client, gh, monkeypatch):  # 
         assert client.post("/api/review/run", json=ref).status_code == 200
         assert client.post("/api/review/chat", json={**ref, "messages": [{"role": "user", "content": "q"}]}).status_code == 200
     assert seen == ["p1|reviewer", "p1|reviewer", "main-m", "main-m", "main-m", "main-m"]
+
+
+def test_model_with_fixed_temperature_is_asked_without_it(monkeypatch):
+    seen = []
+
+    def handle(request):
+        seen.append("temperature" in json.loads(request.content))
+        if seen[-1]:
+            return llm.httpx.Response(400, json={"error": {"message": "Unsupported value: 'temperature' does not support 0.1 with this model. "
+                                                                      "Only the default (1) value is supported.", "param": "temperature"}})
+        return llm.httpx.Response(200, text='data: {"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}]}\n\n')
+
+    monkeypatch.setattr(llm, "client", lambda s, timeout: llm.httpx.AsyncClient(transport=llm.httpx.MockTransport(handle)))
+    monkeypatch.setattr(llm, "NO_TEMPERATURE", set())
+    for _ in range(2):
+        r = asyncio.run(llm.chat({"baseUrl": "http://x/v1", "model": "m"}, [{"role": "user", "content": "q"}], [], temperature=0.1))
+        assert r["content"] == "ok"
+    assert seen == [True, False, False]
