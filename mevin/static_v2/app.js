@@ -82,14 +82,14 @@ function route() {
   S.term = null; S.lastFeed = "";
   if (h.startsWith("s/")) { S.chatId = h.slice(2); S.chat = null; sessionView(); }
   else { S.chatId = null; S.chat = null; $("#panel").classList.add("hidden");
-    if (h === "inbox") inboxPage(); else if (h === "infra") infraPage(); else if (h === "bots") botsPage(); else if (h.startsWith("bot/")) botEdit(h.slice(4)); else if (h === "playbooks") playbooksPage(); else if (h.startsWith("pb/")) playbookEdit(h.slice(3)); else if (h === "schedule") schedulePage(); else if (h === "engines") enginesPage(); else if (h === "tasks") userTasksPage();
+    if (h === "inbox") inboxPage(); else if (h === "infra") infraPage(); else if (h === "review" || h.startsWith("review/")) reviewPage(); else if (h === "bots") botsPage(); else if (h.startsWith("bot/")) botEdit(h.slice(4)); else if (h === "playbooks") playbooksPage(); else if (h.startsWith("pb/")) playbookEdit(h.slice(3)); else if (h === "schedule") schedulePage(); else if (h === "engines") enginesPage(); else if (h === "tasks") userTasksPage();
     else if (h === "welcome") onboarding();
     else if (h === "knowledge") kbPage(); else if (h === "skills") skillsPage(); else if (h === "vault") vaultPage(); else if (h === "settings") settingsPage(); else homeView(); }
   renderSide(true);
 }
 
 // ---------- sidebar ----------
-const NAV = [["inbox", "Нужно вам", "inbox"], ["bots", "Боты", "smart_toy"], ["infra", "Инфраструктура", "dns"], ["playbooks", "Плейбуки", "menu_book"], ["schedule", "Расписание", "schedule"], ["tasks", "Мои задачи", "task_alt"], ["engines", "Движки", "settings"], ["knowledge", "Знания", "psychology"], ["skills", "Навыки", "bolt"], ["vault", "Сейф", "key"], ["settings", "Настройки", "settings"]];
+const NAV = [["inbox", "Нужно вам", "inbox"], ["bots", "Боты", "smart_toy"], ["review", "Review", "rate_review"], ["infra", "Инфраструктура", "dns"], ["playbooks", "Плейбуки", "menu_book"], ["schedule", "Расписание", "schedule"], ["tasks", "Мои задачи", "task_alt"], ["engines", "Движки", "settings"], ["knowledge", "Знания", "psychology"], ["skills", "Навыки", "bolt"], ["vault", "Сейф", "key"], ["settings", "Настройки", "settings"]];
 const botsOn = () => S.settings.botsSection !== false, infraOn = () => S.settings.infraSection !== false;
 async function refreshChats() { try { S.chats = await api("/api/chats"); S.inboxN = (await api("/api/inbox")).length; if (botsOn()) S.bots = (await api("/api/bots")).bots; } catch {} }
 function sessRow(c, child) {
@@ -124,7 +124,7 @@ function renderSide(force) {
   const html = `<div class="shead"><div class="brand"><span class="logo"></span>Mevin</div><button class="ib" id="theme" title="Тема">${icon(document.documentElement.dataset.theme === "dark" ? "light_mode" : "dark_mode")}</button></div>
     <button class="newbtn" data-go="">${icon("add")}Новая сессия<kbd>Ctrl K</kbd></button>
     <div class="search">${icon("search", "dim")}<input id="q" placeholder="Поиск сессий" value="${esc(S.q)}"></div>
-    <div class="snav">${NAV.filter(([k]) => !(botsOn() && k === "bots") && !(!infraOn() && k === "infra")).map(([k, t, i]) => `<div class="nitem ${h === k ? "on" : ""}" data-go="${k}">${icon(i)}${t}${k === "inbox" && S.inboxN ? `<span class="cnt">${S.inboxN}</span>` : ""}</div>`).join("")}</div>
+    <div class="snav">${NAV.filter(([k]) => !(botsOn() && k === "bots") && !(!infraOn() && k === "infra")).map(([k, t, i]) => `<div class="nitem ${h.split("/")[0] === k ? "on" : ""}" data-go="${k}">${icon(i)}${t}${k === "inbox" && S.inboxN ? `<span class="cnt">${S.inboxN}</span>` : ""}</div>`).join("")}</div>
     <div class="slist">${botList}${botList && list ? '<div class="sgroup">Сессии</div>' : ""}${list || '<div class="dim small" style="padding:16px 10px">Сессий пока нет</div>'}</div>
     <div class="sfoot"><div class="me"><div class="av">${esc(agentName()[0] || "M")}</div><div class="grow ell small">${esc(agentName())}</div>
       ${S.me?.classic ? `<a class="ib" href="${esc(S.me.classic)}" target="_blank" title="Классический интерфейс">${icon("open_in_new")}</a>` : ""}<button class="ib" id="logout" title="Выйти">${icon("logout")}</button></div></div>`;
@@ -1275,8 +1275,11 @@ function blockify() {
 async function settingsPage() {
   const s = await api("/api/settings"), models = await api("/api/llm/models").catch(() => ({})), usage = await api("/api/usage").catch(() => ({}));
   const ml = (models.groups ? models.groups.flatMap(g => g.models || []) : (models.models || models.data || [])).map(m => m.id || m.name || m).filter(x => typeof x === "string");
+  const rvm = (models.groups || []).flatMap(g => (g.models || []).map(m => [m, `${g.name} / ${g.id ? m.slice(g.id.length + 1) : m}`]));
+  if (s.reviewModel && !rvm.some(([m]) => m === s.reviewModel)) rvm.unshift([s.reviewModel, s.reviewModel.replace("|", " / ")]);
   page("Настройки", `Основные параметры.${S.me?.classic ? ` Остальное (MCP, агенты) — в <a href="${esc(S.me.classic)}" target="_blank">классическом интерфейсе</a>; данные общие.` : ""} <a href="#welcome">Мастер первой настройки</a>`,
     `${usageCard(usage)}<div class="card"><div class="grid2"><label class="field"><span>Модель</span><input id="sM" list="mlist" value="${esc(s.model)}"><datalist id="mlist">${ml.map(m => `<option value="${esc(m)}">`).join("")}</datalist></label>
+      <label class="field"><span>Модель для Review</span><select id="sRv"><option value="">Основная модель</option>${rvm.map(([m, label]) => `<option value="${esc(m)}" ${m === s.reviewModel ? "selected" : ""}>${esc(label)}</option>`).join("")}</select></label>
       <label class="field"><span>Бюджет истории (символов, если окно модели неизвестно или авто выключено)</span><input id="sC" type="number" value="${s.contextChars}"></label>
       <label class="row small" style="margin:8px 0"><input type="checkbox" id="sCa" ${s.contextAuto !== false ? "checked" : ""}> Бюджет по модели: 85% её окна контекста</label>
       <label class="field"><span>Максимум шагов за ход</span><input id="sSt" type="number" value="${s.maxSteps}"></label><label class="field"><span>Имя агента</span><input id="sN" value="${esc(s.agentName)}"></label>
@@ -1385,7 +1388,7 @@ async function settingsPage() {
     dialog(`<h3>Журнал политики</h3>${chain}<div style="max-height:60vh;overflow:auto">${log.map(r => `<div class="small" style="padding:4px 0;border-bottom:1px solid var(--line)"><b>${esc(EF[r.effect] || r.effect)}</b> · ${esc(r.tool)} · ${new Date(r.t).toLocaleString("ru-RU")}${r.rule ? ` · ${esc(r.rule)}` : ""}<div class="dim ell">${esc(JSON.stringify(r.args))}</div></div>`).join("") || '<div class="dim">Пока пусто</div>'}</div><div class="row" style="justify-content:flex-end;margin-top:10px"><button class="btn" onclick="closeDialog()">Закрыть</button></div>`);
   };
   $("#sS").onclick = async () => { await api("/api/settings/security", {method: "PUT", body: {level: $("#sSec").value, hostShell: $("#sHs").checked}}).catch(e => toast(e.message)); S.settings = await api("/api/settings", {method: "PUT", body: {...s, model: $("#sM").value.trim(), contextChars: +$("#sC").value || 60000, vmLimits: {...(s.vmLimits || {}), memMb: +$("#vM").value || 3072, diskGb: +$("#vD").value || 6, procs: +$("#vP").value || 1024}, maxSteps: +$("#sSt").value || 30, agentName: $("#sN").value.trim() || s.agentName, sessionTools: $("#sT").checked, skillTools: $("#sSkt").checked, contextAuto: $("#sCa").checked, autoCompress: $("#sA").checked,
-    plannerModel: $("#sPl").value.trim(), fallbackModel: $("#sFb").value.trim(), visionModel: $("#sVm").value.trim(), ultraModel: $("#sUl").value.trim(), defaultMode: $("#sDm").value, diffReview: $("#sDr").checked, skillHints: $("#sSh").checked, inferenceController: $("#sIc").checked, botsSection: $("#sBs").checked, infraSection: $("#sIs").checked, fastModel: $("#sFm").value.trim(),
+    plannerModel: $("#sPl").value.trim(), reviewModel: $("#sRv").value, fallbackModel: $("#sFb").value.trim(), visionModel: $("#sVm").value.trim(), ultraModel: $("#sUl").value.trim(), defaultMode: $("#sDm").value, diffReview: $("#sDr").checked, skillHints: $("#sSh").checked, inferenceController: $("#sIc").checked, botsSection: $("#sBs").checked, infraSection: $("#sIs").checked, fastModel: $("#sFm").value.trim(),
 
     thinkLevels: $("#sTl").value.split(/[\s,;]+/).map(Number).filter(x => x > 0), thinkStart: +$("#sTst").value || 1024, thinkMin: +$("#sTmn").value || 256, thinkMax: +$("#sTm").value || 4096,
     thinkMaxSec: +$("#sTsec").value || 0, thinkHardSec: +$("#sThs").value || 0, thinkNoProgressSteps: +$("#sTnp").value || 5, thinkEscalateAfter: +$("#sTea").value || 2, thinkArchFiles: +$("#sTaf").value || 4,

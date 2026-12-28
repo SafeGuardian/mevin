@@ -130,7 +130,7 @@ def panel_only(who: str, what: str):
 
 
 SENSITIVE_SETTINGS = ("baseUrl", "apiKey", "fallbackBaseUrl", "fallbackApiKey", "providers", "agents", "proxy",
-                      "model", "fallbackModel", "plannerModel", "fastModel", "escalateModel", "ultraModel", "visionModel",
+                      "model", "fallbackModel", "plannerModel", "reviewModel", "fastModel", "escalateModel", "ultraModel", "visionModel",
                       "thinkBudgetParam", "infraHosts", "infraMap", "infraMaps", "infraLocal")
 
 
@@ -143,6 +143,8 @@ def admin(who: str = Depends(auth)) -> str:
 from .ops_api import router_for, ingress_for
 app.include_router(router_for(lambda: (runner.engines, sched), admin))
 app.include_router(ingress_for(lambda: (runner.engines, sched)))
+from .review import router_for as review_router
+app.include_router(review_router(lambda: store, lambda: runner.vault, lambda: runner.engines, admin))
 
 
 @app.post("/mcp")
