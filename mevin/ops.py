@@ -235,7 +235,8 @@ class Engines:
                        "title":P("string","Title"),"details":P("string","Details"),"due":P("string","Date")},["id"],update)]
 
     def permission(self, profile, tool):
-        if self.on("workflows") and tool in {"schedule_task","disable_task","bot_automation"}:
+        # With workflows on, schedules an agent creates wait for the user's approval (see agent.py), so only disabling is off.
+        if self.on("workflows") and tool == "disable_task":
             return False
         if not self.on("permissions"):
             return True

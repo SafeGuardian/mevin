@@ -186,8 +186,8 @@ def delivery(sched: Scheduler, chat_id: str | None) -> tuple[dict | None, dict, 
             f" Можно присылать результат прямо в этот разговор {name}: финальный ответ каждого запуска уйдёт сюда сам.")
 
 
-def task_tools(sched: Scheduler, agents: list, me: dict | None, chat_id: str | None = None) -> list:
-    """Lets an agent set up its own background routines (Grok-style autonomy)."""
+def task_tools(sched: Scheduler, agents: list, me: dict | None, chat_id: str | None = None, approve: bool = False) -> list:
+    """Lets an agent set up its own background routines (Grok-style autonomy); approve: new ones wait for the user in «Нужно вам»."""
     def aid(name):
         if not name:
             return me["id"] if me else None
@@ -205,11 +205,18 @@ def task_tools(sched: Scheduler, agents: list, me: dict | None, chat_id: str | N
 
     async def create(a):
         t = sched.save({"title": a.get("title") or "", "prompt": a.get("prompt") or "", "schedule": a.get("schedule") or "once",
-                        "agent": aid(a.get("agent")), "enabled": True,
+                        "agent": aid(a.get("agent")), "enabled": not approve,
                         **({"next_run": now_ms()} if (a.get("schedule") or "once") == "once" else {})},
                        deliver=None if a.get("deliver") == "none" else to)
         sent = f". Результат придёт в этот чат {socials.TITLE[to['platform']]}" if t["deliver"] else ""
-        return created(t) + sent
+        if not approve:
+            return created(t) + sent
+        from .bots import add
+        it = add(sched.store, (me or {}).get("id") if (me or {}).get("bot") else None, chat_id, "permission", "Включить расписание: " + t["title"],
+                 f"Расписание: {t['schedule']}{sent}\n\n{t['prompt']}", ["Включить", "Отклонить"], "Включить",
+                 action={"type": "enable_task", "task": t["id"]})
+        return (f"Задача {t['id']} «{t['title']}» создана{sent} и включится после подтверждения пользователя (запрос {it['id']} в «Нужно вам»). "
+                "Скажи пользователю, что расписание готово и ждёт одного нажатия «Включить».")
 
     def created(t):
         return f"Задача {t['id']} «{t['title']}» для агента {who(t['agent'])}: {t['schedule']}, следующий запуск {datetime.fromtimestamp(t['next_run'] / 1000).astimezone():%Y-%m-%d %H:%M}" if t["next_run"] else f"Задача {t['id']} создана"

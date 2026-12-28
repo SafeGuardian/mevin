@@ -1227,7 +1227,7 @@ class Runner:
             if s.get("sessionTools", True):
                 tools += session_tools(self, chat_id, depth, shell=s.get("shellTool", True) and not jroot, vault=vault, confirm=ask_exec)
             if self.sched and s.get("scheduleTool", True) and depth == 0:
-                tools += task_tools(self.sched, s.get("agents") or [], prof, chat_id)
+                tools += task_tools(self.sched, s.get("agents") or [], prof, chat_id, approve=self.engines.on("workflows"))
             profile_id = prof["id"] if prof else None
             if not jroot:
                 tools += self.engines.task_tools(profile_id, chat_id)
