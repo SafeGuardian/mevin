@@ -197,6 +197,7 @@ def has_vision(s: dict) -> bool:
 RESPONSES: set = set()  # (baseUrl, model) that /chat/completions sent to /responses
 RESPONSES_OFF: dict = {}  # (baseUrl, model) -> optional /responses parameters it rejected
 NO_BUDGET: set = set()  # (baseUrl, model, param) that rejected the thinking budget parameter
+NO_TEMPERATURE: set = set()  # (baseUrl, model) that accept only the default temperature
 
 
 class LlmError(Exception):
@@ -230,7 +231,7 @@ async def chat(settings: dict, messages: list, tools: list, on_delta=None, reaso
     body = {"model": settings["model"], "messages": responses.chat_messages(messages), "stream": True}
     if tools:
         body["tools"] = tools
-    if temperature is not None and (*key, "temperature") not in NO_BUDGET:
+    if temperature is not None and key not in NO_TEMPERATURE:
         body["temperature"] = temperature
     if reasoning_effort and native:
         body["reasoning_effort"] = reasoning_effort
@@ -274,7 +275,7 @@ async def chat(settings: dict, messages: list, tools: list, on_delta=None, reaso
                     NO_BUDGET.add((*key, param))
                     retry = True
                 elif r.status_code == 400 and "temperature" in body and "temperature" in f"{text} {param_name}":
-                    NO_BUDGET.add((*key, "temperature"))
+                    NO_TEMPERATURE.add(key)
                     retry = True
                 if retry:
                     return await chat(settings, messages, tools, on_delta, reasoning_effort, temperature)

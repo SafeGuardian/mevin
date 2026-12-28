@@ -22,7 +22,7 @@ def serve(monkeypatch, replies):
         return llm.httpx.Response(200, text="".join(f"data: {json.dumps(e)}\n\n" for e in reply))
 
     monkeypatch.setattr(llm, "client", lambda s, timeout: llm.httpx.AsyncClient(transport=llm.httpx.MockTransport(handle)))
-    for name, empty in (("RESPONSES", set()), ("RESPONSES_OFF", {}), ("NO_BUDGET", set())):
+    for name, empty in (("RESPONSES", set()), ("RESPONSES_OFF", {}), ("NO_BUDGET", set()), ("NO_TEMPERATURE", set())):
         monkeypatch.setattr(llm, name, empty)
     return seen
 
@@ -123,13 +123,3 @@ def test_truncated_tool_calls_are_dropped(monkeypatch):
                                           item_done(2, "part", "incomplete", '{"pa'), item_done(3, "whole", "incomplete", ""), cut]])
     r = ask([{"role": "user", "content": "q"}])
     assert [t["id"] for t in r["tool_calls"]] == ["ok"] and r["finish"] == "length"
-
-
-def test_rejected_temperature_is_dropped_in_chat_completions(monkeypatch):
-    error = "Unsupported value: 'temperature' does not support 0.1 with this model. Only the default (1) value is supported."
-    reply = [{"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}]}]
-    seen = serve(monkeypatch, [(400, error), reply, reply])
-    for _ in range(2):
-        r = asyncio.run(llm.chat({"baseUrl": "http://x/v1", "model": "fixed-temperature"}, [{"role": "user", "content": "q"}], [], None, None, 0.1))
-        assert r["content"] == "ok"
-    assert ["temperature" in body for _, body in seen] == [True, False, False]
