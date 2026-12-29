@@ -1483,6 +1483,8 @@ class Runner:
                             status, text = "ERROR", f"Неизвестный инструмент {call['name']}. Доступны: {', '.join(sorted(by))[:1500]}"
                         elif bad:
                             status, text = "ERROR", bad
+                        elif guard.halt is not None:
+                            status, text = "ERROR", "Не выполнено: задача остановлена стражем циклов"
                         elif (blk := guard.blocked(call["name"], call["arguments"])) is not None:
                             status, text = "ERROR", blk[1]
                         elif (gate := self._policy_gate(chat_id, prof, bot_id, bool(jroot), call["name"], args)) and isinstance(gate, str):
