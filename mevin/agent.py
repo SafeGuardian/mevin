@@ -233,7 +233,7 @@ def history(messages: list, budget: int, vision: bool = False, store_root=None, 
 
 TOOL_TEXT_KEYS = (("name", "arguments"), ("name", "parameters"), ("tool", "arguments"), ("tool", "parameters"), ("tool_name", "arguments"))
 
-KIMI_CALL_RE = re.compile(r"(?<![\w.])(?:tool\.functions\.)?([A-Za-z_]\w{1,60}):(\d{1,4})\s*(?=\{)")
+KIMI_CALL_RE = re.compile(r"(?<![\w])(?:tool\.functions\.|functions\.)?([A-Za-z_]\w{1,60}):(\d{1,4})\s*(?=\{)")
 
 
 def recover_tool_calls(r: dict, names: set) -> dict:
