@@ -233,6 +233,8 @@ def history(messages: list, budget: int, vision: bool = False, store_root=None, 
 
 TOOL_TEXT_KEYS = (("name", "arguments"), ("name", "parameters"), ("tool", "arguments"), ("tool", "parameters"), ("tool_name", "arguments"))
 
+KIMI_CALL_RE = re.compile(r"(?<![\w])(?:tool\.functions\.|functions\.)?([A-Za-z_]\w{1,60}):(\d{1,4})\s*(?=\{)")
+
 
 def recover_tool_calls(r: dict, names: set) -> dict:
     """Some local models (Gemma/Nemotron via Ollama) sometimes print a tool call as JSON text instead of a real tool_call.
@@ -256,6 +258,52 @@ def recover_tool_calls(r: dict, names: set) -> dict:
                 spans.append((i, end))
                 break
         i = end if spans and spans[-1][1] == end else i + 1
+    # Markup section form: <|tool_calls_section_begin|><|tool_call_begin|>name:id<|tool_call_argument_begin|>{args}<|tool_call_end|>...
+    found = []  # (span, call) pairs; every call carries the span of the exact markup piece or text fragment it came from
+    for sec in re.finditer(r"<\|tool_calls_section_begin\|>(.*?)<\|tool_calls_section_end\|>", text, re.S):
+        body = sec.group(1)
+        base = sec.start(1)
+        for tm in re.finditer(r"<\|tool_call_begin\|>(.*?)<\|tool_call_argument_begin\|>(.*?)<\|tool_call_end\|>", body, re.S):
+            tid, argtext = tm.group(1).strip(), tm.group(2).strip()
+            for pfx in ("tool.functions.", "functions."):
+                if tid.startswith(pfx):
+                    tid = tid[len(pfx):]
+            name = tid.rsplit(":", 1)[0] if ":" in tid else tid
+            if name not in names:
+                continue
+            try:
+                json.loads(argtext or "{}")
+                args = argtext or "{}"
+            except ValueError:
+                args = json.dumps({"_raw": argtext}, ensure_ascii=False)
+            found.append(((base + tm.start(), base + tm.end()), {"id": tid if ":" in tid else f"{tid}:0", "name": name, "arguments": args}))
+    # Kimi-Linear prints a native call as `name:id{json}` in plain text (no ollama parser for it):
+    # the json object carries only the arguments, the name is the prefix before the colon.
+    dec2 = json.JSONDecoder()
+    for m in KIMI_CALL_RE.finditer(text):
+        if m.group(1) not in names:
+            continue
+        if any(a <= m.start() < b for (a, b), _ in found) or any(a <= m.start() < b for a, b in spans):
+            continue  # already claimed as a markup section or a legacy call
+        try:
+            obj, end = dec2.raw_decode(text, m.end())
+        except ValueError:
+            continue
+        if isinstance(obj, dict):
+            found.append(((m.start(), end), {"id": f"{m.group(1)}:{m.group(2)}", "name": m.group(1), "arguments": json.dumps(obj, ensure_ascii=False)}))
+    for i, sp in enumerate(spans):
+        if i < len(calls) and not any(s == sp for s, _ in found):
+            found.append((sp, calls[i]))
+    if not found:
+        return r
+    # A match inside another call's arguments (a literal example in fs_write content, or a legacy-parser
+    # false positive on the arguments object itself) is not a separate call: the outer span already covers it.
+    keep = [i for i, ((a, b), _) in enumerate(found) if not any(x <= a and b <= y and (x, y) != (a, b) for (x, y), _ in found)]
+    found = sorted((found[i] for i in keep), key=lambda p: p[0])
+    calls = [c for _, c in found]
+    spans = [s for s, _ in found]
+    if not calls:
+        return r
     if not calls:
         return r
     rest, prev = [], 0
@@ -264,7 +312,8 @@ def recover_tool_calls(r: dict, names: set) -> dict:
         prev = b
     rest.append(text[prev:])
     clean = re.sub(r"```(?:json|tool_call|tool_code)?\s*```", "", "".join(rest))
-    clean = re.sub(r"</?tool_call>", "", clean).strip()
+    clean = re.sub(r"</?tool_call>", "", clean)
+    clean = re.sub(r"<\|(?:im_end|im_start|tool_calls_section_begin|tool_calls_section_end|tool_call_begin|tool_call_end|tool_call_argument_begin)\|>", "", clean).strip()
     return {**r, "content": clean, "tool_calls": calls}
 
 
@@ -1434,6 +1483,10 @@ class Runner:
                             status, text = "ERROR", f"Неизвестный инструмент {call['name']}. Доступны: {', '.join(sorted(by))[:1500]}"
                         elif bad:
                             status, text = "ERROR", bad
+                        elif guard.halt is not None:
+                            status, text = "ERROR", "Не выполнено: задача остановлена стражем циклов"
+                        elif (blk := guard.blocked(call["name"], call["arguments"])) is not None:
+                            status, text = "ERROR", blk[1]
                         elif (gate := self._policy_gate(chat_id, prof, bot_id, bool(jroot), call["name"], args)) and isinstance(gate, str):
                             status, text = ("DENIED" if gate.startswith("Отказано") else "DONE"), gate
                         else:
@@ -1496,6 +1549,9 @@ class Runner:
                     await asyncio.gather(*(run_call(c) for c in subs))
                 if any(oks):
                     nudges = empty_retries = cut_retries = 0
+                if guard.halt:
+                    self.update(chat_id, lambda c: c["messages"].append(msg("assistant", guard.halt)))
+                    return last
                 if any(c["name"] == ASK for c in r["tool_calls"]) and not any(m.get("queued") for m in self.store.chat(chat_id)["messages"]):
                     self.asked.add(chat_id)
                     q = next((json.loads(c["arguments"] or "{}").get("question") for c in r["tool_calls"] if c["name"] == ASK), "") or "Нужен ответ"

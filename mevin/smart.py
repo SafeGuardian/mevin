@@ -339,6 +339,25 @@ class LoopGuard:
         self.alarms = 0
         self.escalated_at = -10
         self.step = 0
+        self.halt = None
+
+    def blocked(self, name: str, raw: str):
+        """Runtime enforcement: after 3 stagnant identical calls the repeat is not executed; after 5 attempts the task is halted.
+        Stagnant means same arguments AND same output — a poll that keeps returning fresh output is progress and never blocks.
+        Returns None when the call may run, ("block", text) to refuse execution, or ("halt", text) to stop the task."""
+        key = (name, (raw or "").strip())
+        ent = self.seen.get(key)
+        if ent is None:
+            return None
+        n = ent[0]
+        if len(ent) >= 4 and ent[3] >= 3:
+            ent[3] += 1
+            if ent[3] >= 5:
+                self.halt = (f"Задача остановлена стражем циклов: {name} с одними и теми же аргументами вызван {ent[3]} раз без прогресса (результат не меняется). "
+                             f"Диагностика: модель не использует результат вызова и не меняет подход. Аргументы: {(raw or '')[:300]}")
+                return ("halt", self.halt)
+            return ("block", f"Повтор заблокирован стражем циклов: этот вызов {name} с теми же аргументами уже выполнялся {ent[3]} раз с одним и тем же результатом. Он НЕ выполнен. Используй уже полученный результат и переходи к следующему шагу или измени подход.")
+        return None
 
     def note(self, name: str, raw: str, status: str, text: str) -> str:
         w = self._note(name, raw, status, text)
@@ -348,9 +367,15 @@ class LoopGuard:
 
     def _note(self, name, raw, status, text) -> str:
         key = (name, (raw or "").strip())
-        n, fails = self.seen.get(key, (0, 0))
+        ent = self.seen.get(key)
+        n, fails = (ent[0], ent[1]) if ent else (0, 0)
         n, fails = n + 1, fails + (status == "ERROR" or text.startswith(("Ошибка", "Не найдено", "Нет папки")) or "\nexit 1" in text[:12] or text.startswith("exit ") and not text.startswith("exit 0"))
-        self.seen[key] = (n, fails)
+        sig = hash((text or "")[:400])
+        if (text or "").startswith(("Повтор заблокирован стражем циклов", "Задача остановлена стражем циклов", "Не выполнено: задача остановлена стражем циклов")):
+            stagnant = ent[3] if ent and len(ent) >= 4 else 1  # refusal is not fresh output: keep the monotonic count
+        else:
+            stagnant = (ent[3] + 1) if ent and len(ent) >= 4 and ent[2] == sig else 1
+        self.seen[key] = [n, fails, sig, stagnant]
         if fails >= 2:
             return (f"\n\n⚠ Этот же вызов {name} с теми же аргументами уже {fails} раз завершился ошибкой. Не повторяй его: "
                     "прочитай ошибку, проверь пути (fs_list), состояние файлов (fs_read/grep) и попробуй другой подход или спроси пользователя.")

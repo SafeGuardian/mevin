@@ -1340,8 +1340,8 @@ async function settingsPage() {
       <div id="provList"></div><button class="btn ghost" id="pAdd">${icon("add")}Добавить провайдера</button>
       <div style="margin-top:14px"><button class="btn primary" id="sS">Сохранить</button></div></div>`);
   blockify();
-  const provs = (s.providers || []).map(p => ({...p})), TYPES = {openai: "OpenAI", gemini: "Google Gemini", anthropic: "Anthropic", compat: "OpenAI-совместимый", gigacode: "GigaCode CLI"};
-  const URLS = {openai: "https://api.openai.com/v1", gemini: "https://generativelanguage.googleapis.com/v1beta/openai", anthropic: "https://api.anthropic.com/v1", compat: "https://…/v1", gigacode: "не нужен"};
+  const provs = (s.providers || []).map(p => ({...p})), TYPES = {openai: "OpenAI", gemini: "Google Gemini", anthropic: "Anthropic", compat: "OpenAI-совместимый", gigacode: "GigaCode CLI", kimi: "Kimi-Linear (ollama)"};
+  const URLS = {openai: "https://api.openai.com/v1", gemini: "https://generativelanguage.googleapis.com/v1beta/openai", anthropic: "https://api.anthropic.com/v1", compat: "https://…/v1", gigacode: "не нужен", kimi: "http://…:11435/v1"};
   const pull = () => $$("#provList [data-pi]").forEach(r => { const p = provs[+r.dataset.pi], v = k => r.querySelector(`[data-k=${k}]`);
     Object.assign(p, {name: v("name").value.trim(), type: v("type").value, baseUrl: v("baseUrl").value.trim(), apiKey: v("apiKey").value.trim(), proxy: v("proxy").value.trim(), command: v("command").value.trim(), models: v("models").value.split(",").map(x => x.trim()).filter(Boolean), enabled: v("enabled").checked}); });
   const drawP = () => { $("#provList").innerHTML = provs.map((p, i) => `<div class="card prov" data-pi="${i}"><div class="grid2">
