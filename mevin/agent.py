@@ -258,23 +258,30 @@ def recover_tool_calls(r: dict, names: set) -> dict:
                 spans.append((i, end))
                 break
         i = end if spans and spans[-1][1] == end else i + 1
-    if not calls:
-        # Kimi-Linear prints a native call as `name:id{json}` in plain text (no ollama parser for it):
-        # the json object carries only the arguments, the name is the prefix before the colon.
-        dec2 = json.JSONDecoder()
-        for m in KIMI_CALL_RE.finditer(text):
-            if m.group(1) not in names:
-                continue
-            try:
-                obj, end = dec2.raw_decode(text, m.end())
-            except ValueError:
-                continue
-            if isinstance(obj, dict):
-                calls.append({"id": f"kimi_{new_id()[:8]}", "name": m.group(1), "arguments": json.dumps(obj, ensure_ascii=False)})
-                spans.append((m.start(), end))
+    # Kimi-Linear prints a native call as `name:id{json}` in plain text (no ollama parser for it):
+    # the json object carries only the arguments, the name is the prefix before the colon.
+    dec2 = json.JSONDecoder()
+    for m in KIMI_CALL_RE.finditer(text):
+        if m.group(1) not in names:
+            continue
+        if any(a <= m.start() < b for a, b in spans):
+            continue  # already claimed as a legacy call or its arguments
+        try:
+            obj, end = dec2.raw_decode(text, m.end())
+        except ValueError:
+            continue
+        if isinstance(obj, dict):
+            calls.append({"id": f"kimi_{new_id()[:8]}", "name": m.group(1), "arguments": json.dumps(obj, ensure_ascii=False)})
+            spans.append((m.start(), end))
     if not calls:
         return r
-    spans.sort()
+    # A match inside another call's arguments (a literal example in fs_write content, or a legacy-parser
+    # false positive on the arguments object itself) is not a separate call: the outer span already covers it.
+    keep = [i for i, (a, b) in enumerate(spans) if not any(x <= a and b <= y and (x, y) != (a, b) for x, y in spans)]
+    calls = [calls[i] for i in sorted(keep, key=lambda i: spans[i])]
+    spans = sorted(spans[i] for i in keep)
+    if not calls:
+        return r
     rest, prev = [], 0
     for a, b in spans:
         rest.append(text[prev:a])
