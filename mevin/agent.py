@@ -1483,6 +1483,8 @@ class Runner:
                             status, text = "ERROR", f"Неизвестный инструмент {call['name']}. Доступны: {', '.join(sorted(by))[:1500]}"
                         elif bad:
                             status, text = "ERROR", bad
+                        elif (blk := guard.blocked(call["name"], call["arguments"])) is not None:
+                            status, text = "ERROR", blk[1]
                         elif (gate := self._policy_gate(chat_id, prof, bot_id, bool(jroot), call["name"], args)) and isinstance(gate, str):
                             status, text = ("DENIED" if gate.startswith("Отказано") else "DONE"), gate
                         else:
@@ -1545,6 +1547,9 @@ class Runner:
                     await asyncio.gather(*(run_call(c) for c in subs))
                 if any(oks):
                     nudges = empty_retries = cut_retries = 0
+                if guard.halt:
+                    self.update(chat_id, lambda c: c["messages"].append(msg("assistant", guard.halt)))
+                    return last
                 if any(c["name"] == ASK for c in r["tool_calls"]) and not any(m.get("queued") for m in self.store.chat(chat_id)["messages"]):
                     self.asked.add(chat_id)
                     q = next((json.loads(c["arguments"] or "{}").get("question") for c in r["tool_calls"] if c["name"] == ASK), "") or "Нужен ответ"

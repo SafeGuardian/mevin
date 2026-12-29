@@ -339,6 +339,21 @@ class LoopGuard:
         self.alarms = 0
         self.escalated_at = -10
         self.step = 0
+        self.halt = None
+
+    def blocked(self, name: str, raw: str):
+        """Runtime enforcement: after 3 identical calls the repeat is not executed; after 5 attempts the task is halted.
+        Returns None when the call may run, ("block", text) to refuse execution, or ("halt", text) to stop the task."""
+        key = (name, (raw or "").strip())
+        n, fails = self.seen.get(key, (0, 0))
+        if n >= 3:
+            self.seen[key] = (n + 1, fails)
+            if n + 1 >= 5:
+                self.halt = (f"Задача остановлена стражем циклов: {name} с одними и теми же аргументами вызван {n + 1} раз без прогресса. "
+                             f"Диагностика: модель не использует результат вызова и не меняет подход. Аргументы: {(raw or '')[:300]}")
+                return ("halt", self.halt)
+            return ("block", f"Повтор заблокирован стражем циклов: этот вызов {name} с теми же аргументами уже выполнялся {n} раз с тем же результатом. Он НЕ выполнен. Используй уже полученный результат и переходи к следующему шагу или измени подход.")
+        return None
 
     def note(self, name: str, raw: str, status: str, text: str) -> str:
         w = self._note(name, raw, status, text)

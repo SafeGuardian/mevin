@@ -398,7 +398,10 @@ async def kimi_chat(s: dict, messages: list, tools: list, on_delta=None, tempera
         base = base[:-3]
     if not base or not s.get("model"):
         raise LlmError("Kimi: укажите адрес ollama (например http://host:11435/v1) и модель")
-    body = {"model": s["model"], "prompt": kimi_render(messages, tools), "raw": True, "stream": True,
+    prompt = kimi_render(messages, tools)
+    if os.environ.get("MEVIN_KIMI_DEBUG"):
+        open(os.environ["MEVIN_KIMI_DEBUG"], "w").write(prompt)
+    body = {"model": s["model"], "prompt": prompt, "raw": True, "stream": True,
             "options": {"num_predict": int(s.get("maxTokens") or 4096), "num_ctx": int(s.get("numCtx") or 65536)}}
     body["options"]["temperature"] = float(temperature) if temperature is not None else 0.0
     headers = headers_for(s)
