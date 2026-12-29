@@ -760,7 +760,7 @@ def build_tools(store: Store, vault=None, confirm=None) -> list:
             if not vm_ready(store):
                 return "Ошибка: команды субагента в worktree выполняются только в машине (VM), а её на этом сервере нет"
             a = {**a, "vm": True}
-        in_vm = a.get("vm", vm_ready(store))
+        in_vm = a.get("vm", vm_ready(store)) and vm_ready(store)
         if not in_vm and strict(store):
             return STRICT_DENIED
         if not in_vm and not host_shell_ok(store) and not a.get("_approved"):
