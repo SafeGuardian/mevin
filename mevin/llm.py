@@ -17,7 +17,7 @@ PROVIDER_URLS = {
     "gemini": "https://generativelanguage.googleapis.com/v1beta/openai",
     "anthropic": "https://api.anthropic.com/v1",
 }
-PROVIDER_TYPES = ("openai", "gemini", "anthropic", "compat", "gigacode")
+PROVIDER_TYPES = ("openai", "gemini", "anthropic", "compat", "gigacode", "kimi")
 
 
 def provider_url(p: dict) -> str:
@@ -214,6 +214,8 @@ async def chat(settings: dict, messages: list, tools: list, on_delta=None, reaso
         settings["_ops_no_proxy"] = bool(guard(settings))
     if settings.get("providerType") == "gigacode":
         return await gigacode_chat(settings, messages, tools, on_delta)
+    if settings.get("providerType") == "kimi":
+        return await kimi_chat(settings, messages, tools, on_delta, temperature)
     if not (settings.get("baseUrl") or "").strip() or not settings.get("model"):
         raise LlmError("Модель не настроена: откройте «Настройки» и укажите адрес API, ключ и модель")
     native = settings.get("providerType") in (None, "openai", "compat")
@@ -352,6 +354,92 @@ class _Skip(Exception):
 # (`--output-format json`) and reads the answer. The CLI is started in plan mode in an empty folder so it does not
 # run its own tools; Mevin's tools are described in the prompt and come back as JSON (see agent.recover_tool_calls).
 GIGACODE_ARG_MAX = 100_000
+
+
+def kimi_render(messages: list, tools: list) -> str:
+    """Canonical Kimi-Linear chat format (from moonshotai's chat_template.jinja), rendered directly:
+    ollama's own rendering of the embedded template loses the tool-call format in practice."""
+    out = []
+    if tools:
+        spec = [{"type": "function", "function": {"name": t["function"]["name"], "description": t["function"].get("description", ""),
+                "parameters": t["function"].get("parameters", {})}} for t in tools if t.get("function")]
+        out.append("<|im_system|>tool_declare<|im_middle|>" + json.dumps(spec, separators=(",", ":"), ensure_ascii=False) + "<|im_end|>")
+    for m in messages:
+        role, content = m.get("role"), _text(m.get("content"))
+        if role == "user":
+            out.append(f"<|im_user|>user<|im_middle|>{content}<|im_end|>")
+        elif role == "assistant":
+            tcs = m.get("tool_calls") or []
+            body = content
+            if tcs:
+                body += "<|tool_calls_section_begin|>"
+                for tc in tcs:
+                    fn = tc.get("function") or {}
+                    args = fn.get("arguments") or "{}"
+                    if not isinstance(args, str):
+                        args = json.dumps(args, ensure_ascii=False)
+                    tid = tc.get("id") or (fn.get("name") or "tool") + ":0"
+                    body += f"<|tool_call_begin|>{tid}<|tool_call_argument_begin|>{args}<|tool_call_end|>"
+                body += "<|tool_calls_section_end|>"
+            out.append(f"<|im_assistant|>assistant<|im_middle|>{body}<|im_end|>")
+        elif role == "tool":
+            out.append(f"<|im_system|>tool<|im_middle|>## Return of {m.get('tool_call_id') or 'tool'}\n{content}<|im_end|>")
+        else:
+            out.append(f"<|im_system|>{role}<|im_middle|>{content}<|im_end|>")
+    out.append("<|im_assistant|>assistant<|im_middle|>")
+    return "".join(out)
+
+
+async def kimi_chat(s: dict, messages: list, tools: list, on_delta=None, temperature=None) -> dict:
+    """Kimi-Linear through ollama's raw completion: the prompt is rendered by kimi_render (canonical format),
+    the reply comes back as plain text; name:id{json} tool calls in it are recovered downstream in agent.recover_tool_calls."""
+    base = (s.get("baseUrl") or "").strip().rstrip("/")
+    if base.endswith("/v1"):
+        base = base[:-3]
+    if not base or not s.get("model"):
+        raise LlmError("Kimi: укажите адрес ollama (например http://host:11435/v1) и модель")
+    body = {"model": s["model"], "prompt": kimi_render(messages, tools), "raw": True, "stream": True,
+            "options": {"num_predict": int(s.get("maxTokens") or 4096), "num_ctx": int(s.get("numCtx") or 65536)}}
+    body["options"]["temperature"] = float(temperature) if temperature is not None else 0.0
+    headers = headers_for(s)
+    content, usage, timings, t0, first = [], None, None, time.time(), None
+    counter = s.get("_ops_count")
+    if callable(counter):
+        counter(s)
+    async with client(s, httpx.Timeout(600, connect=20)) as c:
+        async with c.stream("POST", base + "/api/generate", json=body, headers=headers) as r:
+            if r.status_code >= 400:
+                text = (await r.aread()).decode(errors="replace")
+                raise LlmError(f"HTTP {r.status_code}: {text[:500]}", r.status_code)
+            async for line in r.aiter_lines():
+                if not line.strip():
+                    continue
+                try:
+                    obj = json.loads(line)
+                except Exception:
+                    continue
+                if obj.get("error"):
+                    raise LlmError(str(obj["error"]))
+                chunk = obj.get("response") or ""
+                if chunk:
+                    if first is None:
+                        first = time.time()
+                    content.append(chunk)
+                    on_delta and on_delta(chunk, "")
+                if obj.get("done"):
+                    ec, ed = obj.get("eval_count") or 0, obj.get("eval_duration") or 0
+                    pc, pd = obj.get("prompt_eval_count") or 0, obj.get("prompt_eval_duration") or 0
+                    usage = {"completion_tokens": ec, "prompt_tokens": pc,
+                             "total_tokens": ec + pc,
+                             "_decode_ns": ed, "_prefill_ns": pd}
+                    timings = {"predicted_per_second": ec / (ed / 1e9) if ed else None,
+                               "prompt_per_second": pc / (pd / 1e9) if pd else None}
+    text = "".join(content)
+    out = {"content": text.strip(), "reasoning": "", "tool_calls": [], "finish": "stop"}
+    out["usage"] = token_usage(usage, messages, out)
+    from .inference import perf
+    out["perf"] = perf(t0, first, time.time(), timings, usage, None, 0)
+    return out
 
 
 def gigacode_cmd(s: dict) -> str:

@@ -258,6 +258,24 @@ def recover_tool_calls(r: dict, names: set) -> dict:
                 spans.append((i, end))
                 break
         i = end if spans and spans[-1][1] == end else i + 1
+    # Markup section form: <|tool_calls_section_begin|><|tool_call_begin|>name:id<|tool_call_argument_begin|>{args}<|tool_call_end|>...
+    for sec in re.finditer(r"<\|tool_calls_section_begin\|>(.*?)<\|tool_calls_section_end\|>", text, re.S):
+        body = sec.group(1)
+        pos = 0
+        for tm in re.finditer(r"<\|tool_call_begin\|>(.*?)<\|tool_call_argument_begin\|>(.*?)<\|tool_call_end\|>", body, re.S):
+            tid, argtext = tm.group(1).strip(), tm.group(2).strip()
+            name = tid.rsplit(":", 1)[0] if ":" in tid else tid
+            if name not in names:
+                continue
+            try:
+                json.loads(argtext or "{}")
+                args = argtext or "{}"
+            except ValueError:
+                args = json.dumps({"_raw": argtext}, ensure_ascii=False)
+            calls.append({"id": tid if ":" in tid else f"{tid}:0", "name": name, "arguments": args})
+            pos = tm.end()
+        if pos:
+            spans.append((sec.start(), sec.end()))
     # Kimi-Linear prints a native call as `name:id{json}` in plain text (no ollama parser for it):
     # the json object carries only the arguments, the name is the prefix before the colon.
     dec2 = json.JSONDecoder()
@@ -288,7 +306,8 @@ def recover_tool_calls(r: dict, names: set) -> dict:
         prev = b
     rest.append(text[prev:])
     clean = re.sub(r"```(?:json|tool_call|tool_code)?\s*```", "", "".join(rest))
-    clean = re.sub(r"</?tool_call>", "", clean).strip()
+    clean = re.sub(r"</?tool_call>", "", clean)
+    clean = re.sub(r"<\|(?:im_end|im_start|tool_calls_section_begin|tool_calls_section_end|tool_call_begin|tool_call_end|tool_call_argument_begin)\|>", "", clean).strip()
     return {**r, "content": clean, "tool_calls": calls}
 
 
