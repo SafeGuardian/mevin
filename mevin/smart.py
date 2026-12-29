@@ -371,7 +371,10 @@ class LoopGuard:
         n, fails = (ent[0], ent[1]) if ent else (0, 0)
         n, fails = n + 1, fails + (status == "ERROR" or text.startswith(("Ошибка", "Не найдено", "Нет папки")) or "\nexit 1" in text[:12] or text.startswith("exit ") and not text.startswith("exit 0"))
         sig = hash((text or "")[:400])
-        stagnant = (ent[3] + 1) if ent and len(ent) >= 4 and ent[2] == sig else 1
+        if (text or "").startswith(("Повтор заблокирован стражем циклов", "Задача остановлена стражем циклов", "Не выполнено: задача остановлена стражем циклов")):
+            stagnant = ent[3] if ent and len(ent) >= 4 else 1  # refusal is not fresh output: keep the monotonic count
+        else:
+            stagnant = (ent[3] + 1) if ent and len(ent) >= 4 and ent[2] == sig else 1
         self.seen[key] = [n, fails, sig, stagnant]
         if fails >= 2:
             return (f"\n\n⚠ Этот же вызов {name} с теми же аргументами уже {fails} раз завершился ошибкой. Не повторяй его: "
