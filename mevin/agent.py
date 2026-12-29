@@ -233,6 +233,8 @@ def history(messages: list, budget: int, vision: bool = False, store_root=None, 
 
 TOOL_TEXT_KEYS = (("name", "arguments"), ("name", "parameters"), ("tool", "arguments"), ("tool", "parameters"), ("tool_name", "arguments"))
 
+KIMI_CALL_RE = re.compile(r"(?<![\w.])(?:tool\.functions\.)?([A-Za-z_]\w{1,60}):(\d{1,4})\s*(?=\{)")
+
 
 def recover_tool_calls(r: dict, names: set) -> dict:
     """Some local models (Gemma/Nemotron via Ollama) sometimes print a tool call as JSON text instead of a real tool_call.
@@ -257,7 +259,22 @@ def recover_tool_calls(r: dict, names: set) -> dict:
                 break
         i = end if spans and spans[-1][1] == end else i + 1
     if not calls:
+        # Kimi-Linear prints a native call as `name:id{json}` in plain text (no ollama parser for it):
+        # the json object carries only the arguments, the name is the prefix before the colon.
+        dec2 = json.JSONDecoder()
+        for m in KIMI_CALL_RE.finditer(text):
+            if m.group(1) not in names:
+                continue
+            try:
+                obj, end = dec2.raw_decode(text, m.end())
+            except ValueError:
+                continue
+            if isinstance(obj, dict):
+                calls.append({"id": f"kimi_{new_id()[:8]}", "name": m.group(1), "arguments": json.dumps(obj, ensure_ascii=False)})
+                spans.append((m.start(), end))
+    if not calls:
         return r
+    spans.sort()
     rest, prev = [], 0
     for a, b in spans:
         rest.append(text[prev:a])
