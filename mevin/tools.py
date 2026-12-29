@@ -827,8 +827,9 @@ T("skill_market_search", "Найти навыки (Claude skills) в магаз�
     if s.get("webTools", True):
         tools.append(T("web_fetch", "Загрузить веб-страницу и вернуть текст.", {"url": P("string", "URL"), "max_chars": P("integer", "Лимит символов")}, ["url"], web_fetch))
     if s.get("shellTool", True):
+        vm_hint = VM_HINT if vm_ready(store) else "Машина VM на этом сервере не настроена: не передавай vm вообще или vm=false — команда выполнится прямо на сервере"
         tools.append(T("shell_exec", f"Выполнить команду bash на сервере. Команда стартует в рабочей папке ({store.workspace}, в машине /workspace): путь fs workspace/proj здесь — просто proj. синхронизированные папки — в $MIRAGE_FILES/<папка> (или cwd=<папка>).",
-                       {"command": P("string", "Команда"), "cwd": P("string", "Папка"), "timeout": P("integer", "Секунд"), "vm": P("boolean", VM_HINT), "secrets": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Секреты в переменные окружения: {\"ИМЯ_ПЕРЕМЕННОЙ\": \"запись vault\"}. Значение ты не видишь, в выводе оно скрыто"}}, ["command"], shell_exec))
+                       {"command": P("string", "Команда"), "cwd": P("string", "Папка"), "timeout": P("integer", "Секунд"), "vm": P("boolean", vm_hint), "secrets": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Секреты в переменные окружения: {\"ИМЯ_ПЕРЕМЕННОЙ\": \"запись vault\"}. Значение ты не видишь, в выводе оно скрыто"}}, ["command"], shell_exec))
     if s.get("skillTools", True) and s.get("shellTool", True):
         tools += skill_tools(store, shell_exec)
     return tools
