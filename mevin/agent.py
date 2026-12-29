@@ -259,11 +259,15 @@ def recover_tool_calls(r: dict, names: set) -> dict:
                 break
         i = end if spans and spans[-1][1] == end else i + 1
     # Markup section form: <|tool_calls_section_begin|><|tool_call_begin|>name:id<|tool_call_argument_begin|>{args}<|tool_call_end|>...
+    found = []  # (span, call) pairs; every call carries the span of the exact markup piece or text fragment it came from
     for sec in re.finditer(r"<\|tool_calls_section_begin\|>(.*?)<\|tool_calls_section_end\|>", text, re.S):
         body = sec.group(1)
-        pos = 0
+        base = sec.start(1)
         for tm in re.finditer(r"<\|tool_call_begin\|>(.*?)<\|tool_call_argument_begin\|>(.*?)<\|tool_call_end\|>", body, re.S):
             tid, argtext = tm.group(1).strip(), tm.group(2).strip()
+            for pfx in ("tool.functions.", "functions."):
+                if tid.startswith(pfx):
+                    tid = tid[len(pfx):]
             name = tid.rsplit(":", 1)[0] if ":" in tid else tid
             if name not in names:
                 continue
@@ -272,32 +276,34 @@ def recover_tool_calls(r: dict, names: set) -> dict:
                 args = argtext or "{}"
             except ValueError:
                 args = json.dumps({"_raw": argtext}, ensure_ascii=False)
-            calls.append({"id": tid if ":" in tid else f"{tid}:0", "name": name, "arguments": args})
-            pos = tm.end()
-        if pos:
-            spans.append((sec.start(), sec.end()))
+            found.append(((base + tm.start(), base + tm.end()), {"id": tid if ":" in tid else f"{tid}:0", "name": name, "arguments": args}))
     # Kimi-Linear prints a native call as `name:id{json}` in plain text (no ollama parser for it):
     # the json object carries only the arguments, the name is the prefix before the colon.
     dec2 = json.JSONDecoder()
     for m in KIMI_CALL_RE.finditer(text):
         if m.group(1) not in names:
             continue
-        if any(a <= m.start() < b for a, b in spans):
-            continue  # already claimed as a legacy call or its arguments
+        if any(a <= m.start() < b for (a, b), _ in found) or any(a <= m.start() < b for a, b in spans):
+            continue  # already claimed as a markup section or a legacy call
         try:
             obj, end = dec2.raw_decode(text, m.end())
         except ValueError:
             continue
         if isinstance(obj, dict):
-            calls.append({"id": f"kimi_{new_id()[:8]}", "name": m.group(1), "arguments": json.dumps(obj, ensure_ascii=False)})
-            spans.append((m.start(), end))
-    if not calls:
+            found.append(((m.start(), end), {"id": f"{m.group(1)}:{m.group(2)}", "name": m.group(1), "arguments": json.dumps(obj, ensure_ascii=False)}))
+    for i, sp in enumerate(spans):
+        if i < len(calls) and not any(s == sp for s, _ in found):
+            found.append((sp, calls[i]))
+    if not found:
         return r
     # A match inside another call's arguments (a literal example in fs_write content, or a legacy-parser
     # false positive on the arguments object itself) is not a separate call: the outer span already covers it.
-    keep = [i for i, (a, b) in enumerate(spans) if not any(x <= a and b <= y and (x, y) != (a, b) for x, y in spans)]
-    calls = [calls[i] for i in sorted(keep, key=lambda i: spans[i])]
-    spans = sorted(spans[i] for i in keep)
+    keep = [i for i, ((a, b), _) in enumerate(found) if not any(x <= a and b <= y and (x, y) != (a, b) for (x, y), _ in found)]
+    found = sorted((found[i] for i in keep), key=lambda p: p[0])
+    calls = [c for _, c in found]
+    spans = [s for s, _ in found]
+    if not calls:
+        return r
     if not calls:
         return r
     rest, prev = [], 0
