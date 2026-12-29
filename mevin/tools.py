@@ -787,7 +787,7 @@ def build_tools(store: Store, vault=None, confirm=None) -> list:
         t = redact(out.decode(errors="replace"), v)
         if len(t) > 40000:
             t = t[:20000] + f"\n[…пропущено {len(t) - 40000} байт…]\n" + t[-20000:]
-        if code == 0 and not t.strip():
+        if code == 0 and not t:
             t = "(команда выполнена успешно, вывод пуст — это нормально для mkdir, touch и тихих команд; НЕ повторяй её, переходи к следующему шагу)"
         return f"exit {code}\n{t}"
 
