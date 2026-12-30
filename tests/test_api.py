@@ -233,3 +233,23 @@ def test_chat_retry(client):
     ms = main.store.chat(cid)["messages"]
     assert "answer" not in ms[-1] and "sleep" not in main.store.chat(cid)
     assert cid not in main.runner._waits()
+
+
+def test_chat_fork(client):
+    client.post("/api/login", json={"password": "pw"})
+    cid = client.post("/api/chats", json={"title": "base"}).json()["id"]
+    main.store.save_chat({**main.store.chat(cid), "model": "m1", "messages": [
+        {"id": "1", "role": "user", "content": "вопрос"},
+        {"id": "2", "role": "assistant", "content": "ответ"},
+        {"id": "3", "role": "user", "content": "хвост"},
+    ]})
+    r = client.post(f"/api/chats/{cid}/fork", json={"index": 1})
+    assert r.status_code == 200, r.text
+    fork = r.json()
+    assert fork["id"] != cid and fork["model"] == "m1"
+    assert [m["id"] for m in fork["messages"]] == ["1", "2"]
+    # original untouched
+    assert len(main.store.chat(cid)["messages"]) == 3
+    # full copy by default
+    r2 = client.post(f"/api/chats/{cid}/fork", json={})
+    assert len(r2.json()["messages"]) == 3

@@ -510,6 +510,31 @@ async def chat_retry(cid: str, body: dict = Body(default={}), _: str = Depends(a
     return {"ok": True, "index": idx}
 
 
+@app.post("/api/chats/{cid}/fork")
+def chat_fork(cid: str, body: dict = Body(default={}), _: str = Depends(auth)):
+    """Branch: a new chat with the history up to the chosen message index (default all).
+    The original conversation is untouched; the copy starts idle."""
+    c = store.chat(cid)
+    if c is None:
+        raise HTTPException(404, "Нет чата")
+    ms = c.get("messages", [])
+    idx = body.get("index")
+    idx = len(ms) - 1 if idx is None else int(idx)
+    if idx < 0 or idx >= len(ms) and ms:
+        raise HTTPException(400, "Нет сообщения с таким индексом")
+    import copy as copy_mod
+    keep = copy_mod.deepcopy(ms[: idx + 1])
+    for m in keep:
+        m.pop("queued", None)
+        m.pop("streaming", None)
+        if m.get("role") == "tool" and m.get("toolStatus") == "RUNNING":
+            m.update(toolStatus="ERROR", content="Прервано ветвлением.")
+    nc = store.create_chat((c.get("title") or "Чат")[:40] + " (ветка)")
+    patch = {k: c[k] for k in ("agentId", "model") if c.get(k)}
+    store.save_chat({**nc, **patch, "messages": keep})
+    return store.chat(nc["id"])
+
+
 @app.post("/api/chats/{cid}/send")
 async def chat_send(cid: str, body: dict = Body(...), _: str = Depends(auth)):
     if store.chat(cid) is None:
