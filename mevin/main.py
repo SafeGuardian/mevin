@@ -460,6 +460,86 @@ def chat_delete(cid: str, _: str = Depends(auth)):
     return {"ok": True}
 
 
+@app.post("/api/chats/{cid}/retry")
+async def chat_retry(cid: str, body: dict = Body(default={}), _: str = Depends(auth)):
+    """Regenerate or edit-and-resend: truncates the history right after the chosen user message
+    (by index, default the last non-system user message), optionally replacing its text,
+    then re-runs the agent. Everything the agent answered after that point is dropped."""
+    c = store.chat(cid)
+    if c is None:
+        raise HTTPException(404, "Нет чата")
+    idx = body.get("index")
+    new_text = (body.get("text") or "").strip()
+    ms = c.get("messages", [])
+    if idx is None:
+        for i in range(len(ms) - 1, -1, -1):
+            m = ms[i]
+            if m.get("role") == "user" and not m.get("system"):
+                idx = i
+                break
+    else:
+        idx = int(idx)
+    if idx is None or idx < 0 or idx >= len(ms) or ms[idx].get("role") != "user":
+        raise HTTPException(400, "Нет пользовательского сообщения для повтора")
+    t = runner.tasks.get(cid)
+    if t is not None and not t.done():
+        runner.stop(cid)
+        import contextlib
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await asyncio.wait_for(asyncio.shield(t), timeout=5)
+    runner._waits(cid, None)  # wake conditions of the truncated run must not fire into the new one
+
+    def f(cc):
+        keep = cc["messages"][: idx + 1]
+        if new_text:
+            keep[idx] = {**keep[idx], "content": new_text}
+        for m in keep:
+            m.pop("queued", None)
+            m.pop("streaming", None)
+        cc["messages"] = keep
+        cc.pop("waiting", None)
+        cc.pop("sleep", None)
+        # task.updates accumulates one entry per processed clarification answer, in order;
+        # answers after the cut (and the retried one, which will be re-processed) must not stay in it
+        t = cc.get("task")
+        if t and t.get("updates"):
+            n = sum(1 for m in keep[:-1] if m.get("role") == "user" and m.get("answer"))
+            upd = t["updates"][:n]
+            cc["task"] = {**t, "updates": upd} if upd else {k: v for k, v in t.items() if k != "updates"}
+
+    if runner.update(cid, f) is None:
+        raise HTTPException(409, "Чат занят")
+    ok = runner.start(cid)
+    if not ok:
+        raise HTTPException(409, "Не удалось запустить")
+    return {"ok": True, "index": idx}
+
+
+@app.post("/api/chats/{cid}/fork")
+def chat_fork(cid: str, body: dict = Body(default={}), _: str = Depends(auth)):
+    """Branch: a new chat with the history up to the chosen message index (default all).
+    The original conversation is untouched; the copy starts idle."""
+    c = store.chat(cid)
+    if c is None:
+        raise HTTPException(404, "Нет чата")
+    ms = c.get("messages", [])
+    idx = body.get("index")
+    idx = len(ms) - 1 if idx is None else int(idx)
+    if idx < 0 or idx >= len(ms) and ms:
+        raise HTTPException(400, "Нет сообщения с таким индексом")
+    import copy as copy_mod
+    keep = copy_mod.deepcopy(ms[: idx + 1])
+    for m in keep:
+        m.pop("queued", None)
+        m.pop("streaming", None)
+        if m.get("role") == "tool" and m.get("toolStatus") == "RUNNING":
+            m.update(toolStatus="ERROR", content="Прервано ветвлением.")
+    nc = store.create_chat((c.get("title") or "Чат")[:40] + " (ветка)")
+    patch = {k: c[k] for k in ("agentId", "model") if c.get(k)}
+    store.save_chat({**nc, **patch, "messages": keep})
+    return store.chat(nc["id"])
+
+
 @app.post("/api/chats/{cid}/send")
 async def chat_send(cid: str, body: dict = Body(...), _: str = Depends(auth)):
     if store.chat(cid) is None:

@@ -196,3 +196,73 @@ def test_chats_mark_social_and_bots_section_default(client):
     assert row["agentId"] == "botX" and row["social"] == "telegram"
     client.put("/api/settings", json={"botsSection": False})
     assert client.get("/api/settings").json()["botsSection"] is False
+
+
+def test_chat_retry(client):
+    client.post("/api/login", json={"password": "pw"})
+    cid = client.post("/api/chats", json={"title": "t"}).json()["id"]
+    chat = main.store.chat(cid)
+    assert chat is not None
+    main.store.save_chat({**main.store.chat(cid), "messages": [
+        {"id": "1", "role": "user", "content": "первый"},
+        {"id": "2", "role": "assistant", "content": "ответ один"},
+        {"id": "3", "role": "tool", "toolName": "shell_exec", "content": "out"},
+        {"id": "4", "role": "user", "content": "второй"},
+        {"id": "5", "role": "assistant", "content": "ответ два"},
+    ]})
+    # retry without index: keeps up to the last user message, drops the answer after it
+    r = client.post(f"/api/chats/{cid}/retry", json={})
+    assert r.status_code == 200, r.text
+    ms = main.store.chat(cid)["messages"]
+    assert [m["id"] for m in ms] == ["1", "2", "3", "4"] or ms[-1]["role"] == "user"
+    # editing text of the chosen user message
+    client.post(f"/api/chats/{cid}/retry", json={"index": 0, "text": "заменён"})
+    ms = main.store.chat(cid)["messages"]
+    assert ms[0]["content"] == "заменён" and len(ms) >= 1
+    # bad index rejected
+    assert client.post(f"/api/chats/{cid}/retry", json={"index": 99}).status_code == 400
+
+    # a clarification answer keeps its reply-flag: its question survives truncation, so it continues the same task
+    main.store.save_chat({**main.store.chat(cid), "messages": [
+        {"id": "1", "role": "user", "content": "задача"},
+        {"id": "2", "role": "assistant", "content": "уточни?"},
+        {"id": "3", "role": "user", "content": "уточнение", "answer": True},
+    ], "sleep": {"at": 1}})
+    main.runner._waits(cid, {"kind": "timer"})
+    client.post(f"/api/chats/{cid}/retry", json={"index": 2})
+    ms = main.store.chat(cid)["messages"]
+    assert ms[-1].get("answer") is True and "sleep" not in main.store.chat(cid)
+    assert cid not in main.runner._waits()
+
+    # task updates are trimmed to the answers that survive the cut (the retried one is re-processed)
+    main.store.save_chat({**main.store.chat(cid), "messages": [
+        {"id": "1", "role": "user", "content": "задача"},
+        {"id": "2", "role": "assistant", "content": "уточни?"},
+        {"id": "3", "role": "user", "content": "первый ответ", "answer": True},
+        {"id": "4", "role": "assistant", "content": "ещё вопрос?"},
+        {"id": "5", "role": "user", "content": "второй ответ", "answer": True},
+    ], "task": {"goal": "задача", "updates": ["первый ответ", "второй ответ"]}})
+    client.post(f"/api/chats/{cid}/retry", json={"index": 4})
+    assert main.store.chat(cid)["task"]["updates"] == ["первый ответ"]
+    client.post(f"/api/chats/{cid}/retry", json={"index": 2})
+    assert "updates" not in (main.store.chat(cid).get("task") or {})
+
+
+def test_chat_fork(client):
+    client.post("/api/login", json={"password": "pw"})
+    cid = client.post("/api/chats", json={"title": "base"}).json()["id"]
+    main.store.save_chat({**main.store.chat(cid), "model": "m1", "messages": [
+        {"id": "1", "role": "user", "content": "вопрос"},
+        {"id": "2", "role": "assistant", "content": "ответ"},
+        {"id": "3", "role": "user", "content": "хвост"},
+    ]})
+    r = client.post(f"/api/chats/{cid}/fork", json={"index": 1})
+    assert r.status_code == 200, r.text
+    fork = r.json()
+    assert fork["id"] != cid and fork["model"] == "m1"
+    assert [m["id"] for m in fork["messages"]] == ["1", "2"]
+    # original untouched
+    assert len(main.store.chat(cid)["messages"]) == 3
+    # full copy by default
+    r2 = client.post(f"/api/chats/{cid}/fork", json={})
+    assert len(r2.json()["messages"]) == 3
