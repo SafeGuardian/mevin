@@ -508,7 +508,16 @@ function feedHtml(c) {
   }
   flushSteps();
   const last = ms[ms.length - 1];
-  if (running && last && (last.role !== "assistant" || !last.streaming)) out.push(`<div class="thinking"><span class="spin"></span><span class="shimmer">Работает…</span></div>`);
+  if (running && last) {
+    const streamingOut = last.role === "assistant" && last.streaming && (last.content || "").trim().length > 0;
+    if (!streamingOut) {
+      const sil = Math.max(0, Math.round((Date.now() - (S.chat?.updatedAt || Date.now())) / 1000));
+      const tm = sil >= 60 ? Math.floor(sil / 60) + " мин " + String(sil % 60).padStart(2, "0") + " с" : sil + " с";
+      const what = last.role === "tool" && last.toolStatus === "RUNNING" ? "выполняет инструмент" : "думает";
+      const t = sil >= 8 ? ` — ${what} ${tm}` : "";
+      out.push(`<div class="thinking"><span class="spin"></span><span class="shimmer">Работает…${t}</span></div>`);
+    }
+  }
   return out.join("");
 }
 function askHtml(m, ans) {
