@@ -222,7 +222,7 @@ def test_chat_retry(client):
     # bad index rejected
     assert client.post(f"/api/chats/{cid}/retry", json={"index": 99}).status_code == 400
 
-    # a clarification answer loses its reply-flag: the question it answered is cut away
+    # a clarification answer keeps its reply-flag: its question survives truncation, so it continues the same task
     main.store.save_chat({**main.store.chat(cid), "messages": [
         {"id": "1", "role": "user", "content": "задача"},
         {"id": "2", "role": "assistant", "content": "уточни?"},
@@ -231,7 +231,7 @@ def test_chat_retry(client):
     main.runner._waits(cid, {"kind": "timer"})
     client.post(f"/api/chats/{cid}/retry", json={"index": 2})
     ms = main.store.chat(cid)["messages"]
-    assert "answer" not in ms[-1] and "sleep" not in main.store.chat(cid)
+    assert ms[-1].get("answer") is True and "sleep" not in main.store.chat(cid)
     assert cid not in main.runner._waits()
 
 

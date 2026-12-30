@@ -496,8 +496,6 @@ async def chat_retry(cid: str, body: dict = Body(default={}), _: str = Depends(a
         for m in keep:
             m.pop("queued", None)
             m.pop("streaming", None)
-        # the clarification this message answered is cut away with the discarded tail, so it is a fresh input now
-        keep[idx].pop("answer", None)
         cc["messages"] = keep
         cc.pop("waiting", None)
         cc.pop("sleep", None)
