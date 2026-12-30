@@ -196,3 +196,28 @@ def test_chats_mark_social_and_bots_section_default(client):
     assert row["agentId"] == "botX" and row["social"] == "telegram"
     client.put("/api/settings", json={"botsSection": False})
     assert client.get("/api/settings").json()["botsSection"] is False
+
+
+def test_chat_retry(client):
+    client.post("/api/login", json={"password": "pw"})
+    cid = client.post("/api/chats", json={"title": "t"}).json()["id"]
+    chat = main.store.chat(cid)
+    assert chat is not None
+    main.store.save_chat({**main.store.chat(cid), "messages": [
+        {"id": "1", "role": "user", "content": "первый"},
+        {"id": "2", "role": "assistant", "content": "ответ один"},
+        {"id": "3", "role": "tool", "toolName": "shell_exec", "content": "out"},
+        {"id": "4", "role": "user", "content": "второй"},
+        {"id": "5", "role": "assistant", "content": "ответ два"},
+    ]})
+    # retry without index: keeps up to the last user message, drops the answer after it
+    r = client.post(f"/api/chats/{cid}/retry", json={})
+    assert r.status_code == 200, r.text
+    ms = main.store.chat(cid)["messages"]
+    assert [m["id"] for m in ms] == ["1", "2", "3", "4"] or ms[-1]["role"] == "user"
+    # editing text of the chosen user message
+    client.post(f"/api/chats/{cid}/retry", json={"index": 0, "text": "заменён"})
+    ms = main.store.chat(cid)["messages"]
+    assert ms[0]["content"] == "заменён" and len(ms) >= 1
+    # bad index rejected
+    assert client.post(f"/api/chats/{cid}/retry", json={"index": 99}).status_code == 400

@@ -460,6 +460,50 @@ def chat_delete(cid: str, _: str = Depends(auth)):
     return {"ok": True}
 
 
+@app.post("/api/chats/{cid}/retry")
+async def chat_retry(cid: str, body: dict = Body(default={}), _: str = Depends(auth)):
+    """Regenerate or edit-and-resend: truncates the history right after the chosen user message
+    (by index, default the last non-system user message), optionally replacing its text,
+    then re-runs the agent. Everything the agent answered after that point is dropped."""
+    c = store.chat(cid)
+    if c is None:
+        raise HTTPException(404, "Нет чата")
+    idx = body.get("index")
+    new_text = (body.get("text") or "").strip()
+    ms = c.get("messages", [])
+    if idx is None:
+        for i in range(len(ms) - 1, -1, -1):
+            m = ms[i]
+            if m.get("role") == "user" and not m.get("system"):
+                idx = i
+                break
+    else:
+        idx = int(idx)
+    if idx is None or idx < 0 or idx >= len(ms) or ms[idx].get("role") != "user":
+        raise HTTPException(400, "Нет пользовательского сообщения для повтора")
+    was_busy = cid in runner.running()
+    if was_busy:
+        runner.stop(cid)
+
+    def f(cc):
+        keep = cc["messages"][: idx + 1]
+        if new_text:
+            keep[idx] = {**keep[idx], "content": new_text}
+        for m in keep:
+            m.pop("queued", None)
+            m.pop("streaming", None)
+        cc["messages"] = keep
+        cc.pop("waiting", None)
+        cc.pop("sleep", None)
+
+    if runner.update(cid, f) is None:
+        raise HTTPException(409, "Чат занят")
+    ok = runner.start(cid)
+    if not ok:
+        raise HTTPException(409, "Не удалось запустить")
+    return {"ok": True, "index": idx}
+
+
 @app.post("/api/chats/{cid}/send")
 async def chat_send(cid: str, body: dict = Body(...), _: str = Depends(auth)):
     if store.chat(cid) is None:
