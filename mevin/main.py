@@ -499,6 +499,13 @@ async def chat_retry(cid: str, body: dict = Body(default={}), _: str = Depends(a
         cc["messages"] = keep
         cc.pop("waiting", None)
         cc.pop("sleep", None)
+        # task.updates accumulates one entry per processed clarification answer, in order;
+        # answers after the cut (and the retried one, which will be re-processed) must not stay in it
+        t = cc.get("task")
+        if t and t.get("updates"):
+            n = sum(1 for m in keep[:-1] if m.get("role") == "user" and m.get("answer"))
+            upd = t["updates"][:n]
+            cc["task"] = {**t, "updates": upd} if upd else {k: v for k, v in t.items() if k != "updates"}
 
     if runner.update(cid, f) is None:
         raise HTTPException(409, "Чат занят")

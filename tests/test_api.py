@@ -234,6 +234,19 @@ def test_chat_retry(client):
     assert ms[-1].get("answer") is True and "sleep" not in main.store.chat(cid)
     assert cid not in main.runner._waits()
 
+    # task updates are trimmed to the answers that survive the cut (the retried one is re-processed)
+    main.store.save_chat({**main.store.chat(cid), "messages": [
+        {"id": "1", "role": "user", "content": "задача"},
+        {"id": "2", "role": "assistant", "content": "уточни?"},
+        {"id": "3", "role": "user", "content": "первый ответ", "answer": True},
+        {"id": "4", "role": "assistant", "content": "ещё вопрос?"},
+        {"id": "5", "role": "user", "content": "второй ответ", "answer": True},
+    ], "task": {"goal": "задача", "updates": ["первый ответ", "второй ответ"]}})
+    client.post(f"/api/chats/{cid}/retry", json={"index": 4})
+    assert main.store.chat(cid)["task"]["updates"] == ["первый ответ"]
+    client.post(f"/api/chats/{cid}/retry", json={"index": 2})
+    assert "updates" not in (main.store.chat(cid).get("task") or {})
+
 
 def test_chat_fork(client):
     client.post("/api/login", json={"password": "pw"})
