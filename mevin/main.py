@@ -481,9 +481,13 @@ async def chat_retry(cid: str, body: dict = Body(default={}), _: str = Depends(a
         idx = int(idx)
     if idx is None or idx < 0 or idx >= len(ms) or ms[idx].get("role") != "user":
         raise HTTPException(400, "Нет пользовательского сообщения для повтора")
-    was_busy = cid in runner.running()
-    if was_busy:
+    t = runner.tasks.get(cid)
+    if t is not None and not t.done():
         runner.stop(cid)
+        import contextlib
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await asyncio.wait_for(asyncio.shield(t), timeout=5)
+    runner._waits(cid, None)  # wake conditions of the truncated run must not fire into the new one
 
     def f(cc):
         keep = cc["messages"][: idx + 1]
@@ -492,6 +496,8 @@ async def chat_retry(cid: str, body: dict = Body(default={}), _: str = Depends(a
         for m in keep:
             m.pop("queued", None)
             m.pop("streaming", None)
+        # the clarification this message answered is cut away with the discarded tail, so it is a fresh input now
+        keep[idx].pop("answer", None)
         cc["messages"] = keep
         cc.pop("waiting", None)
         cc.pop("sleep", None)
