@@ -68,6 +68,12 @@ def test_serve_roles_and_ui_upstream(tmp_path, monkeypatch):
     cli.cmd_serve(args("ui", api_port=9030))
     assert os.environ["MEVIN_UPSTREAM"] == "http://127.0.0.1:9030"
 
+    monkeypatch.delenv("MEVIN_UPSTREAM", raising=False)
+    monkeypatch.setenv("MIRAGE_V2_UPSTREAM", "http://legacy-core:8030")
+    made.clear()
+    cli.cmd_serve(args("ui"))
+    assert os.environ["MEVIN_UPSTREAM"] == "http://legacy-core:8030"
+
     env_file = tmp_path / "mevin.env"
     env_file.write_text("MEVIN_ROLE=ui\nMEVIN_UPSTREAM=http://file-core:8030\n")
     monkeypatch.setattr(cli, "ENV_FILE", env_file)

@@ -113,7 +113,7 @@ def cmd_serve(a) -> int:
     a.role = a.role or os.environ.get("MEVIN_ROLE") or "all"
     if a.role not in ("all", "core", "ui"):
         raise ValueError("MEVIN_ROLE должен быть all, core или ui")
-    a.upstream = a.upstream or os.environ.get("MEVIN_UPSTREAM", "")
+    a.upstream = a.upstream or os.environ.get("MEVIN_UPSTREAM") or os.environ.get("MIRAGE_V2_UPSTREAM", "")
     if a.data:
         os.environ["MEVIN_DATA"] = a.data
     os.environ.setdefault("MEVIN_DATA", os.environ.get("MIRAGE_DATA") or str(Path.home() / ".local" / "share" / "mevin"))
