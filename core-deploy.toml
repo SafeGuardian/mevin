@@ -1,0 +1,50 @@
+# Distributed Mevin core on the server that owns the data directory.
+# The core exposes only the API socket; the v2 UI is served by the edge machine.
+name = "mevin-core"
+include = ["mevin", "deploy", "pyproject.toml", "README.md"]
+exclude = ["__pycache__", "*.egg-info", "build"]
+prefix = "/opt/mevin-core"
+
+[hooks]
+before = ['''
+if [ ! -f "$ENV_FILE" ]; then
+  umask 077
+  printf "MEVIN_DATA=/var/lib/mevin-core\nMEVIN_PUBLIC_URL=https://devin.sf-family.ru\nMEVIN_ADMIN_PASSWORD=%s\nMEVIN_SECRET=%s\n" \
+    "$(openssl rand -base64 15 | tr -d '/+=')" "$(openssl rand -hex 32)" > "$ENV_FILE"
+fi
+''']
+
+[install]
+commands = [
+  "[ -x venv/bin/python ] || python3 -m venv venv",
+  "venv/bin/pip install -q --upgrade -c src/deploy/constraints.txt './src[all]'",
+  '''if [ -x venv/bin/playwright ]; then
+  if [ -d "$PREFIX/browsers" ]; then dep=""; else dep="--with-deps"; fi
+  PLAYWRIGHT_BROWSERS_PATH="$PREFIX/browsers" venv/bin/playwright install $dep chromium >/dev/null 2>&1 \
+    || echo "warning: browser download failed; the browser tools stay off until 'playwright install chromium' succeeds"
+fi''',
+]
+
+[service]
+description = "Distributed Mevin core (API, agent runner, phone and PC sync, background tasks)"
+exec = "{current}/venv/bin/mevin serve --role core --host 127.0.0.1 --api-port 8030"
+user = "mevin"
+data = "/var/lib/mevin-core"
+data_env = ["MEVIN_DATA", "MIRAGE_DATA"]
+env_file = "/etc/mevin-core.env"
+environment = { MEVIN_BROWSERS = "{prefix}/browsers" }
+sockets = [
+  { name = "api", listen = "127.0.0.1:8030" },
+]
+
+[drain]
+timeout = 900
+
+[health]
+url = "http://127.0.0.1:8030/"
+timeout = 90
+
+[backup]
+dir = "/var/backups"
+exclude = ["workspace", "vm"]
+keep = 0

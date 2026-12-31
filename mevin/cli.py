@@ -17,8 +17,9 @@ ENV_FILE = Path(os.environ.get("MEVIN_ENV_FILE") or CONFIG_DIR / "mevin.env")
 EXTRAS = {"mcp": "mcp", "cron": "croniter", "vault": "cryptography", "ssh": "asyncssh", "browser": "playwright", "qr": "segno", "socks": "socksio", "socials": "slack_sdk"}
 
 
-def load_env(path: Path = ENV_FILE) -> dict:
+def load_env(path: Path | None = None) -> dict:
     """Reads KEY=VALUE lines into os.environ without overriding variables that are already set."""
+    path = path or ENV_FILE
     out = {}
     if path.is_file():
         for line in path.read_text().splitlines():
@@ -109,11 +110,18 @@ def _ensure_config():
 
 def cmd_serve(a) -> int:
     _ensure_config()
+    a.role = a.role or os.environ.get("MEVIN_ROLE") or "all"
+    if a.role not in ("all", "core", "ui"):
+        raise ValueError("MEVIN_ROLE должен быть all, core или ui")
+    a.upstream = a.upstream or os.environ.get("MEVIN_UPSTREAM") or os.environ.get("MIRAGE_V2_UPSTREAM", "")
     if a.data:
         os.environ["MEVIN_DATA"] = a.data
     os.environ.setdefault("MEVIN_DATA", os.environ.get("MIRAGE_DATA") or str(Path.home() / ".local" / "share" / "mevin"))
     Path(os.environ["MEVIN_DATA"]).mkdir(parents=True, exist_ok=True)
-    os.environ["MEVIN_UPSTREAM"] = f"http://127.0.0.1:{a.api_port}"
+    if a.role == "all":
+        os.environ["MEVIN_UPSTREAM"] = f"http://127.0.0.1:{a.api_port}"
+    elif a.role == "ui":
+        os.environ["MEVIN_UPSTREAM"] = (a.upstream or f"http://127.0.0.1:{a.api_port}").rstrip("/")
     import asyncio
 
     import uvicorn
@@ -129,12 +137,16 @@ def cmd_serve(a) -> int:
         return {"fd": fds[name]} if name in fds else {"host": host, "port": port}
 
     async def main():
-        api = uvicorn.Server(uvicorn.Config("mevin.main:app", **bind("api", "127.0.0.1" if not a.expose_api else a.host, a.api_port),
-                                            proxy_headers=True, log_level=a.log_level, timeout_graceful_shutdown=3))
-        web = uvicorn.Server(uvicorn.Config("mevin.v2:app", **bind("web", a.host, a.port), proxy_headers=True, log_level=a.log_level,
-                                            timeout_graceful_shutdown=3))
-        print(f"Mevin {__version__}: панель http://{a.host}:{a.port}  (данные: {os.environ['MEVIN_DATA']})", flush=True)
-        await asyncio.gather(api.serve(), web.serve())
+        servers = []
+        if a.role in ("all", "core"):
+            servers.append(uvicorn.Server(uvicorn.Config("mevin.main:app", **bind("api", "127.0.0.1" if not a.expose_api else a.host, a.api_port),
+                                                        proxy_headers=True, log_level=a.log_level, timeout_graceful_shutdown=3)))
+        if a.role in ("all", "ui"):
+            servers.append(uvicorn.Server(uvicorn.Config("mevin.v2:app", **bind("web", a.host, a.port), proxy_headers=True, log_level=a.log_level,
+                                                        timeout_graceful_shutdown=3)))
+        what = {"all": f"панель http://{a.host}:{a.port}", "core": f"API ядра на порту {a.api_port}", "ui": f"UI на http://{a.host}:{a.port}, ядро {os.environ.get('MEVIN_UPSTREAM') or f'http://127.0.0.1:{a.api_port}'}"}[a.role]
+        print(f"Mevin {__version__}: {what}  (данные: {os.environ['MEVIN_DATA']})", flush=True)
+        await asyncio.gather(*(s.serve() for s in servers))
 
     asyncio.run(main())
     return 0
@@ -273,6 +285,9 @@ def main(argv=None) -> int:
     p.add_argument("--host", default=os.environ.get("MEVIN_HOST", "127.0.0.1"))
     p.add_argument("--port", type=int, default=int(os.environ.get("MEVIN_PORT", "8031")))
     p.add_argument("--api-port", type=int, default=int(os.environ.get("MEVIN_API_PORT", "8030")))
+    p.add_argument("--role", choices=["all", "core", "ui"], default=None,
+                   help="all — ядро и UI вместе (по умолчанию), core — только API/раннер, ui — только веб-UI")
+    p.add_argument("--upstream", default="", help="адрес API ядра для --role ui, например http://core:8030")
     p.add_argument("--expose-api", action="store_true", help="слушать API тоже на --host (по умолчанию только 127.0.0.1)")
     p.add_argument("--data")
     p.add_argument("--log-level", default="info")
