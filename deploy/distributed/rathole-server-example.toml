@@ -1,0 +1,10 @@
+# Server-side rathole services for reaching a distributed Mevin core in a private LAN.
+# Add these sections to the existing rathole server config on the public edge machine.
+# Both bind only localhost: they are upstreams for local Angie/nginx, not public endpoints.
+
+[server.services.mevin_core]
+bind_addr = "127.0.0.1:18030"
+
+# Optional during migration: direct SSH access to the core machine for rsync.
+[server.services.mevin_aiserver_ssh]
+bind_addr = "127.0.0.1:12222"
