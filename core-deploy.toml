@@ -27,21 +27,21 @@ fi''',
 
 [service]
 description = "Distributed Mevin core (API, agent runner, phone and PC sync, background tasks)"
-exec = "{current}/venv/bin/mevin serve --role core --host 192.168.0.107 --api-port 8030 --expose-api"
+exec = "{current}/venv/bin/mevin serve --role core --host 127.0.0.1 --api-port 8030"
 user = "mevin"
 data = "/var/lib/mevin-core"
 data_env = ["MEVIN_DATA", "MIRAGE_DATA"]
 env_file = "/etc/mevin-core.env"
 environment = { MEVIN_BROWSERS = "{prefix}/browsers" }
 sockets = [
-  { name = "api", listen = "192.168.0.107:8030" },
+  { name = "api", listen = "127.0.0.1:8030" },
 ]
 
 [drain]
 timeout = 900
 
 [health]
-url = "http://192.168.0.107:8030/"
+url = "http://127.0.0.1:8030/"
 timeout = 90
 
 [backup]

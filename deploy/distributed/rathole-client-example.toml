@@ -1,4 +1,5 @@
-# Client-side rathole services on a machine that can reach the private core.
+# Client-side rathole services. Run this client on the Mevin core machine itself,
+# so panel traffic never crosses the private LAN as plaintext HTTP.
 # Keep default_token secret; normally reuse the existing rathole token rather than committing one.
 
 [client]
@@ -6,7 +7,7 @@ remote_addr = "public-edge.example.com:2335"
 default_token = "CHANGE_ME"
 
 [client.services.mevin_core]
-local_addr = "192.168.0.107:8030"
+local_addr = "127.0.0.1:8030"
 
 [client.services.mevin_aiserver_ssh]
-local_addr = "192.168.0.107:22"
+local_addr = "127.0.0.1:22"
